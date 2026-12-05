@@ -26,3 +26,9 @@
 | [0010](0010-project-name.md) | 專案名稱：Playcue | 已採用 |
 | [0011](0011-repository-layout.md) | Repository 配置與 Go module 結構 | 已採用 |
 | [0012](0012-license-apache-2.md) | 授權：Apache-2.0 | 已採用 |
+| [0013](0013-postgresql-access.md) | PostgreSQL 存取：pgx、sqlc 與自寫的 filter 組裝 | 已採用 |
+| [0014](0014-migrations-goose.md) | Migration：goose | 已採用 |
+| [0015](0015-http-router-stdlib.md) | HTTP router：標準函式庫 ServeMux | 已採用 |
+| [0016](0016-startup-configuration.md) | 啟動設定：旗標、環境變數、設定檔 | 已採用 |
+| [0017](0017-cli-kong.md) | CLI 框架：kong | 已採用 |
+| [0018](0018-logging-slog.md) | Log：log/slog | 已採用 |
