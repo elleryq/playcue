@@ -37,6 +37,22 @@ lint:
   script:
     - golangci-lint run
 
+sqlc:
+  stage: test
+  variables:
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: sqlc-v1.31.1
+      paths:
+        - .cache/go-build/
+  script:
+    - make sqlc-check
+
 test:
   stage: test
   services:

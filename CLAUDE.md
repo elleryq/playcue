@@ -21,6 +21,8 @@ make test                      # go test -race ./...
 make lint                      # golangci-lint run（設定在 .golangci.yml，ADR 0019）
 make fmt                       # golangci-lint fmt（gofmt + goimports）
 make vet                       # go vet ./...（lint 已包含 govet）
+make sqlc                      # 依 migrations 與 queries 重新產生 internal/store/db
+make sqlc-check                # 確認產生的程式碼與 SQL 一致（CI 也會檢查）
 go test ./cmd/playcue -run TestConfigPrecedence        # 執行單一測試
 go test ./cmd/playcue -run 'TestConfigPrecedence/flag' # 執行單一子測試
 go run ./cmd/playcue serve --role all --log-format text
@@ -28,6 +30,7 @@ go run ./cmd/playcue serve --role all --log-format text
 
 - `make lint` 預設以 `go run` 執行固定版本的 golangci-lint，第一次會比較久；本機已安裝時可用 `make lint GOLANGCI_LINT=golangci-lint`。
 - 升級 golangci-lint 時，Makefile 的 `GOLANGCI_LINT_VERSION` 與 `.gitlab-ci.yml` 的映像檔 tag 要一起改。
+- sqlc 也以 `go run` 執行固定版本（`SQLC_VERSION`），需要 cgo，第一次建置約兩分鐘。升級時同時修改 `.gitlab-ci.yml` 的 cache key。
 - 需要資料庫的測試用 `internal/store/storetest`：`storetest.NewDatabase(t)` 建立該測試專用的空資料庫並回傳連線字串，測試結束時刪除；沒有設定 `PLAYCUE_TEST_DATABASE_URL` 時略過測試。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
 - 本機測試資料庫：
 
@@ -38,7 +41,7 @@ go run ./cmd/playcue serve --role all --log-format text
   make test-db-down
   ```
 
-CI（`.gitlab-ci.yml`）：`lint`、`test` 並行，通過後跑 `build`。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
+CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test` 並行，通過後跑 `build`。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
 ## 程式結構
 
@@ -49,8 +52,11 @@ CI（`.gitlab-ci.yml`）：`lint`、`test` 並行，通過後跑 `build`。modul
   - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
+  - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
+  - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。
+- `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/` 與 `settings/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 
