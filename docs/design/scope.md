@@ -1,6 +1,6 @@
 # 實作範圍與方向
 
-本文記錄 Playcue 的實作方向與範圍。個別設計決策的背景與取捨，另以 ADR 記錄在 `docs/design/adr/`。
+本文記錄 Playcue 的實作方向與範圍。個別設計決策的背景、考慮過的選項與取捨，另以 ADR 記錄在 [`adr/`](adr/README.md)。
 
 ## 出發點
 
@@ -60,7 +60,9 @@ flowchart LR
     eda -.-> pg
 ```
 
-圖中只表示大致分工；執行層的細節見下文「執行層」，行程角色的切分尚未討論。
+圖中只表示大致分工；執行層與行程角色的細節見下文「執行層」與「行程角色」。
+
+見 [ADR 0002](adr/0002-single-binary-postgresql-only.md)。
 
 ## 範圍
 
@@ -69,6 +71,7 @@ flowchart LR
 | 項目 | 說明 |
 | --- | --- |
 | controller API | `/api/v2/`，同時接受 `/api/controller/v2/`；目標是 `ansible.controller` collection 與 `awx` CLI 可直接使用 |
+| ad hoc command | 與 job 一起在第一批執行功能中提供 |
 | gateway API（部分） | 見下節 |
 | 外部驗證 | LDAP、OIDC |
 | 高可用 | 多副本，任一副本失效不影響服務 |
@@ -87,7 +90,7 @@ flowchart LR
 
 ## gateway API 相容範圍
 
-前綴 `/api/gateway/v1/`（資源定義依 Red Hat 公開的 AAP API 文件）。單一執行檔中沒有 Envoy 與多個後端服務，路由與服務間通訊相關的資源沒有意義。
+前綴 `/api/gateway/v1/`（資源定義依 Red Hat 公開的 AAP API 文件）。見 [ADR 0003](adr/0003-api-compatibility-scope.md)。單一執行檔中沒有 Envoy 與多個後端服務，路由與服務間通訊相關的資源沒有意義。
 
 | 類別 | 資源 | 決定 |
 | --- | --- | --- |
@@ -127,7 +130,7 @@ flowchart LR
 
 ## 授權
 
-本專案採用 Apache-2.0。
+本專案採用 Apache-2.0，見 [ADR 0012](adr/0012-license-apache-2.md)。
 
 - AWX、django-ansible-base、receptor、ansible-runner、ansible-ui 都是 Apache-2.0，可以引用或移植，需保留著作權聲明，並在 `NOTICE` 註明來源。
 - Pulp、galaxy_ng 為 GPL 系授權；本專案不實作 hub，不受影響。
@@ -141,11 +144,11 @@ flowchart LR
 
 原版的控制節點會在本機執行 EE（project update，以及 hybrid 節點上的 job），因此需要容器執行環境。本專案的控制平面本身以容器部署，若要在其中執行 EE，就必須掛載主機的 docker／podman socket，或在容器內再執行 podman，兩者都需要提高權限，也不適用於 Kubernetes。
 
-因此：**控制平面不執行任何 EE**，所有 EE 都交給執行節點或 Kubernetes pod。控制平面維持純 Go、無狀態的容器，便於多副本與部署到 Kubernetes。代價是至少需要一個執行節點，或部署在 Kubernetes 上。
+因此：**控制平面不執行任何 EE**，所有 EE 都交給執行節點或 Kubernetes pod。控制平面維持純 Go、無狀態的容器，便於多副本與部署到 Kubernetes。代價是至少需要一個執行節點，或部署在 Kubernetes 上。見 [ADR 0004](adr/0004-control-plane-runs-no-ee.md)。
 
 ### 執行器
 
-內部以統一的「執行器」介面送出工作，第一階段有兩種實作：
+內部以統一的「執行器」介面送出工作，第一階段有兩種實作（見 [ADR 0005](adr/0005-executors-receptor-and-kubernetes.md)）：
 
 | 執行器 | 用途 | 做法 |
 | --- | --- | --- |
@@ -185,7 +188,7 @@ flowchart LR
 
 ### ansible-runner 的 transmit／process 以 Go 實作
 
-控制平面以 Go 實作 ansible-runner 串流協定的送出端（transmit）與結果解析端（process），因此不需要 Python。執行節點與 Kubernetes pod 中仍是原版的 `ansible-runner worker`，EE 不需要任何修改。
+控制平面以 Go 實作 ansible-runner 串流協定的送出端（transmit）與結果解析端（process），因此不需要 Python。執行節點與 Kubernetes pod 中仍是原版的 `ansible-runner worker`，EE 不需要任何修改。見 [ADR 0006](adr/0006-runner-streaming-in-go.md)。
 
 依上游 ansible-runner 的實作（`ansible_runner/streaming.py`、`ansible_runner/utils/streaming.py`），格式如下：
 
@@ -198,7 +201,7 @@ flowchart LR
 
 ### Project 同步
 
-分成兩步，控制平面都不需要執行容器：
+分成兩步，控制平面都不需要執行容器（見 [ADR 0007](adr/0007-project-sync-and-snapshots.md)）：
 
 1. **原始碼**：由 Go 直接執行 git checkout，依 revision 快取。
 2. **相依內容**：`requirements.yml` 中的 collection 與 role，以一個工作的形式送到執行節點（或 Kubernetes pod）的 EE 中，用 `ansible-galaxy` 安裝，結果快取。
@@ -228,7 +231,7 @@ job 執行時，transmit 把原始碼與已安裝的相依內容一起打包送�
 
 ## 行程角色
 
-單一執行檔以參數決定執行哪些職責，分成三種角色：
+單一執行檔以參數決定執行哪些職責，分成三種角色（見 [ADR 0008](adr/0008-process-roles.md)）：
 
 | 角色 | 職責 |
 | --- | --- |
@@ -266,7 +269,7 @@ flowchart LR
 
 ## RBAC
 
-內部只有一套模型，採用 django-ansible-base 的 RBAC 設計（role definition + role assignment）。
+內部只有一套模型，採用 django-ansible-base 的 RBAC 設計（role definition + role assignment）。見 [ADR 0009](adr/0009-rbac-model.md)。
 
 AWX 舊的角色 API 以**轉換層**提供：
 
@@ -281,9 +284,11 @@ AWX 同時保留兩套模型並在兩者之間同步（`awx/main/models/rbac.py`
 
 **Playcue**：play 對應 Ansible 的 play／playbook；cue 是劇場中「下達開始動作的訊號」，對應控制平面的排程、派送與觸發；cue 與 queue 同音，也暗示工作佇列。
 
-名稱避開 Ansible、AWX、Tower、Red Hat 等商標，也不以實作語言命名。與 Ansible 的關係以說明文字表達，例如「an AWX API–compatible automation controller for Ansible」。
+名稱避開 Ansible、AWX、Tower、Red Hat 等商標，也不以實作語言命名。見 [ADR 0010](adr/0010-project-name.md)。與 Ansible 的關係以說明文字表達，例如「an AWX API–compatible automation controller for Ansible」。
 
 ## Repository 結構
+
+見 [ADR 0011](adr/0011-repository-layout.md)。
 
 - **單一 Go module**，路徑為 `github.com/elleryq/playcue`。只有一個執行檔，改動可以一次提交，版本管理也單純。
 - 程式全部放在 `internal/`，不承諾對外的 Go API，不設 `pkg/`。
