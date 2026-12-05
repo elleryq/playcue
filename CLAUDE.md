@@ -10,9 +10,31 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Playcue** 是以 Go 實作、與 AWX API 相容的輕量 Ansible 自動化控制平台。設計方向與範圍見 `docs/design/`。
 
-目前尚無 Go module、原始碼、建置系統、測試或 CI。新增這些內容時，請同步更新本檔，寫入實際的建置／lint／測試指令（含如何執行單一測試）以及實際的套件結構。
-
 開發機器已安裝 Go 1.26，但 `go` 不在 PATH 上，請使用完整路徑 `/usr/lib/go-1.26/bin/go`，或先執行 `export PATH=/usr/lib/go-1.26/bin:$PATH`。
+
+## 建置與測試
+
+```sh
+export PATH=/usr/lib/go-1.26/bin:$PATH
+make build                     # 產生 bin/playcue，版本由 git describe 注入
+make test                      # go test ./...
+make vet                       # go vet ./...
+make fmt                       # gofmt -w .
+go test ./cmd/playcue -run TestConfigPrecedence        # 執行單一測試
+go test ./cmd/playcue -run 'TestConfigPrecedence/flag' # 執行單一子測試
+go run ./cmd/playcue serve --role all --log-format text
+```
+
+CI 定義在 `.gitlab-ci.yml`：gofmt 檢查、`make vet`、`go test -race`、`make build`。目前還沒有 lint 工具（#6），新增時同步更新本節。
+
+## 程式結構
+
+- `cmd/playcue/`：唯一的執行檔。CLI 以 kong 定義（ADR 0017），子指令 `serve`（`--role api|worker|all`）、`migrate`、`version`。
+  - 設定項集中在 struct tag：旗標名稱、`PLAYCUE_` 環境變數、預設值、說明。
+  - 優先順序為旗標 > 環境變數 > YAML 設定檔（`--config`）> 預設值（ADR 0016）。kong 原本讓設定檔蓋過環境變數，由 `cli.go` 的 `yamlLoader` 修正。
+  - log 使用 `log/slog`，`--log-format json|text`、`--log-level`（ADR 0018）。
+  - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

@@ -1,0 +1,20 @@
+// playcue 是 Playcue 唯一的執行檔，以子指令提供各種功能。
+package main
+
+import (
+	"os"
+
+	"github.com/alecthomas/kong"
+)
+
+func main() {
+	var cli CLI
+	ctx, err := parse(&cli, os.Args[1:], kong.Exit(os.Exit))
+	if err != nil {
+		// parse 已在錯誤時印出訊息並結束，這裡只是保險。
+		os.Exit(2)
+	}
+	logger, err := cli.newLogger(os.Stderr)
+	ctx.FatalIfErrorf(err)
+	ctx.FatalIfErrorf(ctx.Run(&cli.Globals, logger))
+}

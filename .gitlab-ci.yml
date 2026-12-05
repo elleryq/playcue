@@ -1,0 +1,36 @@
+# 最小的 CI：格式檢查、vet、測試、建置。lint 於 #6 補上。
+# 有這個檔案後，GitLab 不會再套用 Auto DevOps。
+
+default:
+  image: golang:1.26
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .cache/go-mod/
+
+variables:
+  GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
+  GOFLAGS: -mod=readonly
+
+stages:
+  - test
+  - build
+
+test:
+  stage: test
+  script:
+    - test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt 檢查失敗"; exit 1; }
+    - make vet
+    - go test -race ./...
+
+build:
+  stage: build
+  script:
+    - make build
+    - ./bin/playcue version
+  artifacts:
+    paths:
+      - bin/playcue
+    expire_in: 1 week
