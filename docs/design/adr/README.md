@@ -32,3 +32,4 @@
 | [0016](0016-startup-configuration.md) | 啟動設定：旗標、環境變數、設定檔 | 已採用 |
 | [0017](0017-cli-kong.md) | CLI 框架：kong | 已採用 |
 | [0018](0018-logging-slog.md) | Log：log/slog | 已採用 |
+| [0019](0019-lint-golangci-lint.md) | Lint：golangci-lint | 已採用 |
