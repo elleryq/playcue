@@ -95,6 +95,17 @@ func TestDecode(t *testing.T) {
 		{"AD_HOC_COMMANDS", `[1]`, nil, false},
 		{"AWX_TASK_ENV", `{"HTTPS_PROXY": "http://proxy:3128"}`, map[string]any{"HTTPS_PROXY": "http://proxy:3128"}, true},
 		{"AWX_TASK_ENV", `[]`, nil, false},
+		{"AWX_TASK_ENV", `{"RETRIES": 3, "NESTED": {"N": 1.5}}`, map[string]any{"RETRIES": float64(3), "NESTED": map[string]any{"N": 1.5}}, true},
+		// 單一值之後還有多餘的內容
+		{"DEFAULT_JOB_TIMEOUT", `3600]`, nil, false},
+		{"LOG_AGGREGATOR_LEVEL", `"DEBUG"}`, nil, false},
+		{"AWX_TASK_ENV", `{"A": "x"}}`, nil, false},
+		{"ACTIVITY_STREAM_ENABLED", ``, nil, false},
+		// PostgreSQL 的 jsonb 不接受 \u0000
+		{"TOWER_URL_BASE", `"a\u0000b"`, nil, false},
+		{"AD_HOC_COMMANDS", `["ok", "a\u0000b"]`, nil, false},
+		{"AWX_TASK_ENV", `{"A": {"B": ["x\u0000"]}}`, nil, false},
+		{"AWX_TASK_ENV", `{"A\u0000": "x"}`, nil, false},
 	}
 	for _, tt := range tests {
 		d := r.byKey[tt.key]
@@ -106,5 +117,58 @@ func TestDecode(t *testing.T) {
 		if tt.ok && !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s %s = %#v, want %#v", tt.key, tt.raw, got, tt.want)
 		}
+	}
+}
+
+// Lookup 與 Definitions 回傳的內容被修改時，不影響註冊表。
+func TestDefinitionsAreCopies(t *testing.T) {
+	r := newTestRegistry(t)
+
+	d, _ := r.Lookup("AD_HOC_COMMANDS")
+	d.Default.([]string)[0] = "raw"
+	ld, _ := r.Lookup("DEFAULT_JOB_TIMEOUT")
+	*ld.Min = 100
+	for _, d := range r.Definitions("system") {
+		if len(d.Choices) > 0 {
+			d.Choices[0] = "TRACE"
+		}
+	}
+
+	if got, _ := r.Lookup("AD_HOC_COMMANDS"); got.Default.([]string)[0] != "command" {
+		t.Errorf("default changed: %v", got.Default)
+	}
+	if got, _ := r.Lookup("DEFAULT_JOB_TIMEOUT"); *got.Min != 0 {
+		t.Errorf("min changed: %d", *got.Min)
+	}
+	if got, _ := r.Lookup("LOG_AGGREGATOR_LEVEL"); got.Choices[0] != "DEBUG" {
+		t.Errorf("choices changed: %v", got.Choices)
+	}
+}
+
+// Register 不與呼叫端共用 Min 等指標。
+func TestRegisterCopiesInput(t *testing.T) {
+	r := newTestRegistry(t)
+	limit := int64(10)
+	choices := []string{"a", "b"}
+	r.MustRegister(
+		Definition{Key: "X", Category: "jobs", Type: Int, Default: 0, Max: &limit},
+		Definition{Key: "Y", Category: "jobs", Type: String, Default: "a", Choices: choices},
+	)
+	limit = 0
+	choices[0] = "z"
+	if d, _ := r.Lookup("X"); *d.Max != 10 {
+		t.Errorf("max = %d, want 10", *d.Max)
+	}
+	if d, _ := r.Lookup("Y"); d.Choices[0] != "a" {
+		t.Errorf("choices = %v", d.Choices)
+	}
+}
+
+func TestObjectDefaultNumbers(t *testing.T) {
+	r := newTestRegistry(t)
+	r.MustRegister(Definition{Key: "RETRY", Category: "jobs", Type: Object, Default: map[string]any{"retries": 3}})
+	d, _ := r.Lookup("RETRY")
+	if got := d.Default.(map[string]any)["retries"]; got != float64(3) {
+		t.Errorf("retries = %#v, want float64(3)", got)
 	}
 }

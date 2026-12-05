@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -58,11 +59,15 @@ type Store struct {
 	reg    *Registry
 	pool   *pgxpool.Pool
 	logger *slog.Logger
+
+	// warned 記錄已經警告過的無效值（key → 原始 JSON），同一筆值只警告一次。
+	mu     sync.Mutex
+	warned map[string]string
 }
 
 // NewStore 建立 Store。
 func NewStore(reg *Registry, pool *pgxpool.Pool, logger *slog.Logger) *Store {
-	return &Store{reg: reg, pool: pool, logger: logger}
+	return &Store{reg: reg, pool: pool, logger: logger, warned: map[string]string{}}
 }
 
 // Registry 回傳設定的註冊表。
@@ -75,11 +80,11 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 		return Value{}, fmt.Errorf("%w: %s", ErrUnknownSetting, key)
 	}
 	if d.ReadOnly {
-		return Value{Key: key, Value: d.Default}, nil
+		return Value{Key: key, Value: cloneValue(d.Default)}, nil
 	}
 	row, err := db.New(s.pool).GetSetting(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Value{Key: key, Value: d.Default}, nil
+		return Value{Key: key, Value: cloneValue(d.Default)}, nil
 	}
 	if err != nil {
 		return Value{}, fmt.Errorf("get setting %s: %w", key, err)
@@ -104,7 +109,7 @@ func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 		}
 		row, ok := stored[d.Key]
 		if !ok || d.ReadOnly {
-			out = append(out, Value{Key: d.Key, Value: d.Default})
+			out = append(out, Value{Key: d.Key, Value: cloneValue(d.Default)})
 			continue
 		}
 		out = append(out, s.value(d, row))
@@ -116,6 +121,8 @@ func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 // 並回傳列出所有錯誤的 ValidationError。
 func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) error {
 	invalid := ValidationError{}
+	// 寫入重新 marshal 的值，而不是原始輸入，確保存進資料庫的是正規化的 JSON。
+	encoded := make(map[string]json.RawMessage, len(values))
 	for key, raw := range values {
 		d, ok := s.reg.byKey[key]
 		switch {
@@ -124,9 +131,17 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 		case d.ReadOnly:
 			invalid[key] = ErrReadOnly.Error()
 		default:
-			if _, err := d.decode(raw); err != nil {
+			v, err := d.decode(raw)
+			if err != nil {
 				invalid[key] = err.Error()
+				continue
 			}
+			b, err := json.Marshal(v)
+			if err != nil {
+				invalid[key] = err.Error()
+				continue
+			}
+			encoded[key] = b
 		}
 	}
 	if len(invalid) > 0 {
@@ -135,8 +150,8 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := db.New(tx)
 		// 依名稱排序，多個交易同時修改時以相同順序取得 row lock。
-		for _, key := range slices.Sorted(maps.Keys(values)) {
-			if err := q.UpsertSetting(ctx, db.UpsertSettingParams{Key: key, Value: values[key]}); err != nil {
+		for _, key := range slices.Sorted(maps.Keys(encoded)) {
+			if err := q.UpsertSetting(ctx, db.UpsertSettingParams{Key: key, Value: encoded[key]}); err != nil {
 				return fmt.Errorf("set setting %s: %w", key, err)
 			}
 		}
@@ -206,12 +221,22 @@ func get[T any](ctx context.Context, s *Store, key string, want Type) (T, error)
 }
 
 // value 解析資料庫中的值。值不符合目前的定義時（例如升級後定義改變），
-// 記錄警告並改用預設值，避免一筆舊資料讓整個功能無法運作。
+// 改用預設值，避免一筆舊資料讓整個功能無法運作；同一筆值只警告一次。
 func (s *Store) value(d *Definition, row db.Setting) Value {
 	v, err := d.decode(row.Value)
 	if err != nil {
-		s.logger.Warn("stored setting is invalid; using default", "key", d.Key, "error", err)
-		return Value{Key: d.Key, Value: d.Default}
+		s.warnInvalid(d.Key, row.Value, err)
+		return Value{Key: d.Key, Value: cloneValue(d.Default)}
 	}
 	return Value{Key: d.Key, Value: v, Modified: &row.Modified}
+}
+
+func (s *Store) warnInvalid(key string, raw json.RawMessage, err error) {
+	s.mu.Lock()
+	seen := s.warned[key] == string(raw)
+	s.warned[key] = string(raw)
+	s.mu.Unlock()
+	if !seen {
+		s.logger.Warn("stored setting is invalid; using default until it is changed or reset", "key", key, "error", err)
+	}
 }

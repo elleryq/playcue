@@ -1,10 +1,12 @@
 package settings
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/elleryq/playcue/internal/store"
@@ -155,5 +157,95 @@ func TestStoreInvalidStoredValue(t *testing.T) {
 	}
 	if _, err := s.List(ctx, ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Set 對 jsonb 無法儲存的值回傳 ValidationError，而不是資料庫錯誤。
+func TestStoreSetRejectsValuesPostgresCannotStore(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	for key, value := range map[string]string{
+		"AWX_TASK_ENV":        `{"A":"x\u0000y"}`,
+		"DEFAULT_JOB_TIMEOUT": `3600]`,
+	} {
+		err := s.Set(ctx, map[string]json.RawMessage{key: raw(value)})
+		if _, ok := errors.AsType[ValidationError](err); !ok {
+			t.Errorf("Set %s=%s: err = %v, want ValidationError", key, value, err)
+		}
+	}
+}
+
+// 寫入的是正規化後的 JSON；Go 會把孤立的 surrogate 換成 U+FFFD，jsonb 才能接受。
+func TestStoreSetNormalizesJSON(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	if err := s.Set(ctx, map[string]json.RawMessage{"TOWER_URL_BASE": raw(`"x\ud800"`)}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.String(ctx, "TOWER_URL_BASE"); err != nil || got != "x\uFFFD" {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+// 呼叫端修改回傳的值，不會影響之後讀到的預設值。
+func TestStoreReturnsCopiesOfDefaults(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+
+	l, err := s.StringList(ctx, "AD_HOC_COMMANDS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l[0] = "raw"
+	v, _ := s.Get(ctx, "AWX_TASK_ENV")
+	v.Value.(map[string]any)["X"] = "y"
+	values, _ := s.List(ctx, "jobs")
+	for _, v := range values {
+		if v.Key == "AD_HOC_COMMANDS" {
+			v.Value.([]string)[1] = "raw"
+		}
+	}
+
+	if l, _ := s.StringList(ctx, "AD_HOC_COMMANDS"); !reflect.DeepEqual(l, []string{"command", "shell"}) {
+		t.Errorf("default changed: %v", l)
+	}
+	if v, _ := s.Get(ctx, "AWX_TASK_ENV"); len(v.Value.(map[string]any)) != 0 {
+		t.Errorf("default changed: %v", v.Value)
+	}
+}
+
+// 同一筆無效的值只警告一次；值改變後再警告。
+func TestStoreWarnsOncePerInvalidValue(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	var buf bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&buf, nil))
+
+	insert := func(value string) {
+		t.Helper()
+		_, err := s.pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('DEFAULT_JOB_TIMEOUT', $1)
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(`"soon"`)
+	for range 3 {
+		if _, err := s.Get(ctx, "DEFAULT_JOB_TIMEOUT"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.List(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(buf.String(), "stored setting is invalid"); n != 1 {
+		t.Errorf("warnings = %d, want 1:\n%s", n, buf.String())
+	}
+	insert(`"later"`)
+	if _, err := s.Get(ctx, "DEFAULT_JOB_TIMEOUT"); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "stored setting is invalid"); n != 2 {
+		t.Errorf("warnings = %d, want 2", n)
 	}
 }

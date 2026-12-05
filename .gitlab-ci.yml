@@ -41,15 +41,12 @@ sqlc:
   stage: test
   variables:
     GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+  # sqlc 的相依套件不在 go.sum 中，使用獨立的 cache，不與其他 job 互相覆蓋。
   cache:
-    - key:
-        files:
-          - go.sum
-      paths:
-        - .cache/go-mod/
-    - key: sqlc-v1.31.1
-      paths:
-        - .cache/go-build/
+    key: sqlc-v1.31.1 # 與 Makefile 的 SQLC_VERSION 一致
+    paths:
+      - .cache/go-mod/
+      - .cache/go-build/
   script:
     - make sqlc-check
 

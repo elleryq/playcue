@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 // Type 是設定值的型別。
@@ -18,7 +19,7 @@ const (
 	Int                        // int64
 	String                     // string
 	StringList                 // []string
-	Object                     // map[string]any
+	Object                     // map[string]any，其中的數字為 float64
 )
 
 func (t Type) String() string {
@@ -121,7 +122,7 @@ func (r *Registry) Register(d Definition) error {
 		return fmt.Errorf("settings: %s: invalid default: %w", d.Key, err)
 	}
 	d.Default = def
-	d.Choices = slices.Clone(d.Choices)
+	d = d.clone() // 不與呼叫端共用 Choices、Min、Max
 	r.defs = append(r.defs, &d)
 	r.byKey[d.Key] = &d
 	return nil
@@ -142,7 +143,7 @@ func (r *Registry) Lookup(key string) (Definition, bool) {
 	if !ok {
 		return Definition{}, false
 	}
-	return *d, true
+	return d.clone(), true
 }
 
 // Categories 依註冊順序回傳所有分類。
@@ -155,7 +156,7 @@ func (r *Registry) Definitions(category string) []Definition {
 	var out []Definition
 	for _, d := range r.defs {
 		if category == "" || d.Category == category {
-			out = append(out, *d)
+			out = append(out, d.clone())
 		}
 	}
 	return out
@@ -170,24 +171,42 @@ func (r *Registry) category(slug string) *Category {
 	return nil
 }
 
-// decode 依定義解析並驗證 JSON 值，回傳對應的 Go 值。
+// decode 依定義解析並驗證 JSON 值，回傳對應的 Go 值（見 [Type]）。
+//
+// Object 內的數字依 encoding/json 的慣例解析成 float64。
 func (d *Definition) decode(raw json.RawMessage) (any, error) {
+	// 只接受單一個完整的 JSON 值，例如 `3600]` 或 `1 2` 都視為錯誤。
+	if !json.Valid(raw) {
+		return nil, errors.New("invalid JSON")
+	}
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		if d.AllowNull {
 			return nil, nil
 		}
 		return nil, errors.New("this field may not be null")
 	}
+	v, err := d.decodeValue(raw)
+	if err != nil {
+		return nil, err
+	}
+	// PostgreSQL 的 jsonb 不接受 \u0000。
+	if containsNUL(v) {
+		return nil, errors.New("null characters are not allowed")
+	}
+	return v, nil
+}
+
+func (d *Definition) decodeValue(raw json.RawMessage) (any, error) {
 	switch d.Type {
 	case Bool:
 		var v bool
-		if err := strictUnmarshal(raw, &v); err != nil {
+		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, errors.New("must be a valid boolean")
 		}
 		return v, nil
 	case Int:
 		var v int64
-		if err := strictUnmarshal(raw, &v); err != nil {
+		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, errors.New("a valid integer is required")
 		}
 		if d.Min != nil && v < *d.Min {
@@ -199,7 +218,7 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 		return v, nil
 	case String:
 		var v string
-		if err := strictUnmarshal(raw, &v); err != nil {
+		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, errors.New("not a valid string")
 		}
 		if len(d.Choices) > 0 && !slices.Contains(d.Choices, v) {
@@ -208,7 +227,7 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 		return v, nil
 	case StringList:
 		var v []string
-		if err := strictUnmarshal(raw, &v); err != nil {
+		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, errors.New("expected a list of strings")
 		}
 		if v == nil {
@@ -217,7 +236,7 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 		return v, nil
 	case Object:
 		var v map[string]any
-		if err := strictUnmarshal(raw, &v); err != nil || v == nil {
+		if err := json.Unmarshal(raw, &v); err != nil || v == nil {
 			return nil, errors.New("expected a dictionary of items")
 		}
 		return v, nil
@@ -226,15 +245,57 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 	}
 }
 
-// strictUnmarshal 解析單一 JSON 值，不接受多餘的內容。
-func strictUnmarshal(raw json.RawMessage, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(v); err != nil {
-		return err
+// containsNUL 回傳解析後的值中，是否有字串（含 map 的 key）包含 NUL 字元。
+func containsNUL(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.ContainsRune(v, 0)
+	case []string:
+		return slices.ContainsFunc(v, func(s string) bool { return strings.ContainsRune(s, 0) })
+	case []any:
+		return slices.ContainsFunc(v, containsNUL)
+	case map[string]any:
+		for k, e := range v {
+			if strings.ContainsRune(k, 0) || containsNUL(e) {
+				return true
+			}
+		}
 	}
-	if dec.More() {
-		return errors.New("unexpected data after value")
+	return false
+}
+
+// cloneValue 深層複製解析後的值，避免呼叫端修改到註冊表中的預設值。
+func cloneValue(v any) any {
+	switch v := v.(type) {
+	case []string:
+		return slices.Clone(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = cloneValue(e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			out[k] = cloneValue(e)
+		}
+		return out
+	default:
+		return v // bool、int64、float64、string、nil 都是值型別
 	}
-	return nil
+}
+
+// clone 深層複製定義，讓 Lookup 與 Definitions 回傳的內容可以安全修改。
+func (d *Definition) clone() Definition {
+	c := *d
+	c.Default = cloneValue(d.Default)
+	c.Choices = slices.Clone(d.Choices)
+	if d.Min != nil {
+		c.Min = new(*d.Min)
+	}
+	if d.Max != nil {
+		c.Max = new(*d.Max)
+	}
+	return c
 }
