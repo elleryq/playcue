@@ -340,4 +340,13 @@ playcue/
 
 ## 技術選型
 
-PostgreSQL 存取方式、migration 工具、HTTP router、設定與 log 處理等，在實作開始時以 ADR 逐項決定。
+| 項目 | 選擇 | ADR |
+| --- | --- | --- |
+| PostgreSQL 存取 | pgx v5 + sqlc + 自寫的 filter 組裝 | [0013](adr/0013-postgresql-access.md) |
+| Migration | goose（embed 進執行檔，advisory lock） | [0014](adr/0014-migrations-goose.md) |
+| HTTP router | 標準函式庫 `net/http.ServeMux` | [0015](adr/0015-http-router-stdlib.md) |
+| 啟動設定 | 旗標 > `PLAYCUE_` 環境變數 > YAML 設定檔 > 預設值；機密支援 `_FILE` | [0016](adr/0016-startup-configuration.md) |
+| CLI | kong | [0017](adr/0017-cli-kong.md) |
+| Log | `log/slog` | [0018](adr/0018-logging-slog.md) |
+
+其他技術選擇在實作時遇到再以 ADR 決定。
