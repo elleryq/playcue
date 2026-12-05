@@ -25,7 +25,7 @@ go test ./cmd/playcue -run 'TestConfigPrecedence/flag' # 執行單一子測試
 go run ./cmd/playcue serve --role all --log-format text
 ```
 
-目前還沒有 CI 與 lint 工具；新增時同步更新本節。
+CI 定義在 `.gitlab-ci.yml`：gofmt 檢查、`make vet`、`go test -race`、`make build`。目前還沒有 lint 工具（#6），新增時同步更新本節。
 
 ## 程式結構
 
