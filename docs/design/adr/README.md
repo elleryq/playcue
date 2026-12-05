@@ -1,0 +1,28 @@
+# 架構決策紀錄（ADR）
+
+重要的設計決策各寫成一份 ADR，保留決策當時的脈絡、考慮過的選項與後果。整體範圍與方向見 [`../scope.md`](../scope.md)。
+
+## 使用方式
+
+- 新增 ADR：複製 [`template.md`](template.md)，取下一個編號，檔名為 `NNNN-簡短英文描述.md`，並更新下方索引。
+- 已採用的 ADR 不改寫內容。決策改變時新增一份 ADR，並把舊的狀態改為「已取代」。
+- 只能引用公開的上游專案與公開文件。
+
+規則的完整說明見 [0001](0001-record-architecture-decisions.md)。
+
+## 索引
+
+| 編號 | 標題 | 狀態 |
+| --- | --- | --- |
+| [0001](0001-record-architecture-decisions.md) | 以 ADR 記錄架構決策 | 已採用 |
+| [0002](0002-single-binary-postgresql-only.md) | 單一執行檔、以 controller 為核心、只依賴 PostgreSQL | 已採用 |
+| [0003](0003-api-compatibility-scope.md) | API 相容範圍：controller API 與部分 gateway API | 已採用 |
+| [0004](0004-control-plane-runs-no-ee.md) | 控制平面不執行 EE | 已採用 |
+| [0005](0005-executors-receptor-and-kubernetes.md) | 執行器介面：內嵌 receptor 與 Kubernetes pod | 已採用 |
+| [0006](0006-runner-streaming-in-go.md) | ansible-runner 的 transmit／process 以 Go 實作 | 已採用 |
+| [0007](0007-project-sync-and-snapshots.md) | Project 同步與不可變快照 | 已採用 |
+| [0008](0008-process-roles.md) | 行程角色：api、worker、all | 已採用 |
+| [0009](0009-rbac-model.md) | RBAC：單一模型，舊角色 API 以轉換層提供 | 已採用 |
+| [0010](0010-project-name.md) | 專案名稱：Playcue | 已採用 |
+| [0011](0011-repository-layout.md) | Repository 配置與 Go module 結構 | 已採用 |
+| [0012](0012-license-apache-2.md) | 授權：Apache-2.0 | 已採用 |

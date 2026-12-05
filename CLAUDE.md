@@ -14,6 +14,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 開發機器已安裝 Go 1.26，但 `go` 不在 PATH 上，請使用完整路徑 `/usr/lib/go-1.26/bin/go`，或先執行 `export PATH=/usr/lib/go-1.26/bin:$PATH`。
 
+## 設計文件與 ADR
+
+- `docs/design/scope.md`：目前的整體範圍與方向。
+- `docs/design/adr/`：架構決策紀錄。重要的設計選擇（技術選型、相容範圍、與 AWX 不同的做法）在實作前先寫 ADR，以 MR 合併；格式見 `template.md`，新增時更新 `README.md` 的索引。
+- 已採用的 ADR 不改寫內容；決策改變時新增 ADR，並把舊的狀態改為「已取代」。
+- 實作與 ADR 或 scope.md 衝突時，先提出討論，不要自行偏離。
+
 ## 本 repo 是公開的
 
 本 repo（GitLab `cowork/playcue`）會 push mirror 到公開的 GitHub `elleryq/playcue`。所有內容（程式碼、文件、commit 訊息、issue 引用）都必須可以公開：
