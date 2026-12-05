@@ -1,0 +1,23 @@
+# 建置產物
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Go
+/vendor/
+go.work
+go.work.sum
+
+# 編輯器與系統
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# 本機設定與機密
+.env
+*.local
+.claude/settings.local.json
