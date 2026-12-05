@@ -33,3 +33,4 @@
 | [0017](0017-cli-kong.md) | CLI 框架：kong | 已採用 |
 | [0018](0018-logging-slog.md) | Log：log/slog | 已採用 |
 | [0019](0019-lint-golangci-lint.md) | Lint：golangci-lint | 已採用 |
+| [0020](0020-serve-does-not-migrate.md) | serve 不自動執行 migration | 已採用 |

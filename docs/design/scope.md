@@ -343,7 +343,7 @@ playcue/
 | 項目 | 選擇 | ADR |
 | --- | --- | --- |
 | PostgreSQL 存取 | pgx v5 + sqlc + 自寫的 filter 組裝 | [0013](adr/0013-postgresql-access.md) |
-| Migration | goose（embed 進執行檔，advisory lock） | [0014](adr/0014-migrations-goose.md) |
+| Migration | goose（embed 進執行檔，advisory lock）；`serve` 不自動執行 | [0014](adr/0014-migrations-goose.md)、[0020](adr/0020-serve-does-not-migrate.md) |
 | HTTP router | 標準函式庫 `net/http.ServeMux` | [0015](adr/0015-http-router-stdlib.md) |
 | 啟動設定 | 旗標 > `PLAYCUE_` 環境變數 > YAML 設定檔 > 預設值；機密支援 `_FILE` | [0016](adr/0016-startup-configuration.md) |
 | CLI | kong | [0017](adr/0017-cli-kong.md) |
