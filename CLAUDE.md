@@ -17,15 +17,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 export PATH=/usr/lib/go-1.26/bin:$PATH
 make build                     # 產生 bin/playcue，版本由 git describe 注入
-make test                      # go test ./...
-make vet                       # go vet ./...
-make fmt                       # gofmt -w .
+make test                      # go test -race ./...
+make lint                      # golangci-lint run（設定在 .golangci.yml，ADR 0019）
+make fmt                       # golangci-lint fmt（gofmt + goimports）
+make vet                       # go vet ./...（lint 已包含 govet）
 go test ./cmd/playcue -run TestConfigPrecedence        # 執行單一測試
 go test ./cmd/playcue -run 'TestConfigPrecedence/flag' # 執行單一子測試
 go run ./cmd/playcue serve --role all --log-format text
 ```
 
-CI 定義在 `.gitlab-ci.yml`：gofmt 檢查、`make vet`、`go test -race`、`make build`。目前還沒有 lint 工具（#6），新增時同步更新本節。
+- `make lint` 預設以 `go run` 執行固定版本的 golangci-lint，第一次會比較久；本機已安裝時可用 `make lint GOLANGCI_LINT=golangci-lint`。
+- 升級 golangci-lint 時，Makefile 的 `GOLANGCI_LINT_VERSION` 與 `.gitlab-ci.yml` 的映像檔 tag 要一起改。
+- 需要資料庫的測試讀取 `PLAYCUE_TEST_DATABASE_URL`，未設定時要 `t.Skip`。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
+
+CI（`.gitlab-ci.yml`）：`lint`、`test` 並行，通過後跑 `build`。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
 ## 程式結構
 

@@ -1,0 +1,41 @@
+# golangci-lint 設定（見 docs/design/adr/0019-lint-golangci-lint.md）。
+version: "2"
+
+linters:
+  # standard：errcheck、govet、ineffassign、staticcheck、unused
+  default: standard
+  enable:
+    - bodyclose     # HTTP response body 未關閉
+    - errorlint     # 用 errors.Is／errors.As 比對包裝過的錯誤
+    - gocritic      # 常見的寫法問題
+    - gosec         # 安全性檢查（本專案處理 credential）
+    - misspell      # 英文拼字
+    - modernize     # 改用新版 Go 的寫法
+    - noctx         # 網路與 DB 呼叫要帶 context
+    - nolintlint    # //nolint 必須指定 linter 並說明理由
+    - unconvert     # 不必要的型別轉換
+    - usestdlibvars # 使用標準函式庫的常數（http.MethodGet 等）
+  settings:
+    gosec:
+      excludes:
+        - G104 # 與 errcheck 重複
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # 測試中的檔案路徑與權限由測試本身控制。
+      - path: _test\.go
+        linters:
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/elleryq/playcue

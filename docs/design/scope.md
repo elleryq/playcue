@@ -348,5 +348,6 @@ playcue/
 | 啟動設定 | 旗標 > `PLAYCUE_` 環境變數 > YAML 設定檔 > 預設值；機密支援 `_FILE` | [0016](adr/0016-startup-configuration.md) |
 | CLI | kong | [0017](adr/0017-cli-kong.md) |
 | Log | `log/slog` | [0018](adr/0018-logging-slog.md) |
+| Lint | golangci-lint v2 | [0019](adr/0019-lint-golangci-lint.md) |
 
 其他技術選擇在實作時遇到再以 ADR 決定。
