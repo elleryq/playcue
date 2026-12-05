@@ -28,7 +28,15 @@ go run ./cmd/playcue serve --role all --log-format text
 
 - `make lint` 預設以 `go run` 執行固定版本的 golangci-lint，第一次會比較久；本機已安裝時可用 `make lint GOLANGCI_LINT=golangci-lint`。
 - 升級 golangci-lint 時，Makefile 的 `GOLANGCI_LINT_VERSION` 與 `.gitlab-ci.yml` 的映像檔 tag 要一起改。
-- 需要資料庫的測試讀取 `PLAYCUE_TEST_DATABASE_URL`，未設定時要 `t.Skip`。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
+- 需要資料庫的測試用 `internal/store/storetest`：`storetest.NewDatabase(t)` 建立該測試專用的空資料庫並回傳連線字串，測試結束時刪除；沒有設定 `PLAYCUE_TEST_DATABASE_URL` 時略過測試。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
+- 本機測試資料庫：
+
+  ```sh
+  make test-db-up      # 以 podman 或 docker 啟動 postgres:17（127.0.0.1:55432），並印出要 export 的變數
+  export PLAYCUE_TEST_DATABASE_URL="postgres://playcue:playcue@localhost:55432/playcue_test?sslmode=disable"
+  make test
+  make test-db-down
+  ```
 
 CI（`.gitlab-ci.yml`）：`lint`、`test` 並行，通過後跑 `build`。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
@@ -38,8 +46,11 @@ CI（`.gitlab-ci.yml`）：`lint`、`test` 並行，通過後跑 `build`。modul
   - 設定項集中在 struct tag：旗標名稱、`PLAYCUE_` 環境變數、預設值、說明。
   - 優先順序為旗標 > 環境變數 > YAML 設定檔（`--config`）> 預設值（ADR 0016）。kong 原本讓設定檔蓋過環境變數，由 `cli.go` 的 `yamlLoader` 修正。
   - log 使用 `log/slog`，`--log-format json|text`、`--log-level`（ADR 0018）。
+  - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
+  - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
+- `internal/store/`：`Open` 建立 pgxpool 連線池；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

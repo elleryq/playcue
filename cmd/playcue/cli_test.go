@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/alecthomas/kong"
+
+	"github.com/elleryq/playcue/internal/store"
+	"github.com/elleryq/playcue/internal/store/storetest"
 )
 
 func mustParse(t *testing.T, args ...string) (*CLI, *kong.Context) {
@@ -118,5 +122,72 @@ func TestPrintVersion(t *testing.T) {
 	}
 	if !strings.HasPrefix(buf.String(), "playcue ") {
 		t.Errorf("unexpected output: %q", buf.String())
+	}
+}
+
+func TestDatabaseURLFromFile(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "database-url")
+	if err := os.WriteFile(secret, []byte("postgres://u:p@db/playcue\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("file env", func(t *testing.T) {
+		t.Setenv("PLAYCUE_DATABASE_URL_FILE", secret)
+		cli, _ := mustParse(t, "migrate")
+		if want := "postgres://u:p@db/playcue"; cli.DatabaseURL != want {
+			t.Errorf("database URL = %q, want %q", cli.DatabaseURL, want)
+		}
+	})
+
+	t.Run("file env over config file", func(t *testing.T) {
+		config := writeConfig(t, "database-url: postgres://from-config/db\n")
+		t.Setenv("PLAYCUE_DATABASE_URL_FILE", secret)
+		cli, _ := mustParse(t, "--config", config, "migrate")
+		if want := "postgres://u:p@db/playcue"; cli.DatabaseURL != want {
+			t.Errorf("database URL = %q, want %q", cli.DatabaseURL, want)
+		}
+	})
+
+	t.Run("flag over file env", func(t *testing.T) {
+		t.Setenv("PLAYCUE_DATABASE_URL_FILE", secret)
+		cli, _ := mustParse(t, "--database-url", "postgres://from-flag/db", "migrate")
+		if want := "postgres://from-flag/db"; cli.DatabaseURL != want {
+			t.Errorf("database URL = %q, want %q", cli.DatabaseURL, want)
+		}
+	})
+
+	t.Run("both env and file env", func(t *testing.T) {
+		t.Setenv("PLAYCUE_DATABASE_URL", "postgres://from-env/db")
+		t.Setenv("PLAYCUE_DATABASE_URL_FILE", secret)
+		var cli CLI
+		_, err := parse(&cli, []string{"migrate"}, kong.Exit(func(int) {}), kong.Writers(&bytes.Buffer{}, &bytes.Buffer{}))
+		if err == nil || !strings.Contains(err.Error(), "both PLAYCUE_DATABASE_URL and PLAYCUE_DATABASE_URL_FILE") {
+			t.Errorf("err = %v, want conflict error", err)
+		}
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		t.Setenv("PLAYCUE_DATABASE_URL_FILE", filepath.Join(t.TempDir(), "missing"))
+		var cli CLI
+		_, err := parse(&cli, []string{"migrate"}, kong.Exit(func(int) {}), kong.Writers(&bytes.Buffer{}, &bytes.Buffer{}))
+		if err == nil {
+			t.Error("expected error for missing file")
+		}
+	})
+}
+
+func TestMigrateCmd(t *testing.T) {
+	dsn := storetest.NewDatabase(t)
+	logger := slog.New(slog.DiscardHandler)
+	g := &Globals{DatabaseURL: dsn}
+	if err := (&MigrateCmd{}).Run(g, logger); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrateRequiresDatabaseURL(t *testing.T) {
+	err := (&MigrateCmd{}).Run(&Globals{}, slog.New(slog.DiscardHandler))
+	if !errors.Is(err, store.ErrNoDatabaseURL) {
+		t.Errorf("err = %v, want ErrNoDatabaseURL", err)
 	}
 }
