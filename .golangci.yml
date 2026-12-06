@@ -6,6 +6,7 @@ linters:
   default: standard
   enable:
     - bodyclose     # HTTP response body 未關閉
+    - depguard      # 套件邊界（例如只有 receptor 執行器可以 import receptor）
     - errorlint     # 用 errors.Is／errors.As 比對包裝過的錯誤
     - gocritic      # 常見的寫法問題
     - gosec         # 安全性檢查（本專案處理 credential）
@@ -16,6 +17,15 @@ linters:
     - unconvert     # 不必要的型別轉換
     - usestdlibvars # 使用標準函式庫的常數（http.MethodGet 等）
   settings:
+    depguard:
+      rules:
+        receptor:
+          files:
+            - $all
+            - "!**/internal/executor/receptor/**"
+          deny:
+            - pkg: github.com/ansible/receptor
+              desc: 只有 internal/executor/receptor 可以 import receptor 的套件（ADR 0021）
     gosec:
       excludes:
         - G104 # 與 errcheck 重複

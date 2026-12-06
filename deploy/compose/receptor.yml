@@ -1,0 +1,26 @@
+---
+# 執行節點的 receptor 設定。控制平面主動連到 27199（mTLS）；送出工作的
+# control service 也要求 mTLS，ansible-runner 工作要求簽章（ADR 0021）。
+- node:
+    id: exec
+- log-level: info
+- tls-server:
+    name: tls_server
+    cert: /etc/receptor/certs/exec.crt
+    key: /etc/receptor/certs/exec.key
+    clientcas: /etc/receptor/certs/ca.crt
+    requireclientcert: true
+- tcp-listener:
+    port: 27199
+    tls: tls_server
+- work-verification:
+    publickey: /etc/receptor/certs/work_public.pem
+- control-service:
+    service: control
+    filename: /tmp/receptor.sock
+    tls: tls_server
+- work-command:
+    worktype: ansible-runner
+    command: ansible-runner
+    params: worker
+    verifysignature: true

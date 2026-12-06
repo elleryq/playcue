@@ -1,0 +1,88 @@
+# compose 範例：控制平面加一個執行節點
+
+Playcue 的最小部署（[ADR 0004](../../docs/design/adr/0004-control-plane-runs-no-ee.md)）：PostgreSQL、playcue，以及一個以社群映像檔組成的執行節點。
+
+```text
+┌──────────┐   ┌─────────┐
+│ postgres │◀──│ playcue │  serve --role all，127.0.0.1:8080
+└──────────┘   └─────────┘
+               ┌─────────────────────────────────────────────┐
+  mTLS ──────▶ │ exec（receptor，127.0.0.1:27199）            │
+               │   └─ ansible-runner worker                  │
+               │        └─ rootless podman ─▶ EE（awx-ee）    │
+               └─────────────────────────────────────────────┘
+```
+
+- `migrate`：一次性的 service，在 `serve` 之前執行 `playcue migrate`（[ADR 0020](../../docs/design/adr/0020-serve-does-not-migrate.md)）。
+- `playcue`：以 `deploy/container/Containerfile` 建置。目前 `serve` 還不會送出 job，只提供 API（例如 `/api/v2/ping/`）。
+- `exec`：社群映像檔 `quay.io/ansible/receptor:v1.6.11`（已有 ansible-runner）加上 podman，見 `Containerfile.exec`。
+  - receptor 以 work-command 執行 `ansible-runner worker`。控制平面送出 `process_isolation` 參數後，ansible-runner 以 podman 在 EE 中執行 playbook。
+  - 與 AWX 的執行節點相同，podman 以 rootless 方式由 receptor 使用者執行。
+  - 容器內再執行 podman 需要 `privileged`。正式環境的執行節點建議用 VM。
+  - 連線與送出工作都要求 mTLS，工作要求簽章（[ADR 0021](../../docs/design/adr/0021-embed-receptor.md)）。
+
+## 啟動
+
+```sh
+cd deploy/compose
+./gen-certs.sh        # 產生 certs/：CA、exec 與 playcue 的憑證、工作簽章金鑰
+docker compose up -d --build
+curl http://127.0.0.1:8080/api/v2/ping/
+
+# 選用：先下載 EE（約 1.5 GB），避免第一個 job 等太久
+docker compose exec exec podman pull quay.io/ansible/awx-ee:latest
+```
+
+本機以 docker 測試過。podman compose 應該也能使用，但沒有實際測試。
+
+## 執行 playbook
+
+v0.2 還沒有 job API，以 `internal/executor/receptor` 的整合測試把 playbook 送到執行節點。測試以 node ID `playcue` 加入 mesh，連到 `localhost:27199`，送到執行節點 `exec`：
+
+```sh
+# 在 repo 根目錄
+export PLAYCUE_TEST_RECEPTOR_PEER=localhost:27199
+export PLAYCUE_TEST_RECEPTOR_CERTS=$PWD/deploy/compose/certs
+go test -count=1 -run TestMesh -v ./internal/executor/receptor/
+```
+
+測試涵蓋以下情境：
+
+| 情境 | 確認的內容 |
+| --- | --- |
+| successful | playbook 在 EE 中執行（工作目錄是 `/runner/project`）；`successful`、rc 0；結果可以從頭重讀；release 後本機的 unit 目錄已刪除 |
+| failed playbook | `failed`、rc 不為 0 |
+| cancel | 執行中取消，unit 狀態為 Canceled |
+
+EE 預設為 `quay.io/ansible/awx-ee:latest`，可以用 `PLAYCUE_TEST_EE_IMAGE` 指定其他映像檔。awx-ee 的版本 tag 停在 24.6.1，之後只持續發布 `latest`；需要固定版本時，指定 digest（`quay.io/ansible/awx-ee@sha256:...`）。
+
+執行節點上的 unit 可以用 receptorctl 查看：
+
+```sh
+docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
+```
+
+## 憑證
+
+`gen-certs.sh` 以 receptor 映像檔中的 `receptor --cert-*` 與 openssl 產生：
+
+| 檔案 | 用途 | 權限 |
+| --- | --- | --- |
+| `ca.crt`、`ca.key` | CA | `ca.key` 0600 |
+| `exec.crt`、`exec.key` | 執行節點，node ID `exec`，DNS 名稱 `exec`、`localhost` | 0644，容器內的 receptor（UID 998）要讀取 |
+| `playcue.crt`、`playcue.key` | 控制平面，node ID `playcue` | `playcue.key` 0600 |
+| `work_private.pem` | 控制平面簽署工作 | 0600 |
+| `work_public.pem` | 執行節點驗證簽章 | 0644 |
+
+- 執行節點只掛 `ca.crt`、`exec.crt`、`exec.key`、`work_public.pem`。執行節點執行使用者的 playbook，CA 私鑰與簽章私鑰不可放進去，否則拿到這些檔案的人可以簽發憑證、對工作簽章。
+- `exec.key` 是 0644，主機上的其他使用者也讀得到，這份範例只適合開發機。正式環境的執行節點應以自己的使用者持有私鑰，例如部署在 VM 上。
+
+同一個 node ID 在 mesh 上只能有一個節點。之後 `serve` 加入 mesh 時，要和整合測試使用不同的 node ID 與憑證。
+
+## 清除
+
+```sh
+docker compose down -v      # 連同 PostgreSQL 與 EE 映像檔的 volume
+docker rmi playcue:compose playcue-exec:compose
+rm -rf certs
+```
