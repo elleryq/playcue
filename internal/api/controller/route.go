@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,7 +22,7 @@ type endpoint struct {
 	name        string
 	description string
 	// handlers 依 HTTP 方法提供 handler。有 GET 時也會處理 HEAD；
-	// OPTIONS 由 route 自動提供。
+	// OPTIONS 由 route 自動提供。不可包含 HEAD 或 OPTIONS。
 	handlers map[string]http.HandlerFunc
 	// actions 回傳 OPTIONS metadata 中的 actions（方法 → 欄位資訊）。
 	// 沒有可描述的欄位（例如 ping）時為 nil。
@@ -34,6 +35,11 @@ type endpoint struct {
 //   - OPTIONS 回 200 與 metadata（name、description、renders、parses、actions）。
 //   - 其他方法回 405 與 {"detail": "Method \"X\" not allowed."}。
 func route(mux *http.ServeMux, pattern string, e endpoint) {
+	for _, m := range []string{http.MethodHead, http.MethodOptions} {
+		if _, ok := e.handlers[m]; ok {
+			panic(fmt.Sprintf("route %s: %s is provided by route and must not be in handlers", pattern, m))
+		}
+	}
 	allowed := allowedMethods(e.handlers)
 	allow := strings.Join(allowed, ", ")
 	withAllow := func(h http.HandlerFunc) http.HandlerFunc {
@@ -75,11 +81,13 @@ func allowedMethods(handlers map[string]http.HandlerFunc) []string {
 			allowed = append(allowed, m)
 		}
 	}
-	// methodOrder 以外的方法（例如自訂方法）排在最後。
+	// methodOrder 以外的方法（例如自訂方法）依字母順序排在最後。
+	var others []string
 	for m := range handlers {
 		if !slices.Contains(methodOrder, m) {
-			allowed = append(allowed, m)
+			others = append(others, m)
 		}
 	}
-	return allowed
+	slices.Sort(others)
+	return append(allowed, others...)
 }

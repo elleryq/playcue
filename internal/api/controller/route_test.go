@@ -21,6 +21,7 @@ func TestAllowedMethods(t *testing.T) {
 		{[]string{http.MethodPost, http.MethodGet}, []string{"GET", "POST", "HEAD", "OPTIONS"}},
 		{[]string{http.MethodDelete, http.MethodPatch, http.MethodPut, http.MethodGet}, []string{"GET", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}},
 		{[]string{http.MethodPost}, []string{"POST", "OPTIONS"}},
+		{[]string{"PURGE", "LINK", http.MethodGet}, []string{"GET", "HEAD", "OPTIONS", "LINK", "PURGE"}},
 	}
 	for _, tt := range tests {
 		handlers := map[string]http.HandlerFunc{}
@@ -33,18 +34,23 @@ func TestAllowedMethods(t *testing.T) {
 	}
 }
 
-// endpoint 提供 actions 時，OPTIONS 的 metadata 包含各方法的欄位資訊。
+// endpoint 提供 actions 時，OPTIONS 的 metadata 包含各方法的欄位資訊，
+// 並依方法做與 AWX determine_actions 相同的後處理。
 func TestRouteOptionsWithActions(t *testing.T) {
+	id := render.FieldInfo{Type: "integer", Label: "ID", ReadOnly: true, Filterable: new(true)}
+	name := render.FieldInfo{Type: "string", Label: "Name", Required: true, MaxLength: new(512), Filterable: new(true)}
+	password := render.FieldInfo{Type: "string", Label: "Password", WriteOnly: true, HasDefault: true, Default: ""}
+	kind := render.FieldInfo{Type: "choice", Label: "Kind", HasDefault: true, Default: nil, Choices: [][2]any{{"a", "A"}}}
+	tags := render.FieldInfo{Type: "list", Choices: [][2]any{}}
+
 	mux := http.NewServeMux()
 	route(mux, "/api/v2/widgets/{$}", endpoint{
 		name:        "Widgets",
 		description: "List widgets.",
 		handlers:    map[string]http.HandlerFunc{http.MethodGet: noop, http.MethodPost: noop},
 		actions: func(*http.Request) render.Actions {
-			return render.Actions{
-				"POST": {"name": {Type: "string", Required: true, Label: "Name", MaxLength: new(512)}},
-				"GET":  {"id": {Type: "integer", Filterable: new(true)}},
-			}
+			fields := map[string]render.FieldInfo{"id": id, "name": name, "password": password, "kind": kind, "tags": tags}
+			return render.Actions{"GET": fields, "POST": fields}
 		},
 	})
 
@@ -53,22 +59,61 @@ func TestRouteOptionsWithActions(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("Allow") != "GET, POST, HEAD, OPTIONS" {
 		t.Fatalf("status = %d, Allow = %q", rec.Code, rec.Header().Get("Allow"))
 	}
-	var got map[string]any
+	var got struct {
+		Actions map[string]map[string]json.RawMessage `json:"actions"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{
-		"name":        "Widgets",
-		"description": "List widgets.",
-		"renders":     []any{"application/json"},
-		"parses":      []any{"application/json"},
-		"actions": map[string]any{
-			"GET":  map[string]any{"id": map[string]any{"type": "integer", "required": false, "hidden": false, "filterable": true}},
-			"POST": map[string]any{"name": map[string]any{"type": "string", "required": true, "hidden": false, "label": "Name", "max_length": float64(512)}},
+	want := map[string]map[string]string{
+		// GET：沒有 required、read_only、default、min/max_length；write_only 的欄位省略。
+		"GET": {
+			"id":   `{"type":"integer","hidden":false,"label":"ID","filterable":true}`,
+			"name": `{"type":"string","hidden":false,"label":"Name","filterable":true}`,
+			"kind": `{"type":"choice","hidden":false,"label":"Kind","choices":[["a","A"]]}`,
+			"tags": `{"type":"list","hidden":false,"choices":[]}`,
+		},
+		// POST：read_only 的欄位省略；required、read_only 一定輸出；default 為 null 時也輸出。
+		"POST": {
+			"name":     `{"type":"string","required":true,"hidden":false,"read_only":false,"label":"Name","max_length":512,"filterable":true}`,
+			"password": `{"type":"string","required":false,"hidden":false,"read_only":false,"label":"Password","default":"","write_only":true}`,
+			"kind":     `{"type":"choice","required":false,"hidden":false,"read_only":false,"label":"Kind","default":null,"choices":[["a","A"]]}`,
+			"tags":     `{"type":"list","required":false,"hidden":false,"read_only":false,"choices":[]}`,
 		},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("metadata = %v\nwant %v", got, want)
+	for method, fields := range want {
+		if len(got.Actions[method]) != len(fields) {
+			t.Errorf("%s fields = %v, want %d fields", method, got.Actions[method], len(fields))
+		}
+		for name, w := range fields {
+			if g := string(got.Actions[method][name]); g != w {
+				t.Errorf("%s %s =\n  %s\nwant\n  %s", method, name, g, w)
+			}
+		}
+	}
+}
+
+// 成功的回應也帶 Allow（與 DRF 相同）。
+func TestRouteAllowOnSuccess(t *testing.T) {
+	mux := http.NewServeMux()
+	route(mux, "/x/{$}", endpoint{handlers: map[string]http.HandlerFunc{http.MethodGet: noop}})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x/", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Allow") != "GET, HEAD, OPTIONS" {
+		t.Errorf("status = %d, Allow = %q", rec.Code, rec.Header().Get("Allow"))
+	}
+}
+
+func TestRouteRejectsHeadAndOptionsHandlers(t *testing.T) {
+	for _, m := range []string{http.MethodHead, http.MethodOptions} {
+		t.Run(m, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("expected panic")
+				}
+			}()
+			route(http.NewServeMux(), "/x/{$}", endpoint{handlers: map[string]http.HandlerFunc{m: noop}})
+		})
 	}
 }
 
