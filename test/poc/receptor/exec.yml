@@ -1,0 +1,31 @@
+---
+# 執行節點：主動連到 hop；control service 要求 mTLS，ansible-runner 工作要求簽章。
+- node:
+    id: exec
+- log-level: info
+- tls-client:
+    name: mesh
+    cert: /certs/exec.crt
+    key: /certs/exec.key
+    rootcas: /certs/ca.crt
+- tls-server:
+    name: work
+    cert: /certs/exec.crt
+    key: /certs/exec.key
+    clientcas: /certs/ca.crt
+    requireclientcert: true
+- tcp-peer:
+    address: hop:7323
+    tls: mesh
+- work-verification:
+    publickey: /certs/work_public.pem
+- control-service:
+    service: control
+    filename: /tmp/receptor.sock
+    tls: work
+- work-command:
+    worktype: ansible-runner
+    command: ansible-runner
+    params: worker
+    allowruntimeparams: true
+    verifysignature: true

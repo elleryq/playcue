@@ -34,3 +34,4 @@
 | [0018](0018-logging-slog.md) | Log：log/slog | 已採用 |
 | [0019](0019-lint-golangci-lint.md) | Lint：golangci-lint | 已採用 |
 | [0020](0020-serve-does-not-migrate.md) | serve 不自動執行 migration | 已採用 |
+| [0021](0021-embed-receptor.md) | 內嵌 receptor 套件作為 mesh 節點 | 已採用 |

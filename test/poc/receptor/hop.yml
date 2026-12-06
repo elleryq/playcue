@@ -1,0 +1,17 @@
+---
+# hop 節點：只轉送，不執行工作。控制平面與 exec 都以 mTLS 連進來。
+- node:
+    id: hop
+- log-level: info
+- tls-server:
+    name: mesh
+    cert: /certs/hop.crt
+    key: /certs/hop.key
+    clientcas: /certs/ca.crt
+    requireclientcert: true
+- tcp-listener:
+    port: 7323
+    tls: mesh
+- control-service:
+    service: control
+    filename: /tmp/receptor.sock

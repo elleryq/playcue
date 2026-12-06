@@ -184,7 +184,9 @@ flowchart LR
     kx -- "建立 pod、串流 stdin/stdout" --> pod
 ```
 
-引入 receptor 套件的風險：相依套件多（含 Kubernetes client-go、quic-go），且 receptor 的公開套件是否適合當函式庫使用、介面是否穩定，需要先做 PoC 確認。若 PoC 不順利，改為在同一個映像檔中另外執行 receptor，透過其 control socket 送出工作（原版 AWX 的做法）。兩者對外的協定相同，執行器介面不需改變。
+PoC（`test/poc/receptor/`）已驗證內嵌 receptor 套件可行：經由 hop、mTLS、工作簽章送出，執行中斷線與控制平面重新啟動後都能接續讀取結果。因此採用內嵌（見 [ADR 0021](adr/0021-embed-receptor.md)）。
+
+代價是相依套件與執行檔大小：client-go 之外，還會帶進 quic-go、viper 等約 22 個 module，執行檔多約 14 MB。receptor 的套件只在 `internal/executor/receptor` 中使用。若之後 receptor 的 Go API 變動頻繁，或出現無法解決的版本衝突，就改為在同一個映像檔中另外執行 receptor，透過 control socket 送出工作（AWX 的做法）。兩者對外的協定相同，執行器介面不需改變。
 
 ### ansible-runner 的 transmit／process 以 Go 實作
 
@@ -350,5 +352,6 @@ playcue/
 | CLI | kong | [0017](adr/0017-cli-kong.md) |
 | Log | `log/slog` | [0018](adr/0018-logging-slog.md) |
 | Lint | golangci-lint v2 | [0019](adr/0019-lint-golangci-lint.md) |
+| receptor mesh | 內嵌 receptor 的 Go 套件 | [0021](adr/0021-embed-receptor.md) |
 
 其他技術選擇在實作時遇到再以 ADR 決定。
