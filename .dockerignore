@@ -1,0 +1,11 @@
+# 容器建置時不需要的檔案（podman 與 docker 都會讀取）。
+.git/
+.cache/
+.claude/
+bin/
+dist/
+docs/
+deploy/
+*.test
+coverage.*
+.env

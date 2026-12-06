@@ -45,11 +45,13 @@ func (e ValidationError) Error() string {
 type Value struct {
 	Key   string
 	Value any // 型別依 Definition.Type，見 Type 的說明
-	// Modified 是最後修改的時間；使用預設值時為 nil。
+	// Modified 是資料庫中的值最後寫入的時間；使用預設值時為 nil。
+	// 唯讀設定的值由系統寫入（例如 migration），Modified 也不是 nil，
+	// 因此不能用來判斷「使用者是否修改過」。
 	Modified *time.Time
 }
 
-// IsDefault 回傳是否使用預設值。
+// IsDefault 回傳是否使用預設值（資料庫中沒有值）。唯讀設定見 Modified 的說明。
 func (v Value) IsDefault() bool { return v.Modified == nil }
 
 // Store 讀寫存在 PostgreSQL 中的執行期設定。
@@ -79,9 +81,6 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 	if !ok {
 		return Value{}, fmt.Errorf("%w: %s", ErrUnknownSetting, key)
 	}
-	if d.ReadOnly {
-		return Value{Key: key, Value: cloneValue(d.Default)}, nil
-	}
 	row, err := db.New(s.pool).GetSetting(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Value{Key: key, Value: cloneValue(d.Default)}, nil
@@ -108,7 +107,7 @@ func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 			continue
 		}
 		row, ok := stored[d.Key]
-		if !ok || d.ReadOnly {
+		if !ok {
 			out = append(out, Value{Key: d.Key, Value: cloneValue(d.Default)})
 			continue
 		}

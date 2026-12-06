@@ -83,7 +83,7 @@ func TestStoreSetAndReset(t *testing.T) {
 	if n, _ := s.Int(ctx, "DEFAULT_JOB_TIMEOUT"); n != 0 {
 		t.Errorf("after reset = %d, want 0", n)
 	}
-	if err := s.Reset(ctx, "INSTALL_UUID"); !errors.Is(err, ErrReadOnly) {
+	if err := s.Reset(ctx, "SYSTEM_ID"); !errors.Is(err, ErrReadOnly) {
 		t.Errorf("reset read-only: err = %v, want ErrReadOnly", err)
 	}
 }
@@ -96,14 +96,14 @@ func TestStoreSetIsAtomic(t *testing.T) {
 	err := s.Set(ctx, map[string]json.RawMessage{
 		"DEFAULT_JOB_TIMEOUT":     raw(`60`),
 		"ACTIVITY_STREAM_ENABLED": raw(`"yes"`),
-		"INSTALL_UUID":            raw(`"x"`),
+		"SYSTEM_ID":               raw(`"x"`),
 		"NOPE":                    raw(`1`),
 	})
 	verr, ok := errors.AsType[ValidationError](err)
 	if !ok {
 		t.Fatalf("err = %v, want ValidationError", err)
 	}
-	for _, key := range []string{"ACTIVITY_STREAM_ENABLED", "INSTALL_UUID", "NOPE"} {
+	for _, key := range []string{"ACTIVITY_STREAM_ENABLED", "SYSTEM_ID", "NOPE"} {
 		if _, ok := verr[key]; !ok {
 			t.Errorf("missing error for %s in %v", key, verr)
 		}
@@ -134,7 +134,7 @@ func TestStoreList(t *testing.T) {
 		"ACTIVITY_STREAM_ENABLED": true,
 		"LOG_AGGREGATOR_LEVEL":    "ERROR",
 		"TOWER_URL_BASE":          nil,
-		"INSTALL_UUID":            "00000000-0000-0000-0000-000000000000",
+		"SYSTEM_ID":               "default-id",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("List = %v, want %v", got, want)
@@ -247,5 +247,36 @@ func TestStoreWarnsOncePerInvalidValue(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "stored setting is invalid"); n != 2 {
 		t.Errorf("warnings = %d, want 2", n)
+	}
+}
+
+// 唯讀設定不能以 Set／Reset 修改，但會讀取系統寫入資料庫的值。
+func TestStoreReadOnlyReadsStoredValue(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	if v, _ := s.String(ctx, "SYSTEM_ID"); v != "default-id" {
+		t.Errorf("without row = %q, want default", v)
+	}
+	if _, err := s.pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('SYSTEM_ID', '"generated"')`); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Get(ctx, "SYSTEM_ID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Value != "generated" || v.IsDefault() {
+		t.Errorf("got %+v, want stored value", v)
+	}
+	values, _ := s.List(ctx, "system")
+	for _, v := range values {
+		if v.Key == "SYSTEM_ID" && v.Value != "generated" {
+			t.Errorf("List SYSTEM_ID = %v", v.Value)
+		}
+	}
+	if err := s.Set(ctx, map[string]json.RawMessage{"SYSTEM_ID": raw(`"x"`)}); err == nil {
+		t.Error("Set on read-only setting succeeded")
+	}
+	if err := s.Reset(ctx, "SYSTEM_ID"); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("Reset err = %v, want ErrReadOnly", err)
 	}
 }

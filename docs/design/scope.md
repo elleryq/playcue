@@ -306,6 +306,7 @@ playcue/
 │   │   └── job/            #   job、狀態轉換、事件
 │   ├── api/                # HTTP 層：把 core 轉成相容的 API 表示
 │   │   ├── controller/     #   /api/v2/（也接受 /api/controller/v2/）
+│   │   ├── render/         #   DRF 相容的 JSON 回應與錯誤格式
 │   │   ├── gateway/        #   /api/gateway/v1/
 │   │   └── ws/             #   websocket
 │   ├── auth/               # 可串接的驗證器：session、Basic、token；LDAP、OIDC

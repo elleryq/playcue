@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/kong"
 
@@ -106,12 +109,72 @@ func TestNewLogger(t *testing.T) {
 	}
 }
 
-func TestServeStopsOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	cmd := ServeCmd{Role: RoleAll}
-	if err := cmd.run(ctx, slog.New(slog.DiscardHandler)); err != nil {
+// ctx 取消後，進行中的 request 仍能完成（context 不會被取消），之後 serveHTTP 回傳 nil。
+func TestServeHTTPGracefulShutdown(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ctxErr := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		ctxErr <- r.Context().Err()
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(ctx, ln, handler, slog.New(slog.DiscardHandler)) }()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		status int
+		err    error
+	}
+	resc := make(chan result, 1)
+	go func() {
+		resp, err := client.Do(req)
+		if err != nil {
+			resc <- result{err: err}
+			return
+		}
+		_ = resp.Body.Close()
+		resc <- result{status: resp.StatusCode}
+	}()
+
+	<-started
+	cancel() // 模擬收到 SIGTERM
+	close(release)
+
+	res := <-resc
+	if res.err != nil {
+		t.Fatalf("request failed during shutdown: %v", res.err)
+	}
+	if res.status != http.StatusOK {
+		t.Errorf("status = %d, want 200", res.status)
+	}
+	if err := <-ctxErr; err != nil {
+		t.Errorf("request context canceled during shutdown: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNodeName(t *testing.T) {
+	if got, _ := (&ServeCmd{NodeName: "node-1"}).nodeName(); got != "node-1" {
+		t.Errorf("node name = %q, want node-1", got)
+	}
+	host, _ := os.Hostname()
+	if got, _ := (&ServeCmd{}).nodeName(); got != host {
+		t.Errorf("node name = %q, want hostname %q", got, host)
 	}
 }
 

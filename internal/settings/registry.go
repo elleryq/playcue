@@ -54,7 +54,8 @@ type Definition struct {
 	Label    string
 	Help     string
 
-	// ReadOnly 的設定不能經由 API 修改，值永遠是 Default。
+	// ReadOnly 的設定不能以 Store.Set／Store.Reset 修改。值由系統寫入資料庫
+	// （例如 migration 產生的 INSTALL_UUID），沒有資料列時使用 Default。
 	ReadOnly bool
 	// AllowNull 允許值為 null。
 	AllowNull bool
