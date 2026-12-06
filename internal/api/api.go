@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/elleryq/playcue/internal/api/controller"
+	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/settings"
 )
 
@@ -25,6 +26,8 @@ func NewHandler(o Options) http.Handler {
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)
 	}
+	// /api/ 下沒有對應的路徑時，與 AWX 相同回 JSON 的 404（不帶 Allow）。
+	mux.HandleFunc("/api/", render.NotFound)
 	return withAPIHeaders(o.Node, mux)
 }
 

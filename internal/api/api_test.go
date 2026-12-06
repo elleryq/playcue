@@ -113,7 +113,7 @@ func TestPingMethodNotAllowed(t *testing.T) {
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
+	if got := rec.Header().Get("Allow"); got != "GET, HEAD, OPTIONS" {
 		t.Errorf("Allow = %q", got)
 	}
 	if got := strings.TrimSpace(rec.Body.String()); got != `{"detail":"Method \"POST\" not allowed."}` {
@@ -157,5 +157,56 @@ func TestAPIHeadersWithoutBodyOrFlush(t *testing.T) {
 				t.Errorf("status = %d, headers = %v", rec.Code, rec.Header())
 			}
 		})
+	}
+}
+
+func TestPingOptions(t *testing.T) {
+	for _, path := range []string{"/api/v2/ping/", "/api/controller/v2/ping/"} {
+		rec := do(t, newTestHandler(t, false), http.MethodOptions, path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d", path, rec.Code)
+		}
+		if got := rec.Header().Get("Allow"); got != "GET, HEAD, OPTIONS" {
+			t.Errorf("Allow = %q", got)
+		}
+		want := `{"name":"Ping","description":"Return basic information about this instance. No authentication is required.","renders":["application/json"],"parses":["application/json"]}`
+		if got := rec.Body.String(); got != want {
+			t.Errorf("body = %s", got)
+		}
+	}
+}
+
+// 與 DRF 相同，成功的回應也帶 Allow。
+func TestPingAllowHeader(t *testing.T) {
+	rec := do(t, newTestHandler(t, true), http.MethodGet, "/api/v2/ping/")
+	if got := rec.Header().Get("Allow"); got != "GET, HEAD, OPTIONS" {
+		t.Errorf("Allow = %q", got)
+	}
+}
+
+func TestNotFound(t *testing.T) {
+	h := newTestHandler(t, false)
+	for _, path := range []string{"/api/v2/nope/", "/api/controller/v2/ping/extra/", "/api/v3/", "/api/"} {
+		rec := do(t, h, http.MethodGet, path)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d", path, rec.Code)
+			continue
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("%s: Content-Type = %q", path, ct)
+		}
+		if got := rec.Body.String(); got != `{"detail":"The requested resource could not be found."}` {
+			t.Errorf("%s: body = %s", path, got)
+		}
+		if rec.Header().Get("Allow") != "" {
+			t.Errorf("%s: unexpected Allow header", path)
+		}
+		if rec.Header().Get("X-API-Node") != "node-1" {
+			t.Errorf("%s: missing X-API-Node", path)
+		}
+	}
+	// /api/ 以外的路徑維持 ServeMux 的預設行為（AWX 回 HTML 頁面）。
+	if rec := do(t, h, http.MethodGet, "/nope"); rec.Code != http.StatusNotFound || rec.Header().Get("Content-Type") == "application/json" {
+		t.Errorf("/nope: status = %d, Content-Type = %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
 }
