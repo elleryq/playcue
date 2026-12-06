@@ -1,0 +1,6 @@
+- hosts: all
+  gather_facts: false
+  tasks:
+    - name: say hello
+      ansible.builtin.debug:
+        msg: "hello {{ inventory_hostname }}"
