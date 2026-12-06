@@ -64,7 +64,7 @@ test:
   script:
     - make test
 
-# 與實際的 ansible-runner worker 做相容測試（internal/runner，見 ADR 0006）。
+# 與實際的 ansible-runner worker 做相容測試（internal/runner 與 executortest，見 ADR 0006）。
 # 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
 runner-compat:
   stage: test
@@ -87,7 +87,7 @@ runner-compat:
     - python3 -m venv .venv
     - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
     - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
-    - go test -count=1 -run Compat -v ./internal/runner/
+    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/...
 
 build:
   stage: build
