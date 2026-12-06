@@ -42,10 +42,10 @@ make image                     # 以 deploy/container/Containerfile 建置映像
   make test-db-down
   ```
 
-- `internal/runner` 與實際 `ansible-runner worker` 的相容測試讀取 `PLAYCUE_TEST_RUNNER_WORKER`（worker 的指令），未設定時略過：
+- `internal/runner` 與 `internal/executor/executortest` 中與實際 `ansible-runner worker` 的相容測試（`TestCompat*`）讀取 `PLAYCUE_TEST_RUNNER_WORKER`（worker 的指令），未設定時略過：
 
   ```sh
-  PLAYCUE_TEST_RUNNER_WORKER="ansible-runner worker" go test -run Compat ./internal/runner/
+  PLAYCUE_TEST_RUNNER_WORKER="ansible-runner worker" go test -run Compat ./internal/runner/ ./internal/executor/...
   PLAYCUE_TEST_RUNNER_WORKER="docker run --rm -i quay.io/ansible/awx-ee:latest ansible-runner worker" go test -run Compat ./internal/runner/
   ```
 
@@ -70,9 +70,11 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。
 - `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。
 - `internal/runner/`：ansible-runner 串流協定（ADR 0006）。`Transmit(w, Job{Kwargs, PrivateDataDir fs.FS})` 對應 `ansible-runner transmit`；`Process(r, Handler)` 解析 worker 的輸出（status、event、artifacts、eof），結束碼取自 artifacts 的 `rc`。worker 回報的失敗是 `Result.Status`，不是 error。starting status 的 `Env` 含有注入的憑證，不可記錄、存檔前要遮蔽；錯誤訊息也不可附上 worker 輸出的原文。`testdata/*.stream` 是上游 worker 實際的輸出，產生方式見 `testdata/README.md`。
+- `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, runner.Job)` 回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
+  - `executortest/`：在本機執行 `ansible-runner worker` 的 `Local`，只用於測試，不可接到 serve（ADR 0004）。單元測試以測試執行檔本身當假的 worker（`TestMain` 加上 `PLAYCUE_FAKE_WORKER`）。
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`api/` 與 `runner/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`api/`、`runner/` 與 `executor/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 
