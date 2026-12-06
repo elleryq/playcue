@@ -13,9 +13,9 @@ import (
 func JSON(w http.ResponseWriter, status int, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
-		// 只有程式錯誤（例如不能 marshal 的型別）才會發生。
-		http.Error(w, `{"detail":"A server error occurred."}`, http.StatusInternalServerError)
-		return
+		// 只有程式錯誤（傳入不能 marshal 的型別）才會發生；各 handler 的測試會涵蓋。
+		status = http.StatusInternalServerError
+		body = []byte(`{"detail":"A server error occurred."}`)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

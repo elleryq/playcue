@@ -22,7 +22,7 @@ func newTestRegistry(t *testing.T) *Registry {
 		Definition{Key: "ACTIVITY_STREAM_ENABLED", Category: "system", Type: Bool, Default: true},
 		Definition{Key: "LOG_AGGREGATOR_LEVEL", Category: "system", Type: String, Default: "INFO", Choices: []string{"DEBUG", "INFO", "WARNING", "ERROR"}},
 		Definition{Key: "TOWER_URL_BASE", Category: "system", Type: String, Default: nil, AllowNull: true},
-		Definition{Key: "INSTALL_UUID", Category: "system", Type: String, Default: "00000000-0000-0000-0000-000000000000", ReadOnly: true},
+		Definition{Key: "SYSTEM_ID", Category: "system", Type: String, Default: "default-id", ReadOnly: true},
 	)
 	return r
 }
@@ -54,7 +54,7 @@ func TestRegistryOrderAndCategories(t *testing.T) {
 	for _, d := range r.Definitions("system") {
 		keys = append(keys, d.Key)
 	}
-	want := []string{"ACTIVITY_STREAM_ENABLED", "LOG_AGGREGATOR_LEVEL", "TOWER_URL_BASE", "INSTALL_UUID"}
+	want := []string{"ACTIVITY_STREAM_ENABLED", "LOG_AGGREGATOR_LEVEL", "TOWER_URL_BASE", "SYSTEM_ID"}
 	if !reflect.DeepEqual(keys, want) {
 		t.Errorf("keys = %v, want %v", keys, want)
 	}

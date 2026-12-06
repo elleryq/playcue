@@ -7,7 +7,8 @@
 # 最終映像檔以 scratch 為基礎，只包含 playcue 執行檔與 CA 憑證（連線到
 # 外部服務時驗證 TLS 用），以非 root 使用者執行。
 
-ARG GO_VERSION=1.26
+# 固定 patch 版本，讓建置可以重現；升級時與 go.mod 一起調整。
+ARG GO_VERSION=1.26.11
 
 FROM docker.io/library/golang:${GO_VERSION} AS build
 WORKDIR /src
@@ -18,7 +19,9 @@ RUN go mod download
 
 COPY . .
 ARG VERSION=devel
-RUN CGO_ENABLED=0 go build -trimpath \
+# timetzdata：scratch 沒有 /usr/share/zoneinfo，把時區資料編進執行檔
+# （schedule 的 rrule 會用到 TZID）。
+RUN CGO_ENABLED=0 go build -trimpath -tags timetzdata \
       -ldflags "-s -w -X main.version=${VERSION}" \
       -o /out/playcue ./cmd/playcue
 

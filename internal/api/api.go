@@ -22,7 +22,7 @@ type Options struct {
 func NewHandler(o Options) http.Handler {
 	mux := http.NewServeMux()
 	c := &controller.Server{Version: o.Version, Node: o.Node, Settings: o.Settings, Logger: o.Logger}
-	for _, prefix := range controller.Prefixes {
+	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)
 	}
 	return withAPIHeaders(o.Node, mux)
@@ -33,6 +33,10 @@ func withAPIHeaders(node string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hw := &headerWriter{ResponseWriter: w, node: node, start: time.Now()}
 		next.ServeHTTP(hw, r)
+		// handler 沒有寫出任何內容時（隱含的 200），仍要帶上 header。
+		if !hw.wroteHeader {
+			hw.WriteHeader(http.StatusOK)
+		}
 	})
 }
 
@@ -59,6 +63,14 @@ func (w *headerWriter) Write(b []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(b)
+}
+
+// Flush 在送出前補上 header，再 flush 底層的 ResponseWriter。
+func (w *headerWriter) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // Unwrap 讓 http.ResponseController 可以取得底層的 ResponseWriter。

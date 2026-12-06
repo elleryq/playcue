@@ -87,14 +87,16 @@ func (c *ServeCmd) nodeName() (string, error) {
 	return name, nil
 }
 
-// serveHTTP 在 ln 上提供 handler，ctx 取消後在 shutdownTimeout 內優雅地停止。
+// serveHTTP 在 ln 上提供 handler。ctx 取消後停止接受新連線，並在
+// shutdownTimeout 內等待進行中的 request 完成，逾時則強制關閉連線。
 func serveHTTP(ctx context.Context, ln net.Listener, handler http.Handler, logger *slog.Logger) error {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		// request 的 context 不可隨停止訊號取消，否則進行中的 request 會立刻失敗。
+		BaseContext: func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
@@ -109,7 +111,7 @@ func serveHTTP(ctx context.Context, ln net.Listener, handler http.Handler, logge
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shut down HTTP server: %w", err)
+		return errors.Join(fmt.Errorf("shut down HTTP server: %w", err), srv.Close())
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", err)

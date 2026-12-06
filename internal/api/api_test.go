@@ -139,3 +139,23 @@ func TestAPIHeaders(t *testing.T) {
 		t.Errorf("X-API-Time = %q", got)
 	}
 }
+
+// handler 沒有寫出任何內容，或先 Flush 時，也要帶上 X-API-* header。
+func TestAPIHeadersWithoutBodyOrFlush(t *testing.T) {
+	tests := map[string]http.HandlerFunc{
+		"empty": func(http.ResponseWriter, *http.Request) {},
+		"flush": func(w http.ResponseWriter, _ *http.Request) {
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Errorf("flush: %v", err)
+			}
+		},
+	}
+	for name, h := range tests {
+		t.Run(name, func(t *testing.T) {
+			rec := do(t, withAPIHeaders("node-1", h), http.MethodGet, "/")
+			if rec.Code != http.StatusOK || rec.Header().Get("X-API-Node") != "node-1" || rec.Header().Get("X-API-Time") == "" {
+				t.Errorf("status = %d, headers = %v", rec.Code, rec.Header())
+			}
+		})
+	}
+}

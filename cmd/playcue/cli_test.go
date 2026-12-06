@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/kong"
 
@@ -108,28 +109,60 @@ func TestNewLogger(t *testing.T) {
 	}
 }
 
-// serveHTTP 提供服務，ctx 取消後停止並回傳 nil。
-func TestServeHTTPStopsOnCancel(t *testing.T) {
+// ctx 取消後，進行中的 request 仍能完成（context 不會被取消），之後 serveHTTP 回傳 nil。
+func TestServeHTTPGracefulShutdown(t *testing.T) {
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ctxErr := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		ctxErr <- r.Context().Err()
+		_, _ = w.Write([]byte("ok"))
+	})
+
 	ctx, cancel := context.WithCancel(t.Context())
-	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	done := make(chan error, 1)
 	go func() { done <- serveHTTP(ctx, ln, handler, slog.New(slog.DiscardHandler)) }()
 
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d", resp.StatusCode)
+	type result struct {
+		status int
+		err    error
 	}
+	resc := make(chan result, 1)
+	go func() {
+		resp, err := client.Do(req)
+		if err != nil {
+			resc <- result{err: err}
+			return
+		}
+		_ = resp.Body.Close()
+		resc <- result{status: resp.StatusCode}
+	}()
 
-	cancel()
+	<-started
+	cancel() // 模擬收到 SIGTERM
+	close(release)
+
+	res := <-resc
+	if res.err != nil {
+		t.Fatalf("request failed during shutdown: %v", res.err)
+	}
+	if res.status != http.StatusOK {
+		t.Errorf("status = %d, want 200", res.status)
+	}
+	if err := <-ctxErr; err != nil {
+		t.Errorf("request context canceled during shutdown: %v", err)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
