@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -145,9 +148,11 @@ func TestTransmitValidates(t *testing.T) {
 	if err := Transmit(io.Discard, Job{}); err == nil {
 		t.Error("expected error without private data dir")
 	}
-	err := Transmit(io.Discard, Job{Kwargs: map[string]any{"private_data_dir": "/x"}, PrivateDataDir: fstest.MapFS{}})
-	if err == nil {
-		t.Error("expected error for private_data_dir in kwargs")
+	for _, k := range []string{"private_data_dir", "only_transmit_kwargs", "keepalive_seconds"} {
+		err := Transmit(io.Discard, Job{Kwargs: map[string]any{k: 1}, PrivateDataDir: fstest.MapFS{}})
+		if err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s in kwargs: err = %v", k, err)
+		}
 	}
 }
 
@@ -176,6 +181,46 @@ func TestZipPayloadRoundTrip(t *testing.T) {
 		}
 		if !bytes.Equal(got, data) || res.RC == nil || *res.RC != 0 {
 			t.Errorf("n=%d: round trip mismatch (rc %v)", n, res.RC)
+		}
+	}
+}
+
+// 以真實的檔案系統（os.DirFS）確認 symlink 與 FIFO 的判斷。
+func TestTransmitDirFS(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "project"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "project", "hello.yml"), []byte("- hosts: all\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("hello.yml", filepath.Join(dir, "project", "site.yml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "project", "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := Transmit(&buf, Job{PrivateDataDir: os.DirFS(dir)}); err != nil {
+		t.Fatal(err)
+	}
+	_, zr := decodeTransmit(t, buf.Bytes())
+	got := map[string]fs.FileMode{}
+	for _, f := range zr.File {
+		got[f.Name] = f.Mode()
+	}
+	want := map[string]fs.FileMode{
+		"project/":          fs.ModeDir | 0o750,
+		"project/hello.yml": 0o640,
+		"project/site.yml":  fs.ModeSymlink | 0o777,
+	}
+	if len(got) != len(want) {
+		t.Errorf("entries = %v, want %v", got, want)
+	}
+	for name, mode := range want {
+		if got[name] != mode {
+			t.Errorf("%s mode = %v, want %v", name, got[name], mode)
 		}
 	}
 }

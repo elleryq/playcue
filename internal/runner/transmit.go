@@ -15,18 +15,26 @@ import (
 // Job 是送給 ansible-runner worker 的工作。
 type Job struct {
 	// Kwargs 是 ansible_runner.interface.run 的參數，例如 ident、playbook、
-	// extravars、envvars、cmdline。不可包含 private_data_dir：worker 會把
-	// private data dir 解到自己的暫存目錄。
+	// extravars、envvars、cmdline。不可包含上游 transmit 會移除的
+	// private_data_dir、only_transmit_kwargs、keepalive_seconds（見 reservedKwargs）；
+	// keepalive 改以 worker 端的 ANSIBLE_RUNNER_KEEPALIVE_SECONDS 設定。
 	Kwargs map[string]any
 	// PrivateDataDir 是 private data dir 的內容（project/、inventory/、env/ 等），
-	// 打包成 zip 送出。支援 fs.ReadLinkFS 時，symlink 會以 symlink 送出。
+	// 打包成 zip 送出。內含 symlink 時，fsys 必須實作 fs.ReadLinkFS
+	// （os.DirFS 與 fstest.MapFS 都有），symlink 會以 symlink 送出。
 	PrivateDataDir fs.FS
 }
 
+// reservedKwargs 是上游 Transmitter 不會送給 worker 的參數：private data dir
+// 由 worker 自己決定，另外兩個只給 transmit／worker 本身使用。
+var reservedKwargs = []string{"private_data_dir", "only_transmit_kwargs", "keepalive_seconds"}
+
 // Transmit 把 job 以 ansible-runner 的串流格式寫到 w，對應 `ansible-runner transmit`。
 func Transmit(w io.Writer, job Job) error {
-	if _, ok := job.Kwargs["private_data_dir"]; ok {
-		return errors.New("runner: kwargs must not contain private_data_dir")
+	for _, k := range reservedKwargs {
+		if _, ok := job.Kwargs[k]; ok {
+			return fmt.Errorf("runner: kwargs must not contain %s", k)
+		}
 	}
 	if job.PrivateDataDir == nil {
 		return errors.New("runner: private data dir is required")
@@ -64,6 +72,7 @@ func writeLine(w io.Writer, v any) error {
 // streamDir 把 fsys 打包成 zip，寫出 {"zipfile": N} 與 base64 的內容。
 // 需要先知道 zip 的大小，因此先寫到暫存檔。
 func streamDir(w io.Writer, fsys fs.FS) (err error) {
+	// 暫存目錄依 os.TempDir（TMPDIR 或 /tmp）；容器映像檔中有可寫的 /tmp。
 	tmp, err := os.CreateTemp("", "playcue-runner-*.zip")
 	if err != nil {
 		return fmt.Errorf("runner: create temp file: %w", err)

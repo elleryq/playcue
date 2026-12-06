@@ -124,6 +124,7 @@ func TestProcessStreamErrors(t *testing.T) {
 		"negative zip size": `{"zipfile": -1}` + "\n",
 		"invalid zip":       `{"zipfile": 10}` + "\nbm90IGEgemlw" + `{"eof": true}` + "\n",
 		"bad status":        `{"status": 1}` + "\n",
+		"artifacts too big": `{"zipfile": 1073741825}` + "\n",
 	}
 	for name, stream := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -192,4 +193,52 @@ func (r *repeatReader) Read(p []byte) (int, error) {
 	}
 	r.n -= n
 	return n, nil
+}
+
+// 與上游 data.get('eof', False) 相同，eof 為假值時不結束。
+func TestProcessEOFMustBeTruthy(t *testing.T) {
+	for _, falsy := range []string{"false", "null", "0", `""`} {
+		stream := `{"eof": ` + falsy + `}` + "\n" + `{"status": "successful"}` + "\n" + `{"eof": true}` + "\n"
+		res, err := Process(strings.NewReader(stream), Handler{})
+		if err != nil || res.Status.Status != "successful" {
+			t.Errorf("eof=%s: status = %q, err = %v", falsy, res.Status.Status, err)
+		}
+	}
+}
+
+// status 的選用欄位型別不符時略過，不讓整個串流失敗。
+func TestProcessLenientStatusFields(t *testing.T) {
+	stream := `{"status": "starting", "runner_ident": "j", "env": {"A": 1}, "command": "not a list", "cwd": "/runner"}` + "\n" +
+		`{"status": "successful", "runner_ident": 7}` + "\n" + `{"eof": true}` + "\n"
+	var first Status
+	res, err := Process(strings.NewReader(stream), Handler{Status: func(s Status) error {
+		if s.Status == "starting" {
+			first = s
+		}
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.RunnerIdent != "j" || first.Cwd != "/runner" || first.Env != nil || first.Command != nil {
+		t.Errorf("starting = %+v", first)
+	}
+	if res.Status.Status != "successful" {
+		t.Errorf("final = %+v", res.Status)
+	}
+}
+
+// 錯誤訊息不包含 worker 輸出的原文（可能含有憑證）。
+func TestProcessErrorDoesNotLeakLine(t *testing.T) {
+	stream := `{"status": "starting", "env": {"PASSWORD": "s3cret"}` + "\n" // 缺少 }
+	_, err := Process(strings.NewReader(stream), Handler{})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("error leaks worker output: %v", err)
+	}
+	if !strings.Contains(err.Error(), "line 1") {
+		t.Errorf("error should mention the line number: %v", err)
+	}
 }

@@ -23,15 +23,34 @@ const (
 // Status 是 worker 回報的狀態，例如 starting、running、successful、failed、
 // canceled、timeout、error。
 type Status struct {
-	Status      string `json:"status"`
-	RunnerIdent string `json:"runner_ident"`
-	// starting 時帶有實際執行的指令、環境變數與工作目錄。
-	Command []string          `json:"command,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	Cwd     string            `json:"cwd,omitempty"`
+	Status      string
+	RunnerIdent string
+	// Command、Env、Cwd 只在 starting 時出現：實際執行的指令、環境變數與工作目錄。
+	//
+	// Env 是 worker 的完整環境變數，會包含以 envvars 注入的憑證。不可記錄到
+	// log，存檔前必須遮蔽（AWX 在寫入 job_env 前也會遮蔽）。
+	Command []string
+	Env     map[string]string
+	Cwd     string
 	// worker 本身出錯（例如無法解開 private data dir）時的說明。
-	JobExplanation  string `json:"job_explanation,omitempty"`
-	ResultTraceback string `json:"result_traceback,omitempty"`
+	JobExplanation  string
+	ResultTraceback string
+}
+
+// parseStatus 解析 status 行。status 必須是字串；其他欄位型別不符時略過，
+// 避免一個非預期的選用欄位讓整個串流解析失敗而遺失最後的狀態。
+func parseStatus(msg map[string]json.RawMessage) (Status, error) {
+	var st Status
+	if err := json.Unmarshal(msg["status"], &st.Status); err != nil {
+		return Status{}, fmt.Errorf("runner: invalid status line: %w", err)
+	}
+	optional(msg, "runner_ident", &st.RunnerIdent)
+	optional(msg, "command", &st.Command)
+	optional(msg, "env", &st.Env)
+	optional(msg, "cwd", &st.Cwd)
+	optional(msg, "job_explanation", &st.JobExplanation)
+	optional(msg, "result_traceback", &st.ResultTraceback)
+	return st, nil
 }
 
 // Event 是 ansible 的 callback event。Raw 是 worker 送來的完整 JSON，
@@ -77,6 +96,7 @@ type Result struct {
 func Process(r io.Reader, h Handler) (Result, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	var res Result
+	lineNo := 0
 	for {
 		line, err := readLine(br)
 		if err != nil {
@@ -85,17 +105,19 @@ func Process(r io.Reader, h Handler) (Result, error) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
+		lineNo++
 		var msg map[string]json.RawMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
-			return res, fmt.Errorf("runner: invalid JSON from worker stream: %w (line: %.200q)", err, line)
+			// 不附上原文：這一行可能是含有環境變數或 stdout 的 status／event。
+			return res, fmt.Errorf("runner: invalid JSON from worker stream at line %d (%d bytes): %w", lineNo, len(line), err)
 		}
 
 		// 判斷順序與上游 Processor.run 相同。
 		switch {
 		case has(msg, "status"):
-			var st Status
-			if err := json.Unmarshal(line, &st); err != nil {
-				return res, fmt.Errorf("runner: invalid status line: %w", err)
+			st, err := parseStatus(msg)
+			if err != nil {
+				return res, err
 			}
 			res.Status = st
 			if h.Status != nil {
@@ -113,7 +135,7 @@ func Process(r io.Reader, h Handler) (Result, error) {
 				return res, err
 			}
 			res.RC = rc
-		case has(msg, "eof"):
+		case truthy(msg["eof"]): // 上游以 data.get('eof', False) 判斷
 			return res, nil
 		case string(msg["event"]) == `"keepalive"`:
 			continue
@@ -126,7 +148,7 @@ func Process(r io.Reader, h Handler) (Result, error) {
 			if ev.Counter == 0 || ev.UUID == "" {
 				continue
 			}
-			ev.Raw = bytes.Clone(line)
+			ev.Raw = line // readLine 每次回傳新配置的 slice，不與 buffer 共用
 			if h.Event != nil {
 				if err := h.Event(ev); err != nil {
 					return res, err
@@ -136,9 +158,35 @@ func Process(r io.Reader, h Handler) (Result, error) {
 	}
 }
 
+// optional 解析選用欄位，成功時才寫入 dst；型別不符時 dst 維持零值
+// （json.Unmarshal 失敗時可能已寫入部分內容，因此先解析到暫存變數）。
+func optional[T any](msg map[string]json.RawMessage, key string, dst *T) {
+	raw, ok := msg[key]
+	if !ok {
+		return
+	}
+	var v T
+	if json.Unmarshal(raw, &v) == nil {
+		*dst = v
+	}
+}
+
 func has(m map[string]json.RawMessage, key string) bool {
 	_, ok := m[key]
 	return ok
+}
+
+// truthy 以 Python 的規則判斷 JSON 值是否為真；沒有這個 key 時為 false。
+func truthy(raw json.RawMessage) bool {
+	switch string(bytes.TrimSpace(raw)) {
+	case "", "false", "null", "0", `""`, "[]", "{}":
+		return false
+	}
+	var f float64
+	if json.Unmarshal(raw, &f) == nil {
+		return f != 0 // 0.0、-0 等
+	}
+	return true
 }
 
 // readLine 讀取一行（不含換行）。串流在 {"eof": true} 之前結束時回傳錯誤。
@@ -169,6 +217,7 @@ func readArtifacts(br *bufio.Reader, size int64, fn func(*zip.Reader) error) (rc
 	if size < 0 || size > maxArtifactSize {
 		return nil, fmt.Errorf("runner: invalid artifacts size %d", size)
 	}
+	// 暫存目錄依 os.TempDir（TMPDIR 或 /tmp）；容器映像檔中有可寫的 /tmp。
 	tmp, err := os.CreateTemp("", "playcue-artifacts-*.zip")
 	if err != nil {
 		return nil, fmt.Errorf("runner: create temp file: %w", err)
@@ -183,8 +232,12 @@ func readArtifacts(br *bufio.Reader, size int64, fn func(*zip.Reader) error) (rc
 		return nil, fmt.Errorf("runner: read artifacts: %w", err)
 	}
 	// base64 的 padding 也要讀完，下一行才會從正確的位置開始。
-	if n, err := io.Copy(io.Discard, dec); err != nil || n > 0 {
-		return nil, fmt.Errorf("runner: artifacts payload does not match size %d: %w", size, errors.Join(err, errors.New("extra data")))
+	n, err := io.Copy(io.Discard, dec)
+	if err != nil {
+		return nil, fmt.Errorf("runner: read artifacts padding: %w", err)
+	}
+	if n > 0 {
+		return nil, fmt.Errorf("runner: artifacts payload is longer than %d bytes", size)
 	}
 
 	zr, err := zip.NewReader(tmp, size)
