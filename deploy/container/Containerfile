@@ -4,8 +4,8 @@
 #   # 或
 #   podman build -f deploy/container/Containerfile --build-arg VERSION=$(git describe --tags --always) -t playcue .
 #
-# 最終映像檔以 scratch 為基礎，只包含 playcue 執行檔與 CA 憑證（連線到
-# 外部服務時驗證 TLS 用），以非 root 使用者執行。
+# 最終映像檔以 scratch 為基礎，只包含 playcue 執行檔、CA 憑證（連線到
+# 外部服務時驗證 TLS 用）與可寫的 /tmp，以非 root 使用者執行。
 
 # 固定 patch 版本，讓建置可以重現；升級時與 go.mod 一起調整。
 ARG GO_VERSION=1.26.11
@@ -24,10 +24,14 @@ ARG VERSION=devel
 RUN CGO_ENABLED=0 go build -trimpath -tags timetzdata \
       -ldflags "-s -w -X main.version=${VERSION}" \
       -o /out/playcue ./cmd/playcue
+# scratch 沒有 /tmp；runner 的 transmit／process 需要暫存檔（os.TempDir）。
+# 放在 rootfs/ 底下再整個複製，tmp 目錄本身的 1777 權限才會保留。
+RUN mkdir -p /out/rootfs && mkdir -m 1777 /out/rootfs/tmp
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/playcue /usr/local/bin/playcue
+COPY --from=build /out/rootfs/ /
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/playcue"]

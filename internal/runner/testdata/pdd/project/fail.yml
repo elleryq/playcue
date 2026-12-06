@@ -1,0 +1,9 @@
+- hosts: all
+  gather_facts: false
+  tasks:
+    - name: wait a little
+      ansible.builtin.pause:
+        seconds: 3
+    - name: fail on purpose
+      ansible.builtin.fail:
+        msg: "failed on purpose"

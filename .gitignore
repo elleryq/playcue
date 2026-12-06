@@ -22,3 +22,4 @@ go.work.sum
 *.local
 .claude/settings.local.json
 /.cache/
+/.venv/

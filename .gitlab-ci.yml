@@ -64,6 +64,31 @@ test:
   script:
     - make test
 
+# 與實際的 ansible-runner worker 做相容測試（internal/runner，見 ADR 0006）。
+# 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
+runner-compat:
+  stage: test
+  variables:
+    ANSIBLE_RUNNER_VERSION: "2.4.3"
+    ANSIBLE_CORE_VERSION: "2.18.17"
+    PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+    PLAYCUE_TEST_RUNNER_WORKER: $CI_PROJECT_DIR/.venv/bin/ansible-runner worker
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: runner-compat-pip
+      paths:
+        - .cache/pip/
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
+    - python3 -m venv .venv
+    - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
+    - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
+    - go test -count=1 -run Compat -v ./internal/runner/
+
 build:
   stage: build
   script:
