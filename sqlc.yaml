@@ -1,0 +1,17 @@
+# sqlc 設定（見 ADR 0013）。產生的程式碼納入版本控制，修改 SQL 後執行 make sqlc。
+version: "2"
+sql:
+  - engine: postgresql
+    schema: internal/store/migrations
+    queries: internal/store/queries
+    gen:
+      go:
+        package: db
+        out: internal/store/db
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+        overrides:
+          - db_type: jsonb
+            go_type: encoding/json.RawMessage
+          - db_type: timestamptz
+            go_type: time.Time

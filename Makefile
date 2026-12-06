@@ -7,13 +7,17 @@ LDFLAGS := -X main.version=$(VERSION)
 GOLANGCI_LINT_VERSION := v2.15.0
 GOLANGCI_LINT ?= $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
+# sqlc 版本需與 .gitlab-ci.yml 一致；需要 cgo，第一次建置較久。
+SQLC_VERSION := v1.31.1
+SQLC ?= $(GO) run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)
+
 # 本機測試用的 PostgreSQL（podman 或 docker）。
 CONTAINER    ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null)
 TEST_DB_NAME ?= playcue-test-db
 TEST_DB_PORT ?= 55432
 TEST_DB_URL  := postgres://playcue:playcue@localhost:$(TEST_DB_PORT)/playcue_test?sslmode=disable
 
-.PHONY: all build test vet lint fmt clean test-db-up test-db-down
+.PHONY: all build test vet lint fmt sqlc sqlc-check clean test-db-up test-db-down
 
 all: lint test build
 
@@ -31,6 +35,14 @@ lint:
 
 fmt:
 	$(GOLANGCI_LINT) fmt
+
+# 修改 internal/store/migrations 或 internal/store/queries 後執行。
+sqlc:
+	$(SQLC) generate
+
+# 確認產生的程式碼與 SQL 一致。
+sqlc-check:
+	$(SQLC) diff
 
 clean:
 	rm -rf bin
