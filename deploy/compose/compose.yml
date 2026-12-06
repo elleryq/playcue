@@ -1,0 +1,64 @@
+# Playcue 的最小部署範例：PostgreSQL、playcue 與一個執行節點（ADR 0004）。
+# 使用方式見 README.md。
+name: playcue
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_DB: playcue
+      POSTGRES_USER: playcue
+      POSTGRES_PASSWORD: playcue # 範例用；正式環境改用 secret
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "playcue", "-d", "playcue"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # serve 不會自動 migrate（ADR 0020），以一次性的 service 先執行。
+  migrate:
+    image: playcue:compose
+    build:
+      context: ../..
+      dockerfile: deploy/container/Containerfile
+    command: ["migrate"]
+    environment: &playcue-env
+      PLAYCUE_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue?sslmode=disable
+      PLAYCUE_LOG_FORMAT: text
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  playcue:
+    image: playcue:compose
+    command: ["serve", "--role", "all"]
+    hostname: playcue
+    environment: *playcue-env
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # 執行節點：receptor 加上 podman，以 rootless podman 執行社群 EE。容器內
+  # 再執行 podman 需要 privileged；正式環境的執行節點建議用 VM。
+  exec:
+    image: playcue-exec:compose
+    build:
+      context: .
+      dockerfile: Containerfile.exec
+    command: ["receptor", "--config", "/etc/receptor/receptor.yml"]
+    privileged: true
+    volumes:
+      - ./receptor.yml:/etc/receptor/receptor.yml:ro,z
+      - ./certs:/etc/receptor/certs:ro,z
+      # podman 的映像檔與容器；EE 映像檔很大，保留下來避免每次重新下載。
+      - containers:/home/receptor/.local/share/containers
+    ports:
+      - "127.0.0.1:27199:27199"
+
+volumes:
+  postgres:
+  containers:

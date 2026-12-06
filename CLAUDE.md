@@ -49,6 +49,16 @@ make image                     # 以 deploy/container/Containerfile 建置映像
   PLAYCUE_TEST_RUNNER_WORKER="docker run --rm -i quay.io/ansible/awx-ee:latest ansible-runner worker" go test -run Compat ./internal/runner/
   ```
 
+- `internal/executor/receptor` 對實際 receptor mesh 的整合測試（`TestMesh`）讀取 `PLAYCUE_TEST_RECEPTOR_PEER` 與 `PLAYCUE_TEST_RECEPTOR_CERTS`，未設定時略過，不在 CI 中執行。環境是 `deploy/compose`（執行節點以 rootless podman 執行 awx-ee）：
+
+  ```sh
+  (cd deploy/compose && ./gen-certs.sh && docker compose up -d --build)
+  PLAYCUE_TEST_RECEPTOR_PEER=localhost:27199 PLAYCUE_TEST_RECEPTOR_CERTS=$PWD/deploy/compose/certs \
+    go test -count=1 -run TestMesh -v ./internal/executor/receptor/
+  ```
+
+  升級 receptor 時要跑這個測試。
+
 CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat` 並行，通過後跑 `build`。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
 ## 程式結構
@@ -71,10 +81,16 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。
 - `internal/runner/`：ansible-runner 串流協定（ADR 0006）。`Transmit(w, Job{Kwargs, PrivateDataDir fs.FS})` 對應 `ansible-runner transmit`；`Process(r, Handler)` 解析 worker 的輸出（status、event、artifacts、eof），結束碼取自 artifacts 的 `rc`。worker 回報的失敗是 `Result.Status`，不是 error。starting status 的 `Env` 含有注入的憑證，不可記錄、存檔前要遮蔽；錯誤訊息也不可附上 worker 輸出的原文。`testdata/*.stream` 是上游 worker 實際的輸出，產生方式見 `testdata/README.md`。
 - `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, runner.Job)` 回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
+  - `receptor/`：內嵌 receptor 套件的執行器（ADR 0021）。`Start(ctx, Config)` 建立 mesh 節點（同一個行程同時只能有一個；ctx 是 worker 的生命週期），`Node.Executor(Target)` 回傳送到某個執行節點的執行器。
+    - 送出一律使用 work TLS 與簽章，不提供關閉的設定。`Submit` 等到執行節點收下工作才回傳（`Target.SubmitTimeout`，預設 5 分鐘），失敗時 release。不設定 unit 的 ttl（receptor v1.6.11 有 ttl 時與 Release 有 data race）。
+    - `Release` 等本機的 unit 目錄（含 stdin）刪除；`Node.Close` 等待進行中的 Release。`Node.Done`／`Err` 回報 mesh 節點自行停止（例如 node ID 重複）。
+    - receptor 的 log hook 是全域的，只註冊一次，以 atomic 指標切換 logger。
+    - 只有這個套件可以 import receptor 的套件，由 `.golangci.yml` 的 depguard 規則檢查。
   - `executortest/`：在本機執行 `ansible-runner worker` 的 `Local`，只用於測試，不可接到 serve（ADR 0004）。worker 的 stdout／stderr 寫到檔案（不用 pipe，避免被繼承 fd 的子行程拖住 `Wait`），並自成 process group，Release 與取消逾時時結束整個 group。單元測試以測試執行檔本身當假的 worker（`TestMain` 加上 `PLAYCUE_FAKE_WORKER`）。
-- `test/poc/receptor/`：內嵌 receptor 套件的 PoC（ADR 0021），是獨立的 Go module（有自己的 `go.mod`，以 `replace` 引用本 repo），不在 `./...`、lint 與 CI 內。執行方式見該目錄的 README。正式的 receptor 執行器放在 `internal/executor/receptor`，只有它可以 import receptor 的套件。
+- `test/poc/receptor/`：內嵌 receptor 套件的 PoC（ADR 0021），是獨立的 Go module（有自己的 `go.mod`，以 `replace` 引用本 repo），不在 `./...`、lint 與 CI 內。執行方式見該目錄的 README。正式的執行器是 `internal/executor/receptor`。
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
+- `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
 - `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`api/`、`runner/` 與 `executor/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR

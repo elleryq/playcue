@@ -1,0 +1,16 @@
+# 執行節點：社群 receptor 映像檔（已有 ansible-runner）加上 podman。
+# receptor 以 work-command 執行 `ansible-runner worker`，ansible-runner 再以
+# podman 在 EE 中執行 playbook（控制平面送出的 process_isolation 參數）。
+#
+# 與 AWX 的執行節點相同，podman 以 rootless 的方式由 receptor 使用者執行；
+# EE 中的 root（--user=root）對應到這個使用者，不是主機的 root。
+FROM quay.io/ansible/receptor:v1.6.11
+USER root
+RUN dnf install -y --setopt=install_weak_deps=False podman shadow-utils \
+ && dnf clean all \
+ && echo receptor:100000:65536 > /etc/subuid \
+ && echo receptor:100000:65536 > /etc/subgid \
+ && mkdir -p /home/receptor/.local/share/containers \
+ && chown -R receptor:receptor /home/receptor
+USER receptor
+ENV HOME=/home/receptor
