@@ -1,0 +1,21 @@
+# PoC 的 mesh：hop 對外開 127.0.0.1:27323，exec 主動連到 hop，
+# 控制平面（PoC 程式）只連得到 hop。
+name: playcue-poc
+services:
+  hop:
+    image: quay.io/ansible/receptor:v1.6.11
+    command: ["receptor", "--config", "/etc/receptor/receptor.yml"]
+    volumes:
+      - ./hop.yml:/etc/receptor/receptor.yml:ro,z
+      - ./certs:/certs:ro,z
+    ports:
+      - "127.0.0.1:27323:7323"
+  exec:
+    build:
+      context: .
+      dockerfile: Containerfile.exec
+    image: playcue-poc-exec:latest
+    command: ["receptor", "--config", "/etc/receptor/receptor.yml"]
+    volumes:
+      - ./exec.yml:/etc/receptor/receptor.yml:ro,z
+      - ./certs:/certs:ro,z
