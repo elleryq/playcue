@@ -20,6 +20,9 @@ import (
 //	PLAYCUE_TEST_RECEPTOR_CERTS  gen-certs.sh 產生的目錄（ca.crt、playcue.crt／.key、work_private.pem）
 //	PLAYCUE_TEST_EE_IMAGE        執行節點以 podman 執行的 EE，預設 quay.io/ansible/awx-ee:latest
 //
+// awx-ee 的版本 tag 停在 24.6.1，之後只持續發布 latest，因此預設不固定版本；
+// 需要固定時，以 PLAYCUE_TEST_EE_IMAGE 指定 digest。
+//
 // 本測試以 node ID playcue 加入 mesh，把工作送到執行節點 exec 的
 // ansible-runner work type。未設定 PLAYCUE_TEST_RECEPTOR_PEER 時略過。
 const (
@@ -53,7 +56,7 @@ var meshPDD = fstest.MapFS{
 	"inventory/hosts": {Mode: 0o644, Data: []byte("localhost ansible_connection=local ansible_python_interpreter=auto_silent\n")},
 }
 
-func meshExecutor(t *testing.T) *Executor {
+func meshConfig(t *testing.T) Config {
 	t.Helper()
 	peer := os.Getenv("PLAYCUE_TEST_RECEPTOR_PEER")
 	if peer == "" {
@@ -63,7 +66,7 @@ func meshExecutor(t *testing.T) *Executor {
 	if certs == "" {
 		t.Fatal("PLAYCUE_TEST_RECEPTOR_CERTS is required with PLAYCUE_TEST_RECEPTOR_PEER")
 	}
-	n := startNode(t, Config{
+	return Config{
 		NodeID:     meshNodeID,
 		Peers:      []string{peer},
 		CACert:     filepath.Join(certs, "ca.crt"),
@@ -71,7 +74,12 @@ func meshExecutor(t *testing.T) *Executor {
 		Key:        filepath.Join(certs, meshNodeID+".key"),
 		SigningKey: filepath.Join(certs, "work_private.pem"),
 		DataDir:    t.TempDir(),
-	})
+	}
+}
+
+func meshExecutor(t *testing.T, cfg Config) (*Node, *Executor) {
+	t.Helper()
+	n := startNode(t, cfg)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	if err := n.WaitRoute(ctx, meshTarget); err != nil {
@@ -81,7 +89,7 @@ func meshExecutor(t *testing.T) *Executor {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return e
+	return n, e
 }
 
 // eeJob 讓執行節點上的 ansible-runner 以 podman 在 EE 中執行 playbook，
@@ -105,13 +113,15 @@ func eeJob(ident, playbook string) runner.Job {
 	}
 }
 
-// 同一個行程只能有一個 mesh 節點，而同一個 node ID 剛離線時執行節點可能還
-// 拒絕重新連線，因此所有情境共用一個節點。
+// 同一個行程只能有一個 mesh 節點，因此各情境共用一個節點；最後一個情境
+// 會以同一個 data dir 重新建立節點。
 func TestMesh(t *testing.T) {
-	e := meshExecutor(t)
+	cfg := meshConfig(t)
+	n, e := meshExecutor(t, cfg)
 	t.Run("successful", func(t *testing.T) { testMeshSuccessful(t, e) })
 	t.Run("failed playbook", func(t *testing.T) { testMeshFailed(t, e) })
 	t.Run("cancel", func(t *testing.T) { testMeshCancel(t, e) })
+	t.Run("remote unit gone", func(t *testing.T) { testMeshRemoteGone(t, cfg, n, e) })
 }
 
 func submitMesh(t *testing.T, e *Executor, job runner.Job) *work {
@@ -238,5 +248,44 @@ func testMeshCancel(t *testing.T, e *Executor) {
 	}
 	if err := w.Cancel(t.Context()); err != nil {
 		t.Errorf("second cancel: %v", err)
+	}
+}
+
+// 執行節點上的 unit 已不存在（例如執行節點重建）時，Release 仍要刪除本機
+// 的 unit 目錄。做法：關閉節點後，把本機的 unit 目錄複製一份（另一個本機
+// unit ID，指向同一個 remote unit），以同一個 data dir 重新建立節點；先
+// release 原本的 unit，再 release 複本時，執行節點上的 unit 已經不存在。
+func testMeshRemoteGone(t *testing.T, cfg Config, n *Node, e *Executor) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	sw, err := e.Submit(ctx, eeJob("mesh-gone", "hello.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := sw.(*work)
+	if _, err := processMesh(t, w, runner.Handler{}); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, w)
+	if err := n.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	copyDir := filepath.Join(filepath.Dir(w.dir), "gonecopy0001")
+	if err := os.CopyFS(copyDir, os.DirFS(w.dir)); err != nil {
+		t.Fatal(err)
+	}
+
+	n2, _ := meshExecutor(t, cfg)
+	if err := (&work{n: n2, id: w.id, dir: w.dir}).Release(ctx); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	gone := &work{n: n2, id: filepath.Base(copyDir), dir: copyDir}
+	if err := gone.Release(ctx); err != nil {
+		t.Fatalf("release after the remote unit is gone: %v", err)
+	}
+	for _, dir := range []string{w.dir, copyDir} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s still exists after release: %v", dir, err)
+		}
 	}
 }

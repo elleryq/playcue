@@ -52,7 +52,7 @@ type Config struct {
 	// 其中的 stdin 含有注入的憑證，該目錄以 0700 建立。要讓重新啟動的行程
 	// 接續 unit，DataDir 必須持久化，NodeID 也不能改變。
 	DataDir string
-	// Logger 接收 receptor 的 log；nil 表示 slog.Default()。
+	// Logger 接收 receptor 的 log；nil 表示不輸出。
 	Logger *slog.Logger
 }
 
@@ -78,9 +78,12 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// ErrNodeStopped 表示 mesh 節點不是因為 Close 或 ctx 結束而停止，例如 mesh
-// 上有重複的 node ID。
-var ErrNodeStopped = errors.New("receptor: mesh node stopped unexpectedly")
+// ErrNodeStopped 表示 mesh 節點不是因為 Close 而停止：Start 的 ctx 結束，
+// 或節點自行停止（例如 mesh 上有重複的 node ID）。
+var ErrNodeStopped = errors.New("receptor: mesh node stopped")
+
+// ErrClosed 表示 mesh 節點已經（或正在）Close。
+var ErrClosed = errors.New("receptor: mesh node is closed")
 
 // active 確保同一個行程只有一個 mesh 節點：receptor 的 log hook 與
 // workceptor.MainInstance 都是全域的（見 ADR 0021）。
@@ -90,20 +93,27 @@ var active atomic.Bool
 type Node struct {
 	nc       *netceptor.Netceptor
 	w        *workceptor.Workceptor
-	unitsDir string          // <DataDir>/<NodeID>
-	ctx      context.Context // mesh 節點停止時結束
-	cancel   context.CancelFunc
+	unitsDir string // <DataDir>/<NodeID>
+	// ctx 是節點的生命週期，mesh 節點停止或 Close 時結束。存在 struct 中是
+	// 刻意的：receptor 的背景工作與各 job 的等待都要跟著節點結束。
+	ctx    context.Context
+	cancel context.CancelFunc
 
-	closing  atomic.Bool
-	done     chan struct{} // mesh 節點停止後關閉
-	err      error         // done 關閉後才可讀
+	done chan struct{} // mesh 節點停止後關閉
+	err  error         // done 關閉後才可讀
+
+	// mu 保護 closing，並讓 releases.Add 一定發生在 Close 的 Wait 之前。
+	mu       sync.Mutex
+	closing  bool
 	releases sync.WaitGroup
 }
 
 // Start 建立 mesh 節點並開始連線到 peers。ctx 是節點的生命週期（例如 worker
 // 行程），不可使用單一 job 或請求的 ctx；ctx 結束時節點停止。
 //
-// 同一個行程同時只能有一個節點；要再建立，先 Close 原本的節點。
+// 同一個行程同時只能有一個節點。Close 不等 receptor 的背景 goroutine
+// 全部結束，因此 Close 之後再 Start 只用於測試；正式環境一個行程只 Start
+// 一次。
 func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -189,7 +199,7 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 func (n *Node) watch(ctx context.Context) {
 	<-n.nc.NetceptorDone()
 	switch {
-	case n.closing.Load():
+	case n.isClosing():
 	case ctx.Err() != nil:
 		n.err = context.Cause(ctx)
 	default:
@@ -215,11 +225,16 @@ func (n *Node) Err() error {
 	}
 }
 
-// Close 等待進行中的 Release 完成（或 ctx 結束）後停止 mesh 節點。
-// 還沒 Release 的 unit 留在 data dir，以同一個 node ID 與 data dir 重新
-// Start 時，workceptor 會在背景接續。
+// Close 等待進行中的 Release 完成（或 ctx 結束）後停止 mesh 節點。Close
+// 開始後，Submit、Release 等都回傳 ErrClosed。還沒 Release 的 unit 留在
+// data dir，以同一個 node ID 與 data dir 重新 Start 時，workceptor 會在
+// 背景接續。
 func (n *Node) Close(ctx context.Context) error {
-	if n.closing.Swap(true) {
+	n.mu.Lock()
+	already := n.closing
+	n.closing = true
+	n.mu.Unlock()
+	if already {
 		<-n.done
 		return nil
 	}
@@ -239,6 +254,38 @@ func (n *Node) Close(ctx context.Context) error {
 	n.cancel()
 	<-n.done
 	return err
+}
+
+func (n *Node) isClosing() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.closing
+}
+
+// stopErr 回傳節點無法再使用的原因；節點仍可使用時回傳 nil。
+func (n *Node) stopErr() error {
+	if n.isClosing() {
+		return ErrClosed
+	}
+	if n.ctx.Err() != nil {
+		return ErrNodeStopped
+	}
+	return nil
+}
+
+// beginRelease 登記一個進行中的 release，讓 Close 等它完成。Close 開始後
+// 回傳 ErrClosed。
+func (n *Node) beginRelease() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closing {
+		return ErrClosed
+	}
+	if n.ctx.Err() != nil {
+		return ErrNodeStopped
+	}
+	n.releases.Add(1)
+	return nil
 }
 
 // WaitRoute 等到 mesh 上有到 node 的路由，或 ctx 結束。Submit 不需要先
@@ -340,7 +387,7 @@ var (
 
 func setLogger(l *slog.Logger) {
 	if l == nil {
-		l = slog.Default()
+		l = discard
 	}
 	l = l.With("component", "receptor")
 	slogger.Store(l)
@@ -360,9 +407,11 @@ func setLogger(l *slog.Logger) {
 	registerHook()
 }
 
+var discard = slog.New(slog.DiscardHandler)
+
 func currentLogger() *slog.Logger {
 	if l := slogger.Load(); l != nil {
 		return l
 	}
-	return slog.Default()
+	return discard
 }

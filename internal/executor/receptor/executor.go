@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -50,6 +49,9 @@ var _ executor.Executor = (*Executor)(nil)
 
 // Executor 回傳把工作送到 t 的執行器。
 func (n *Node) Executor(t Target) (*Executor, error) {
+	if err := n.stopErr(); err != nil {
+		return nil, err
+	}
 	if t.Node == "" || t.WorkType == "" {
 		return nil, errors.New("receptor: target node and work type are required")
 	}
@@ -63,13 +65,22 @@ func (n *Node) Executor(t Target) (*Executor, error) {
 // Submit 在本機配置 remote unit、寫入 runner.Transmit 的內容並啟動，等到
 // 執行節點收下完整的工作才回傳。
 //
-// 執行節點連不上時，receptor 在背景重試；Submit 一直等到送出、unit 失敗
-// （例如簽章被拒）、超過 Target.SubmitTimeout，或 ctx 結束。失敗時 release
-// unit，刪除本機的 stdin。
+// 第一次就連上執行節點時，執行節點拒絕工作（例如簽章不符）會直接回傳
+// 錯誤。第一次連不上時，receptor 改在背景重試，之後執行節點的拒絕只會記在
+// log，Submit 要等到 Target.SubmitTimeout 才失敗。Submit 也在 ctx 結束或
+// 節點停止時失敗。失敗時 release unit，刪除本機的 stdin。
 func (e *Executor) Submit(ctx context.Context, job runner.Job) (executor.Work, error) {
+	if err := e.n.stopErr(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeoutCause(ctx, e.t.SubmitTimeout,
 		fmt.Errorf("%s did not accept the work within %s: %w", e.t.Node, e.t.SubmitTimeout, context.DeadlineExceeded))
 	defer cancel()
+	// 節點停止時不必等到逾時。
+	ctx, cancelNode := context.WithCancelCause(ctx)
+	defer cancelNode(nil)
+	stop := context.AfterFunc(e.n.ctx, func() { cancelNode(e.n.stopErr()) })
+	defer stop()
 	// 一定使用 work TLS 並簽章（ADR 0021）：stdin 含有注入的憑證，沒有 work
 	// TLS 時，經過的 hop 讀得到明文。
 	//
@@ -90,11 +101,33 @@ func (e *Executor) Submit(ctx context.Context, job runner.Job) (executor.Work, e
 		err = w.waitStarted(ctx)
 	}
 	if err != nil {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-		defer cancel()
-		return nil, errors.Join(fmt.Errorf("receptor: submit unit %s: %w", w.id, err), w.Release(rctx))
+		return nil, errors.Join(fmt.Errorf("receptor: submit unit %s: %w", w.id, err), w.cleanup(ctx))
 	}
 	return w, nil
+}
+
+// cleanup 清除 Submit 失敗的 unit。執行節點還沒收下工作時，receptor 只在
+// 本機同步刪除目錄，不需要連線，因此節點停止或 Close 中也可以清除；已經
+// 收下時才走一般的 Release。
+func (w *work) cleanup(ctx context.Context) error {
+	st, err := w.n.w.UnitStatus(w.id)
+	if red, ok := extraData(st); err == nil && ok && !red.RemoteStarted {
+		if err := w.n.w.ReleaseUnit(w.id, false); err != nil {
+			return fmt.Errorf("receptor: release unit %s: %w", w.id, err)
+		}
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	return w.Release(rctx)
+}
+
+func extraData(st *workceptor.StatusFileData) (*workceptor.RemoteExtraData, bool) {
+	if st == nil {
+		return nil, false
+	}
+	red, ok := st.ExtraData.(*workceptor.RemoteExtraData)
+	return red, ok
 }
 
 // writeStdin 與 receptor control service 的 work submit 相同：把工作寫到
@@ -126,8 +159,14 @@ type work struct {
 	id  string
 	dir string // 本機的 unit 目錄
 
-	mu       sync.Mutex
-	released chan struct{} // Release 開始後不為 nil；本機 unit 目錄刪除後關閉
+	mu      sync.Mutex
+	release *release // Release 開始後不為 nil
+}
+
+// release 是進行中或已完成的 Release。
+type release struct {
+	done chan struct{} // 結束後關閉
+	err  error         // done 關閉後才可讀；nil 表示本機 unit 目錄已刪除
 }
 
 var _ executor.Work = (*work)(nil)
@@ -137,7 +176,7 @@ func (w *work) ID() string { return w.id }
 func (w *work) isReleased() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.released != nil
+	return w.release != nil
 }
 
 // waitStarted 等到執行節點收下工作（RemoteStarted）。
@@ -147,7 +186,7 @@ func (w *work) waitStarted(ctx context.Context) error {
 		if err != nil {
 			return false, err
 		}
-		if red, ok := st.ExtraData.(*workceptor.RemoteExtraData); ok && red.RemoteStarted {
+		if red, ok := extraData(st); ok && red.RemoteStarted {
 			return true, nil
 		}
 		if st.State == workceptor.WorkStateFailed || st.State == workceptor.WorkStateCanceled {
@@ -192,6 +231,9 @@ func (w *work) Results(ctx context.Context) (io.ReadCloser, error) {
 	if w.isReleased() {
 		return nil, executor.ErrReleased
 	}
+	if err := w.n.stopErr(); err != nil {
+		return nil, err
+	}
 	rctx, cancel := context.WithCancel(ctx)
 	chunks, err := w.n.w.GetResults(rctx, w.id, 0)
 	if err != nil {
@@ -222,7 +264,16 @@ func (w *work) Results(ctx context.Context) (io.ReadCloser, error) {
 				if _, err := pw.Write(b); err != nil {
 					return
 				}
+			case <-w.n.ctx.Done():
+				// 節點停止後結果不會再增加。
+				pw.CloseWithError(fmt.Errorf("receptor: results of unit %s: %w", w.id, w.n.stopErr()))
+				return
 			case <-t.C:
+				if w.isReleased() {
+					// release 後 unit 目錄會被刪除，上游的讀取會自行結束；
+					// 這時查詢狀態只會產生錯誤 log。
+					continue
+				}
 				st, err := w.n.w.UnitStatus(w.id)
 				if err == nil && st.State == workceptor.WorkStateCanceled && read >= st.StdoutSize {
 					_ = pw.Close()
@@ -254,6 +305,11 @@ func (w *work) Cancel(context.Context) error {
 	if err != nil {
 		return fmt.Errorf("receptor: cancel unit %s: %w", w.id, err)
 	}
+	if !state(st.State).Done() {
+		if err := w.n.stopErr(); err != nil {
+			return err
+		}
+	}
 	if state(st.State).Done() {
 		return nil
 	}
@@ -268,41 +324,59 @@ func (w *work) Cancel(context.Context) error {
 //
 // remote unit 的 release 是非同步的：執行節點上的 unit 釋放後，receptor 才在
 // 背景刪除本機目錄。執行節點連不上時，receptor 會持續重試；ctx 結束時回傳
-// 錯誤，但 release 仍在背景進行，Node.Close 會等它完成。再呼叫 Release 會
-// 繼續等待。
+// 錯誤，但 release 仍在背景進行，Node.Close 會等它完成，再呼叫 Release 也會
+// 繼續等待。節點在完成前停止時回傳 ErrClosed 或 ErrNodeStopped，unit 留在
+// data dir，下次以同一個 data dir 啟動時由 receptor 接續。
 func (w *work) Release(ctx context.Context) error {
 	w.mu.Lock()
-	done := w.released
-	if done == nil {
-		done = make(chan struct{})
-		w.released = done
-		w.n.releases.Add(1)
-		go w.waitReleased(done)
+	r := w.release
+	if r == nil {
+		if err := w.n.beginRelease(); err != nil {
+			w.mu.Unlock()
+			return fmt.Errorf("receptor: release unit %s: %w", w.id, err)
+		}
+		r = &release{done: make(chan struct{})}
+		w.release = r
+		go w.doRelease(r)
 	}
 	w.mu.Unlock()
 
 	select {
-	case <-done:
-		return nil
+	case <-r.done:
+		return r.err
 	case <-ctx.Done():
 		return fmt.Errorf("receptor: release unit %s: still on disk: %w", w.id, context.Cause(ctx))
 	}
 }
 
-func (w *work) waitReleased(done chan struct{}) {
+func (w *work) doRelease(r *release) {
 	defer w.n.releases.Done()
+	defer close(r.done)
+
 	err := accepted(w.n.w.ReleaseUnit(w.id, false))
-	if err != nil && !strings.Contains(err.Error(), "unknown work unit") {
-		currentLogger().Error("release unit", "unit", w.id, "err", err)
+	if err != nil {
+		// 本機已經沒有這個 unit（例如已被其他人 release）時，目錄也不在了。
+		// 其他錯誤通常是執行節點拒絕 release，例如執行節點重建後 unit 已不
+		// 存在：receptor 這時不會刪除本機目錄，改用 force release（嘗試一次
+		// 執行節點，然後一定刪除本機目錄）。
+		if exists, _ := dirExists(w.dir); exists {
+			currentLogger().Warn("releasing unit on the execution node failed; removing it locally",
+				"unit", w.id, "err", err)
+			if err := w.n.w.ReleaseUnit(w.id, true); err != nil {
+				currentLogger().Error("force release unit", "unit", w.id, "err", err)
+			}
+		}
 	}
+
 	// 節點停止後 receptor 不會再刪除目錄，留給下次以同一個 data dir 啟動。
 	err = poll(w.n.ctx, 100*time.Millisecond, func() (bool, error) {
 		exists, err := dirExists(w.dir)
 		return !exists, err
 	})
 	if err != nil {
-		currentLogger().Warn("unit directory was not removed", "unit", w.id, "err", err)
-		return
+		if stop := w.n.stopErr(); stop != nil {
+			err = stop
+		}
+		r.err = fmt.Errorf("receptor: release unit %s: still on disk: %w", w.id, err)
 	}
-	close(done)
 }

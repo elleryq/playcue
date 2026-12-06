@@ -8,11 +8,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -235,5 +237,133 @@ func TestState(t *testing.T) {
 		if got := state(in); got != want {
 			t.Errorf("state(%d) = %v, want %v", in, got, want)
 		}
+	}
+}
+
+// allocWork 在本機配置一個還沒啟動的 remote unit，用於不需要執行節點的
+// Release／Results 測試。
+func allocWork(t *testing.T, n *Node) *work {
+	t.Helper()
+	unit, err := n.w.AllocateRemoteUnit("exec", "ansible-runner", "", tlsClientName, "", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &work{n: n, id: unit.ID(), dir: unit.UnitDir()}
+}
+
+// Release 與 Close 同時執行：不可 panic 或有 data race，Release 不是完成就是
+// 回傳 ErrClosed。
+func TestReleaseConcurrentWithClose(t *testing.T) {
+	n, err := Start(t.Context(), testConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	works := make([]*work, 20)
+	for i := range works {
+		works[i] = allocWork(t, n)
+	}
+	errs := make(chan error, len(works))
+	var wg sync.WaitGroup
+	for _, w := range works {
+		wg.Go(func() { errs <- w.Release(t.Context()) })
+	}
+	if err := n.Close(t.Context()); err != nil {
+		t.Errorf("close: %v", err)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil && !errors.Is(err, ErrClosed) {
+			t.Errorf("release: %v", err)
+		}
+	}
+	// Close 之後的 Release 回傳 ErrClosed，不會卡住。
+	if err := allocWorkAfterClose(n).Release(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Errorf("release after close = %v, want ErrClosed", err)
+	}
+}
+
+func allocWorkAfterClose(n *Node) *work { return &work{n: n, id: "x", dir: "/nonexistent"} }
+
+// mesh 節點自行停止後，各方法立即回傳 ErrNodeStopped，不等到逾時。
+func TestNodeStoppedUnexpectedly(t *testing.T) {
+	n := startNode(t, testConfig(t))
+	e, err := n.Executor(Target{Node: "exec", WorkType: "ansible-runner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := allocWork(t, n)
+	r, err := pending.Results(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	n.nc.Shutdown() // 模擬 netceptor 自行停止（例如 node ID 重複）
+	select {
+	case <-n.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("node did not stop")
+	}
+	if err := n.Err(); !errors.Is(err, ErrNodeStopped) {
+		t.Errorf("Err = %v, want ErrNodeStopped", err)
+	}
+
+	start := time.Now()
+	if _, err := e.Submit(t.Context(), runner.Job{PrivateDataDir: fstest.MapFS{}}); !errors.Is(err, ErrNodeStopped) {
+		t.Errorf("Submit = %v, want ErrNodeStopped", err)
+	}
+	if _, err := io.ReadAll(r); !errors.Is(err, ErrNodeStopped) {
+		t.Errorf("reading results = %v, want ErrNodeStopped", err)
+	}
+	if err := pending.Release(context.Background()); !errors.Is(err, ErrNodeStopped) {
+		t.Errorf("Release = %v, want ErrNodeStopped", err)
+	}
+	if _, err := n.Executor(Target{Node: "exec", WorkType: "ansible-runner"}); !errors.Is(err, ErrNodeStopped) {
+		t.Errorf("Executor = %v, want ErrNodeStopped", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("calls on a stopped node took %v", d)
+	}
+}
+
+// Submit 進行中時 Close：Submit 以 ErrClosed 結束，不等 SubmitTimeout。
+func TestSubmitDuringClose(t *testing.T) {
+	cfg := testConfig(t)
+	n, err := Start(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := n.Executor(Target{Node: "exec", WorkType: "ansible-runner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 1)
+	go func() {
+		_, err := e.Submit(t.Context(), runner.Job{
+			Kwargs:         map[string]any{"ident": "1", "playbook": "site.yml"},
+			PrivateDataDir: fstest.MapFS{"project/site.yml": {Data: []byte("- hosts: all\n")}},
+		})
+		errc <- err
+	}()
+	time.Sleep(500 * time.Millisecond) // 讓 Submit 開始等待執行節點
+	if err := n.Close(t.Context()); err != nil {
+		t.Errorf("close: %v", err)
+	}
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("Submit = %v, want ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Submit did not return after Close")
+	}
+	// 還沒送出的 unit 在 Close 中也要清除（stdin 不可留在磁碟上）。
+	entries, err := os.ReadDir(filepath.Join(cfg.DataDir, cfg.NodeID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("units left in data dir: %v", entries)
 	}
 }

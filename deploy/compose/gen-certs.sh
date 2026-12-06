@@ -37,7 +37,9 @@ openssl genrsa -out work_private.pem 2048 2>/dev/null
 openssl rsa -in work_private.pem -pubout -out work_public.pem 2>/dev/null
 '
 # 執行節點的 receptor（UID 998）要讀得到憑證、自己的私鑰與驗證簽章的公鑰。
-# CA 的私鑰、playcue 的私鑰與簽章用的私鑰只有控制平面需要，維持 0600。
+# exec.key 因此是 0644，主機上的其他使用者也讀得到，只適合開發機。
+# CA 的私鑰、playcue 的私鑰與簽章用的私鑰只有控制平面需要，維持 0600，
+# 也不會掛進執行節點（見 compose.yml）。
 chmod 755 certs
 chmod 644 certs/*.crt certs/exec.key certs/work_public.pem
 ls -l certs

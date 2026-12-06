@@ -83,8 +83,10 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, runner.Job)` 回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
   - `receptor/`：內嵌 receptor 套件的執行器（ADR 0021）。`Start(ctx, Config)` 建立 mesh 節點（同一個行程同時只能有一個；ctx 是 worker 的生命週期），`Node.Executor(Target)` 回傳送到某個執行節點的執行器。
     - 送出一律使用 work TLS 與簽章，不提供關閉的設定。`Submit` 等到執行節點收下工作才回傳（`Target.SubmitTimeout`，預設 5 分鐘），失敗時 release。不設定 unit 的 ttl（receptor v1.6.11 有 ttl 時與 Release 有 data race）。
-    - `Release` 等本機的 unit 目錄（含 stdin）刪除；`Node.Close` 等待進行中的 Release。`Node.Done`／`Err` 回報 mesh 節點自行停止（例如 node ID 重複）。
-    - receptor 的 log hook 是全域的，只註冊一次，以 atomic 指標切換 logger。
+    - `Release` 等本機的 unit 目錄（含 stdin）刪除；執行節點拒絕 release（例如 unit 已不存在）時改用 force release，一定刪除本機目錄。`Node.Close` 等待進行中的 Release；Close 開始後，Submit、Results、Release 等回傳 `ErrClosed`。
+    - `Node.Done`／`Err` 回報 mesh 節點停止；節點自行停止（例如 node ID 重複）時是 `ErrNodeStopped`，各方法立即回傳這個錯誤，不等逾時。
+    - Close 不等 receptor 的背景 goroutine 全部結束，Close 之後再 Start 只用於測試。
+    - receptor 的 log hook 是全域的，只註冊一次，以 atomic 指標切換 logger；`Config.Logger` 為 nil 時不輸出（不用 `slog.Default()`）。
     - 只有這個套件可以 import receptor 的套件，由 `.golangci.yml` 的 depguard 規則檢查。
   - `executortest/`：在本機執行 `ansible-runner worker` 的 `Local`，只用於測試，不可接到 serve（ADR 0004）。worker 的 stdout／stderr 寫到檔案（不用 pipe，避免被繼承 fd 的子行程拖住 `Wait`），並自成 process group，Release 與取消逾時時結束整個 group。單元測試以測試執行檔本身當假的 worker（`TestMain` 加上 `PLAYCUE_FAKE_WORKER`）。
 - `test/poc/receptor/`：內嵌 receptor 套件的 PoC（ADR 0021），是獨立的 Go module（有自己的 `go.mod`，以 `replace` 引用本 repo），不在 `./...`、lint 與 CI 內。執行方式見該目錄的 README。正式的執行器是 `internal/executor/receptor`。

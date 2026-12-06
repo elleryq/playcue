@@ -53,7 +53,13 @@ services:
     privileged: true
     volumes:
       - ./receptor.yml:/etc/receptor/receptor.yml:ro,z
-      - ./certs:/etc/receptor/certs:ro,z
+      # 只掛執行節點需要的檔案。CA 的私鑰、playcue 的私鑰與簽章用的私鑰
+      # 不可放進執行節點：它執行使用者的 playbook，拿到這些私鑰就能簽發
+      # 憑證、對工作簽章。
+      - ./certs/ca.crt:/etc/receptor/certs/ca.crt:ro,z
+      - ./certs/exec.crt:/etc/receptor/certs/exec.crt:ro,z
+      - ./certs/exec.key:/etc/receptor/certs/exec.key:ro,z
+      - ./certs/work_public.pem:/etc/receptor/certs/work_public.pem:ro,z
       # podman 的映像檔與容器；EE 映像檔很大，保留下來避免每次重新下載。
       - containers:/home/receptor/.local/share/containers
     ports:

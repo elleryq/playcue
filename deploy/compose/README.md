@@ -54,7 +54,7 @@ go test -count=1 -run TestMesh -v ./internal/executor/receptor/
 | failed playbook | `failed`、rc 不為 0 |
 | cancel | 執行中取消，unit 狀態為 Canceled |
 
-EE 預設為 `quay.io/ansible/awx-ee:latest`，可以用 `PLAYCUE_TEST_EE_IMAGE` 指定其他映像檔。
+EE 預設為 `quay.io/ansible/awx-ee:latest`，可以用 `PLAYCUE_TEST_EE_IMAGE` 指定其他映像檔。awx-ee 的版本 tag 停在 24.6.1，之後只持續發布 `latest`；需要固定版本時，指定 digest（`quay.io/ansible/awx-ee@sha256:...`）。
 
 執行節點上的 unit 可以用 receptorctl 查看：
 
@@ -73,6 +73,9 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 | `playcue.crt`、`playcue.key` | 控制平面，node ID `playcue` | `playcue.key` 0600 |
 | `work_private.pem` | 控制平面簽署工作 | 0600 |
 | `work_public.pem` | 執行節點驗證簽章 | 0644 |
+
+- 執行節點只掛 `ca.crt`、`exec.crt`、`exec.key`、`work_public.pem`。執行節點執行使用者的 playbook，CA 私鑰與簽章私鑰不可放進去，否則拿到這些檔案的人可以簽發憑證、對工作簽章。
+- `exec.key` 是 0644，主機上的其他使用者也讀得到，這份範例只適合開發機。正式環境的執行節點應以自己的使用者持有私鑰，例如部署在 VM 上。
 
 同一個 node ID 在 mesh 上只能有一個節點。之後 `serve` 加入 mesh 時，要和整合測試使用不同的 node ID 與憑證。
 
