@@ -1,6 +1,6 @@
 # 社群 receptor 映像檔已有 ansible-runner，但沒有 ansible-core；PoC 直接在
 # 執行節點上執行 ansible-runner worker（不經 podman 啟動 EE）。
-FROM quay.io/ansible/receptor:latest
+FROM quay.io/ansible/receptor:v1.6.11
 USER root
 RUN python3.12 -m pip install --no-cache-dir ansible-core==2.18.17
 RUN mkdir -p /home/receptor && chown receptor:receptor /home/receptor

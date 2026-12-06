@@ -12,6 +12,8 @@
 - tcp-listener:
     port: 7323
     tls: mesh
+# 預設也會在 mesh 上提供 control service，因此同樣要求 mTLS。
 - control-service:
     service: control
     filename: /tmp/receptor.sock
+    tls: mesh

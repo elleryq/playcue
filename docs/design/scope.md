@@ -186,7 +186,7 @@ flowchart LR
 
 PoC（`test/poc/receptor/`）已驗證內嵌 receptor 套件可行：經由 hop、mTLS、工作簽章送出，執行中斷線與控制平面重新啟動後都能接續讀取結果。因此採用內嵌（見 [ADR 0021](adr/0021-embed-receptor.md)）。
 
-代價是相依套件與執行檔大小：client-go 之外，還會帶進 quic-go、viper 等約 22 個 module，執行檔多約 14 MB。receptor 的套件只在 `internal/executor/receptor` 中使用。若之後 receptor 的 Go API 變動頻繁，或出現無法解決的版本衝突，就改為在同一個映像檔中另外執行 receptor，透過 control socket 送出工作（AWX 的做法）。兩者對外的協定相同，執行器介面不需改變。
+代價是相依套件與執行檔大小：client-go 之外，還會帶進 quic-go、viper 等 23 個 module，執行檔多約 14.5 MB。receptor 的套件只在 `internal/executor/receptor` 中使用。若之後 receptor 的 Go API 變動頻繁，或出現無法解決的版本衝突，就改為在同一個映像檔中另外執行 receptor，透過 control socket 送出工作（AWX 的做法）。兩者對外的協定相同，執行器介面不需改變。
 
 ### ansible-runner 的 transmit／process 以 Go 實作
 

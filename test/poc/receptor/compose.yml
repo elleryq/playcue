@@ -3,11 +3,11 @@
 name: playcue-poc
 services:
   hop:
-    image: quay.io/ansible/receptor:latest
+    image: quay.io/ansible/receptor:v1.6.11
     command: ["receptor", "--config", "/etc/receptor/receptor.yml"]
     volumes:
-      - ./hop.yml:/etc/receptor/receptor.yml:ro
-      - ./certs:/certs:ro
+      - ./hop.yml:/etc/receptor/receptor.yml:ro,z
+      - ./certs:/certs:ro,z
     ports:
       - "127.0.0.1:27323:7323"
   exec:
@@ -17,5 +17,5 @@ services:
     image: playcue-poc-exec:latest
     command: ["receptor", "--config", "/etc/receptor/receptor.yml"]
     volumes:
-      - ./exec.yml:/etc/receptor/receptor.yml:ro
-      - ./certs:/certs:ro
+      - ./exec.yml:/etc/receptor/receptor.yml:ro,z
+      - ./certs:/certs:ro,z

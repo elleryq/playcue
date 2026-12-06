@@ -27,5 +27,4 @@
     worktype: ansible-runner
     command: ansible-runner
     params: worker
-    allowruntimeparams: true
     verifysignature: true
