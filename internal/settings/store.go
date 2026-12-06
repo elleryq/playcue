@@ -79,9 +79,6 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 	if !ok {
 		return Value{}, fmt.Errorf("%w: %s", ErrUnknownSetting, key)
 	}
-	if d.ReadOnly {
-		return Value{Key: key, Value: cloneValue(d.Default)}, nil
-	}
 	row, err := db.New(s.pool).GetSetting(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Value{Key: key, Value: cloneValue(d.Default)}, nil
@@ -108,7 +105,7 @@ func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 			continue
 		}
 		row, ok := stored[d.Key]
-		if !ok || d.ReadOnly {
+		if !ok {
 			out = append(out, Value{Key: d.Key, Value: cloneValue(d.Default)})
 			continue
 		}

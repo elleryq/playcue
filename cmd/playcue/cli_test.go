@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,12 +108,40 @@ func TestNewLogger(t *testing.T) {
 	}
 }
 
-func TestServeStopsOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	cmd := ServeCmd{Role: RoleAll}
-	if err := cmd.run(ctx, slog.New(slog.DiscardHandler)); err != nil {
+// serveHTTP 提供服務，ctx 取消後停止並回傳 nil。
+func TestServeHTTPStopsOnCancel(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(ctx, ln, handler, slog.New(slog.DiscardHandler)) }()
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d", resp.StatusCode)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNodeName(t *testing.T) {
+	if got, _ := (&ServeCmd{NodeName: "node-1"}).nodeName(); got != "node-1" {
+		t.Errorf("node name = %q, want node-1", got)
+	}
+	host, _ := os.Hostname()
+	if got, _ := (&ServeCmd{}).nodeName(); got != host {
+		t.Errorf("node name = %q, want hostname %q", got, host)
 	}
 }
 

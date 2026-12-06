@@ -17,7 +17,9 @@ TEST_DB_NAME ?= playcue-test-db
 TEST_DB_PORT ?= 55432
 TEST_DB_URL  := postgres://playcue:playcue@localhost:$(TEST_DB_PORT)/playcue_test?sslmode=disable
 
-.PHONY: all build test vet lint fmt sqlc sqlc-check clean test-db-up test-db-down
+IMAGE ?= playcue:$(VERSION)
+
+.PHONY: all build test vet lint fmt sqlc sqlc-check image clean test-db-up test-db-down
 
 all: lint test build
 
@@ -43,6 +45,10 @@ sqlc:
 # 確認產生的程式碼與 SQL 一致。
 sqlc-check:
 	$(SQLC) diff
+
+# 以 podman 或 docker 建置容器映像檔。
+image:
+	$(CONTAINER) build -f deploy/container/Containerfile --build-arg VERSION=$(VERSION) -t $(IMAGE) .
 
 clean:
 	rm -rf bin

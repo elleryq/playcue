@@ -172,3 +172,11 @@ func TestObjectDefaultNumbers(t *testing.T) {
 		t.Errorf("retries = %#v, want float64(3)", got)
 	}
 }
+
+func TestNewDefaultRegistry(t *testing.T) {
+	r := NewDefaultRegistry()
+	d, ok := r.Lookup("INSTALL_UUID")
+	if !ok || !d.ReadOnly || d.Category != CategorySystem {
+		t.Errorf("INSTALL_UUID = %+v, %v", d, ok)
+	}
+}

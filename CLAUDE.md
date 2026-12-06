@@ -25,7 +25,8 @@ make sqlc                      # 依 migrations 與 queries 重新產生 interna
 make sqlc-check                # 確認產生的程式碼與 SQL 一致（CI 也會檢查）
 go test ./cmd/playcue -run TestConfigPrecedence        # 執行單一測試
 go test ./cmd/playcue -run 'TestConfigPrecedence/flag' # 執行單一子測試
-go run ./cmd/playcue serve --role all --log-format text
+go run ./cmd/playcue serve --role all --log-format text   # 需要 PLAYCUE_DATABASE_URL，且已執行 migrate
+make image                     # 以 deploy/container/Containerfile 建置映像檔（IMAGE=playcue:$(VERSION)）
 ```
 
 - `make lint` 預設以 `go run` 執行固定版本的 golangci-lint，第一次會比較久；本機已安裝時可用 `make lint GOLANGCI_LINT=golangci-lint`。
@@ -51,12 +52,18 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test` 並�
   - log 使用 `log/slog`，`--log-format json|text`、`--log-level`（ADR 0018）。
   - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
+  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。
+- `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
+  - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。路由用 `route()` 註冊，其他方法回 DRF 格式的 405。
+  - `render/`：DRF 相容的 JSON 回應與錯誤（`{"detail": ...}`）。
+  - 回應的欄位名稱與順序以 AWX 為準，用 struct 定義欄位順序。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
   - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。
-- `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。
+- `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。
+- `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔與 CA 憑證，以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/` 與 `settings/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/` 與 `api/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

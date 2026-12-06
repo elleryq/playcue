@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/elleryq/playcue/internal/api"
+	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
 )
 
@@ -17,16 +24,26 @@ const (
 	RoleAll    = "all"
 )
 
+// shutdownTimeout 是收到停止訊號後，等待進行中的 request 完成的時間。
+const shutdownTimeout = 10 * time.Second
+
 // ServeCmd 啟動 Playcue 伺服器。
 type ServeCmd struct {
-	Role string `help:"Process role (${enum})." env:"PLAYCUE_ROLE" enum:"api,worker,all" default:"all"`
+	Role     string `help:"Process role (${enum})." env:"PLAYCUE_ROLE" enum:"api,worker,all" default:"all"`
+	Listen   string `help:"HTTP listen address for the api role." env:"PLAYCUE_LISTEN" default:":8080" placeholder:"ADDR"`
+	NodeName string `help:"Node name reported by the API (default: hostname)." env:"PLAYCUE_NODE_NAME" placeholder:"NAME"`
 }
 
 // Run 執行 serve 子指令。
 func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	logger = logger.With("role", c.Role)
+
+	node, err := c.nodeName()
+	if err != nil {
+		return err
+	}
+	logger = logger.With("role", c.Role, "node", node)
 	logger.Info("starting playcue", "version", resolveVersion())
 
 	pool, err := store.Open(ctx, g.DatabaseURL)
@@ -38,12 +55,64 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	if err := store.CheckMigrations(ctx, pool); err != nil {
 		return err
 	}
-	return c.run(ctx, logger)
+
+	if c.Role == RoleWorker {
+		// TODO: 啟動 worker 元件。
+		<-ctx.Done()
+		logger.Info("shutting down")
+		return nil
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", c.Listen, err)
+	}
+	handler := api.NewHandler(api.Options{
+		Version:  resolveVersion(),
+		Node:     node,
+		Settings: settings.NewStore(settings.NewDefaultRegistry(), pool, logger),
+		Logger:   logger,
+	})
+	return serveHTTP(ctx, ln, handler, logger)
 }
 
-func (c *ServeCmd) run(ctx context.Context, logger *slog.Logger) error {
-	// TODO: 依角色啟動 API 與 worker 元件。
-	<-ctx.Done()
+func (c *ServeCmd) nodeName() (string, error) {
+	if c.NodeName != "" {
+		return c.NodeName, nil
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		return "", fmt.Errorf("get hostname (set --node-name instead): %w", err)
+	}
+	return name, nil
+}
+
+// serveHTTP 在 ln 上提供 handler，ctx 取消後在 shutdownTimeout 內優雅地停止。
+func serveHTTP(ctx context.Context, ln net.Listener, handler http.Handler, logger *slog.Logger) error {
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	logger.Info("listening", "addr", ln.Addr().String())
+
+	select {
+	case err := <-errc:
+		return fmt.Errorf("serve HTTP: %w", err)
+	case <-ctx.Done():
+	}
 	logger.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shut down HTTP server: %w", err)
+	}
+	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve HTTP: %w", err)
+	}
 	return nil
 }
