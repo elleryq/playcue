@@ -308,6 +308,8 @@ playcue/
 │   │   └── job/            #   job、狀態轉換、事件
 │   ├── api/                # HTTP 層：把 core 轉成相容的 API 表示
 │   │   ├── controller/     #   /api/v2/（也接受 /api/controller/v2/）
+│   │   ├── endpoint/       #   endpoint 註冊（Allow、OPTIONS、405）
+│   │   ├── resource/       #   列表、詳細頁、CRUD 與關聯子端點的共用 HTTP 層
 │   │   ├── render/         #   DRF 相容的 JSON 回應與錯誤格式
 │   │   ├── gateway/        #   /api/gateway/v1/
 │   │   └── ws/             #   websocket
@@ -319,6 +321,7 @@ playcue/
 │   │   ├── receptor/       #   內嵌 receptor 套件
 │   │   └── kubernetes/     #   每個 job 一個 pod
 │   ├── snapshot/           # 快照儲存：postgres、s3、本機快取
+│   ├── query/              # 列表查詢參數（篩選、排序、搜尋）轉成 SQL
 │   ├── store/              # PostgreSQL 存取、migrations、事件分割表
 │   ├── bus/                # LISTEN／NOTIFY、advisory lock 選負責者
 │   ├── audit/              # 稽核紀錄（activity stream）
@@ -346,6 +349,7 @@ playcue/
 | 項目 | 選擇 | ADR |
 | --- | --- | --- |
 | PostgreSQL 存取 | pgx v5 + sqlc + 自寫的 filter 組裝 | [0013](adr/0013-postgresql-access.md) |
+| 列表查詢參數 | 沿用 django-ansible-base 的 filter 語意；關聯條件以 `EXISTS` 組成 | [0022](adr/0022-list-query-and-resource-endpoints.md) |
 | Migration | goose（embed 進執行檔，advisory lock）；`serve` 不自動執行 | [0014](adr/0014-migrations-goose.md)、[0020](adr/0020-serve-does-not-migrate.md) |
 | HTTP router | 標準函式庫 `net/http.ServeMux` | [0015](adr/0015-http-router-stdlib.md) |
 | 啟動設定 | 旗標 > `PLAYCUE_` 環境變數 > YAML 設定檔 > 預設值；機密支援 `_FILE` | [0016](adr/0016-startup-configuration.md) |

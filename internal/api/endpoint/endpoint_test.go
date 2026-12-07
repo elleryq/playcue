@@ -1,4 +1,4 @@
-package controller
+package endpoint
 
 import (
 	"encoding/json"
@@ -36,7 +36,7 @@ func TestAllowedMethods(t *testing.T) {
 
 // endpoint 提供 actions 時，OPTIONS 的 metadata 包含各方法的欄位資訊，
 // 並依方法做與 AWX determine_actions 相同的後處理。
-func TestRouteOptionsWithActions(t *testing.T) {
+func TestRegisterOptionsWithActions(t *testing.T) {
 	id := render.FieldInfo{Type: "integer", Label: "ID", ReadOnly: true, Filterable: new(true)}
 	name := render.FieldInfo{Type: "string", Label: "Name", Required: true, MaxLength: new(512), Filterable: new(true)}
 	password := render.FieldInfo{Type: "string", Label: "Password", WriteOnly: true, HasDefault: true, Default: ""}
@@ -44,11 +44,11 @@ func TestRouteOptionsWithActions(t *testing.T) {
 	tags := render.FieldInfo{Type: "list", Choices: [][2]any{}}
 
 	mux := http.NewServeMux()
-	route(mux, "/api/v2/widgets/{$}", endpoint{
-		name:        "Widgets",
-		description: "List widgets.",
-		handlers:    map[string]http.HandlerFunc{http.MethodGet: noop, http.MethodPost: noop},
-		actions: func(*http.Request) render.Actions {
+	Register(mux, "/api/v2/widgets/{$}", Endpoint{
+		Name:        "Widgets",
+		Description: "List widgets.",
+		Handlers:    map[string]http.HandlerFunc{http.MethodGet: noop, http.MethodPost: noop},
+		Actions: func(*http.Request) render.Actions {
 			fields := map[string]render.FieldInfo{"id": id, "name": name, "password": password, "kind": kind, "tags": tags}
 			return render.Actions{"GET": fields, "POST": fields}
 		},
@@ -94,9 +94,9 @@ func TestRouteOptionsWithActions(t *testing.T) {
 }
 
 // 成功的回應也帶 Allow（與 DRF 相同）。
-func TestRouteAllowOnSuccess(t *testing.T) {
+func TestRegisterAllowOnSuccess(t *testing.T) {
 	mux := http.NewServeMux()
-	route(mux, "/x/{$}", endpoint{handlers: map[string]http.HandlerFunc{http.MethodGet: noop}})
+	Register(mux, "/x/{$}", Endpoint{Handlers: map[string]http.HandlerFunc{http.MethodGet: noop}})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x/", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Allow") != "GET, HEAD, OPTIONS" {
@@ -104,7 +104,7 @@ func TestRouteAllowOnSuccess(t *testing.T) {
 	}
 }
 
-func TestRouteRejectsHeadAndOptionsHandlers(t *testing.T) {
+func TestRegisterRejectsHeadAndOptionsHandlers(t *testing.T) {
 	for _, m := range []string{http.MethodHead, http.MethodOptions} {
 		t.Run(m, func(t *testing.T) {
 			defer func() {
@@ -112,14 +112,14 @@ func TestRouteRejectsHeadAndOptionsHandlers(t *testing.T) {
 					t.Error("expected panic")
 				}
 			}()
-			route(http.NewServeMux(), "/x/{$}", endpoint{handlers: map[string]http.HandlerFunc{m: noop}})
+			Register(http.NewServeMux(), "/x/{$}", Endpoint{Handlers: map[string]http.HandlerFunc{m: noop}})
 		})
 	}
 }
 
-func TestRouteMethodNotAllowed(t *testing.T) {
+func TestRegisterMethodNotAllowed(t *testing.T) {
 	mux := http.NewServeMux()
-	route(mux, "/x/{$}", endpoint{handlers: map[string]http.HandlerFunc{http.MethodPost: noop}})
+	Register(mux, "/x/{$}", Endpoint{Handlers: map[string]http.HandlerFunc{http.MethodPost: noop}})
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete, "TRACE"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), method, "/x/", nil))

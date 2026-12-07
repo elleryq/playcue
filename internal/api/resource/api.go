@@ -1,0 +1,114 @@
+package resource
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// API 是同一套 API（controller API 或 gateway API）中各資源共用的設定。
+type API struct {
+	// PageSize 是預設的每頁筆數，MaxPageSize 是 ?page_size= 的上限。
+	PageSize    int
+	MaxPageSize int
+	// NonFieldErrorsKey 是驗證錯誤中不屬於特定欄位的錯誤所用的 key。
+	NonFieldErrorsKey string
+	// PreviousOmitsFirstPage 為 true 時，前一頁是第 1 頁的 previous 連結不帶 page 參數
+	// （django-ansible-base 的 DefaultPaginator）；AWX 的 Pagination 則帶 page=1。
+	PreviousOmitsFirstPage bool
+	Logger                 *slog.Logger
+}
+
+// ControllerAPI 回傳 controller API（/api/v2/）的設定，與 AWX 相同：
+// 每頁 25 筆、上限 200、非欄位錯誤的 key 為 __all__。
+func ControllerAPI(logger *slog.Logger) *API {
+	return &API{PageSize: 25, MaxPageSize: 200, NonFieldErrorsKey: "__all__", Logger: logger}
+}
+
+// GatewayAPI 回傳 gateway API（/api/gateway/v1/）的設定，採用 django-ansible-base
+// 與 DRF 的預設值：每頁 50 筆、上限 200、非欄位錯誤的 key 為 non_field_errors。
+func GatewayAPI(logger *slog.Logger) *API {
+	return &API{
+		PageSize: 50, MaxPageSize: 200, NonFieldErrorsKey: "non_field_errors",
+		PreviousOmitsFirstPage: true, Logger: logger,
+	}
+}
+
+// Context 是 Render 取得請求資訊的方式，例如用來產生物件的 url 與 related 連結。
+type Context struct {
+	Request *http.Request
+	// Prefix 是請求所在的 API 前綴，例如 /api/v2/ 或 /api/controller/v2/。
+	// 物件的 url 與請求使用相同的前綴。
+	Prefix string
+}
+
+// URL 回傳物件的 URL，例如 c.URL("organizations", 1) 為 /api/v2/organizations/1/。
+// 之後的 sub 會依序接在後面，例如 c.URL("organizations", 1, "users") 為
+// /api/v2/organizations/1/users/。
+func (c *Context) URL(path string, id int64, sub ...string) string {
+	var b strings.Builder
+	b.WriteString(c.Prefix + path + "/" + strconv.FormatInt(id, 10) + "/")
+	for _, s := range sub {
+		b.WriteString(s + "/")
+	}
+	return b.String()
+}
+
+// ErrNotFound 表示物件不存在（或看不到），回應 404。
+var ErrNotFound = errors.New("not found")
+
+// ErrPermissionDenied 表示沒有權限，回應 403 與 DRF 的預設訊息。
+var ErrPermissionDenied = errors.New("permission denied")
+
+// ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。
+type ValidationError struct {
+	Fields   map[string][]string
+	NonField []string
+}
+
+func (e *ValidationError) Error() string {
+	var parts []string
+	for k, v := range e.Fields {
+		parts = append(parts, k+": "+strings.Join(v, " "))
+	}
+	parts = append(parts, e.NonField...)
+	return "validation failed: " + strings.Join(parts, "; ")
+}
+
+// FieldError 回傳只有一個欄位錯誤的 ValidationError。
+func FieldError(field, msg string) *ValidationError {
+	return &ValidationError{Fields: map[string][]string{field: {msg}}}
+}
+
+// NonFieldError 回傳一個不屬於特定欄位的 ValidationError。
+func NonFieldError(msg string) *ValidationError {
+	return &ValidationError{NonField: []string{msg}}
+}
+
+// writeError 依錯誤種類寫出回應；未知的錯誤記錄後回 500。
+func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	ve, isValidation := errors.AsType[*ValidationError](err)
+	switch {
+	case isValidation:
+		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
+	case errors.Is(err, ErrNotFound):
+		render.ObjectNotFound(w, r)
+	case errors.Is(err, ErrPermissionDenied):
+		render.Forbidden(w, "")
+	default:
+		if qe, ok := query.AsError(err); ok {
+			if qe.Forbidden {
+				render.Forbidden(w, qe.Detail)
+			} else {
+				render.BadRequest(w, qe.Detail)
+			}
+			return
+		}
+		render.ServerError(w, r, a.Logger, err)
+	}
+}

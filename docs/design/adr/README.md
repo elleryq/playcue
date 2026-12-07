@@ -35,3 +35,4 @@
 | [0019](0019-lint-golangci-lint.md) | Lint：golangci-lint | 已採用 |
 | [0020](0020-serve-does-not-migrate.md) | serve 不自動執行 migration | 已採用 |
 | [0021](0021-embed-receptor.md) | 內嵌 receptor 套件作為 mesh 節點 | 已採用 |
+| [0022](0022-list-query-and-resource-endpoints.md) | 列表查詢參數：沿用 django-ansible-base 的語意，關聯條件以 EXISTS 組成 | 已採用 |
