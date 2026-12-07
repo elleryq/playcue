@@ -29,6 +29,11 @@ cd deploy/compose
 docker compose up -d --build
 curl http://127.0.0.1:8080/api/v2/ping/
 
+# 建立第一個管理員（一次性的指令，serve 不會自動建立）。密碼以環境變數傳入，
+# 不放在命令列；也可以用 PLAYCUE_USER_PASSWORD_FILE 指定檔案。
+read -rs PLAYCUE_USER_PASSWORD && export PLAYCUE_USER_PASSWORD
+docker compose run --rm -e PLAYCUE_USER_PASSWORD migrate user create --username admin --superuser
+
 # 選用：先下載 EE（約 1.5 GB），避免第一個 job 等太久
 docker compose exec exec podman pull quay.io/ansible/awx-ee:latest
 ```

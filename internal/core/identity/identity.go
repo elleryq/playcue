@@ -1,0 +1,121 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/core/identity/password"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store"
+	"github.com/elleryq/playcue/internal/store/db"
+)
+
+// ErrInvalidCredentials 表示帳號不存在、沒有本地密碼，或密碼錯誤。
+// 三種情況不區分，避免透露帳號是否存在。
+var ErrInvalidCredentials = errors.New("invalid username or password")
+
+// Service 存取使用者、組織與團隊。可以同時在多個 goroutine 中使用。
+//
+// 寫入的方法接受 actor：執行操作的使用者 id，寫入 created_by／modified_by；
+// nil 表示系統（例如 CLI）。
+type Service struct {
+	conn   db.DBTX
+	q      *db.Queries
+	hasher *password.Hasher
+	logger *slog.Logger
+
+	// dummy 是沒有可驗證的密碼時用來消耗相同時間的雜湊（ADR 0023）。
+	dummy func() (string, error)
+}
+
+// New 建立 Service。conn 可以是連線池或交易；logger 為 nil 時不輸出。
+func New(conn db.DBTX, hasher *password.Hasher, logger *slog.Logger) *Service {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	s := &Service{conn: conn, q: db.New(conn), hasher: hasher, logger: logger}
+	s.dummy = sync.OnceValues(func() (string, error) {
+		return hasher.Hash(context.Background(), "playcue-dummy-password")
+	})
+	return s
+}
+
+// WithTx 回傳在交易 tx 中執行的 Service，共用同一個 Hasher。
+func (s *Service) WithTx(tx pgx.Tx) *Service {
+	c := *s
+	c.conn = tx
+	c.q = s.q.WithTx(tx)
+	return &c
+}
+
+// list 執行列表查詢。
+func list[T any](ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query, columns string, limit, offset int) ([]T, error) {
+	if q.Schema() != schema {
+		return nil, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
+	}
+	return store.List[T](ctx, conn, q, columns, limit, offset)
+}
+
+// get 以 id 查詢一個物件。
+func get[T any](ctx context.Context, conn db.DBTX, schema *query.Schema, columns string, id int64) (T, error) {
+	q := query.New(schema)
+	q.And(schema.Eq("id", id))
+	items, err := store.List[T](ctx, conn, q, columns, 1, 0)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if len(items) == 0 {
+		var zero T
+		return zero, core.ErrNotFound
+	}
+	return items[0], nil
+}
+
+// count 回傳符合查詢的筆數。
+func count(ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query) (int64, error) {
+	if q.Schema() != schema {
+		return 0, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
+	}
+	return store.Count(ctx, conn, q)
+}
+
+// notFound 把「沒有資料列」轉成 core.ErrNotFound。
+func notFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return core.ErrNotFound
+	}
+	return err
+}
+
+// affected 依受影響的列數判斷物件是否存在。
+func affected(n int64, err error) error {
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return core.ErrNotFound
+	}
+	return nil
+}
+
+// constraintError 把唯一性與外鍵的違反轉成驗證錯誤；messages 以 constraint 名稱為 key。
+// 其他錯誤原樣回傳。
+func constraintError(err error, messages map[string]*core.ValidationError) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code {
+		case "23505", "23503": // unique_violation、foreign_key_violation
+			if ve, ok := messages[pgErr.ConstraintName]; ok {
+				return ve
+			}
+		}
+	}
+	return err
+}

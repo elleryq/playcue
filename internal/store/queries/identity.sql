@@ -1,0 +1,59 @@
+-- 使用者、組織、團隊（internal/core/identity）。列表查詢以 internal/query 組成，不在這裡。
+-- 回傳使用者的查詢不包含 password。
+
+-- name: CreateUser :one
+INSERT INTO users (username, email, first_name, last_name, password, is_superuser, created_by_id, modified_by_id)
+VALUES (@username, @email, @first_name, @last_name, @password, @is_superuser, @actor_id, @actor_id)
+RETURNING id, username, email, first_name, last_name, is_superuser, last_login, created, modified, created_by_id, modified_by_id;
+
+-- name: UpdateUser :one
+UPDATE users
+SET username = @username, email = @email, first_name = @first_name, last_name = @last_name,
+    is_superuser = @is_superuser, modified = now(), modified_by_id = @actor_id
+WHERE id = @id
+RETURNING id, username, email, first_name, last_name, is_superuser, last_login, created, modified, created_by_id, modified_by_id;
+
+-- name: SetUserPassword :execrows
+UPDATE users SET password = @password, modified = now(), modified_by_id = @actor_id WHERE id = @id;
+
+-- name: RehashUserPassword :execrows
+-- 只在密碼沒有被同時修改時寫回（ADR 0023），不更新 modified。
+UPDATE users SET password = @new_password WHERE id = @id AND password = @old_password;
+
+-- name: GetUserPassword :one
+SELECT id, password FROM users WHERE username = @username;
+
+-- name: UpdateUserLastLogin :execrows
+UPDATE users SET last_login = now() WHERE id = @id;
+
+-- name: DeleteUser :execrows
+DELETE FROM users WHERE id = @id;
+
+-- name: CreateOrganization :one
+INSERT INTO organizations (name, description, max_hosts, created_by_id, modified_by_id)
+VALUES (@name, @description, @max_hosts, @actor_id, @actor_id)
+RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id;
+
+-- name: UpdateOrganization :one
+UPDATE organizations
+SET name = @name, description = @description, max_hosts = @max_hosts, modified = now(), modified_by_id = @actor_id
+WHERE id = @id
+RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id;
+
+-- name: DeleteOrganization :execrows
+DELETE FROM organizations WHERE id = @id;
+
+-- name: CreateTeam :one
+INSERT INTO teams (name, description, organization_id, created_by_id, modified_by_id)
+VALUES (@name, @description, @organization_id, @actor_id, @actor_id)
+RETURNING id, name, description, organization_id, created, modified, created_by_id, modified_by_id;
+
+-- name: UpdateTeam :one
+UPDATE teams
+SET name = @name, description = @description, organization_id = @organization_id,
+    modified = now(), modified_by_id = @actor_id
+WHERE id = @id
+RETURNING id, name, description, organization_id, created, modified, created_by_id, modified_by_id;
+
+-- name: DeleteTeam :execrows
+DELETE FROM teams WHERE id = @id;

@@ -16,6 +16,7 @@ type CLI struct {
 
 	Serve   ServeCmd   `cmd:"" help:"Run the Playcue server."`
 	Migrate MigrateCmd `cmd:"" help:"Apply database migrations."`
+	User    UserCmd    `cmd:"" help:"Manage users."`
 	Version VersionCmd `cmd:"" help:"Print version information."`
 }
 

@@ -1,0 +1,175 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/core/identity/password"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store/db"
+)
+
+// User 是一個使用者。密碼的雜湊不在這裡，只能透過 SetPassword 與 Authenticate 存取。
+type User struct {
+	ID           int64      `db:"id"`
+	Username     string     `db:"username"`
+	Email        string     `db:"email"`
+	FirstName    string     `db:"first_name"`
+	LastName     string     `db:"last_name"`
+	IsSuperuser  bool       `db:"is_superuser"`
+	LastLogin    *time.Time `db:"last_login"`
+	Created      time.Time  `db:"created"`
+	Modified     time.Time  `db:"modified"`
+	CreatedByID  *int64     `db:"created_by_id"`
+	ModifiedByID *int64     `db:"modified_by_id"`
+}
+
+const userColumns = "{t}.id, {t}.username, {t}.email, {t}.first_name, {t}.last_name, {t}.is_superuser, " +
+	"{t}.last_login, {t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
+
+var userConstraints = map[string]*core.ValidationError{
+	"users_username_key": core.FieldError("username", "A user with that username already exists."),
+}
+
+// ListUsers 回傳符合查詢（以 UserSchema 組成）的一頁使用者；limit 小於 0 表示不限制。
+func (s *Service) ListUsers(ctx context.Context, q *query.Query, limit, offset int) ([]User, error) {
+	return list[User](ctx, s.conn, UserSchema, q, userColumns, limit, offset)
+}
+
+// CountUsers 回傳符合查詢的使用者數。
+func (s *Service) CountUsers(ctx context.Context, q *query.Query) (int64, error) {
+	return count(ctx, s.conn, UserSchema, q)
+}
+
+// GetUser 以 id 查詢使用者；不存在時回傳 core.ErrNotFound。
+func (s *Service) GetUser(ctx context.Context, id int64) (User, error) {
+	return get[User](ctx, s.conn, UserSchema, userColumns, id)
+}
+
+// CreateUser 建立使用者。pw 為空字串時，使用者沒有可以使用的本地密碼
+// （例如由外部驗證建立的使用者）。u 的 ID、LastLogin 與時間欄位會被忽略。
+func (s *Service) CreateUser(ctx context.Context, actor *int64, u User, pw string) (User, error) {
+	if err := validateUser(&u); err != nil {
+		return User{}, err
+	}
+	hash, err := s.hash(ctx, pw)
+	if err != nil {
+		return User{}, err
+	}
+	row, err := s.q.CreateUser(ctx, db.CreateUserParams{
+		Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
+		Password: hash, IsSuperuser: u.IsSuperuser, ActorID: actor,
+	})
+	if err != nil {
+		return User{}, constraintError(err, userConstraints)
+	}
+	return User(row), nil
+}
+
+// UpdateUser 以 u 的內容更新 id 為 u.ID 的使用者（username、email、first_name、
+// last_name、is_superuser），回傳更新後的使用者。不存在時回傳 core.ErrNotFound。
+func (s *Service) UpdateUser(ctx context.Context, actor *int64, u User) (User, error) {
+	if err := validateUser(&u); err != nil {
+		return User{}, err
+	}
+	row, err := s.q.UpdateUser(ctx, db.UpdateUserParams{
+		ID: u.ID, Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
+		IsSuperuser: u.IsSuperuser, ActorID: actor,
+	})
+	if err != nil {
+		return User{}, constraintError(notFound(err), userConstraints)
+	}
+	return User(row), nil
+}
+
+// SetPassword 設定使用者的本地密碼；pw 為空字串時移除本地密碼，之後不能以本地密碼登入。
+func (s *Service) SetPassword(ctx context.Context, actor *int64, id int64, pw string) error {
+	hash, err := s.hash(ctx, pw)
+	if err != nil {
+		return err
+	}
+	return affected(s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: hash, ActorID: actor}))
+}
+
+// DeleteUser 刪除使用者。不存在時回傳 core.ErrNotFound。
+func (s *Service) DeleteUser(ctx context.Context, id int64) error {
+	return affected(s.q.DeleteUser(ctx, id))
+}
+
+// Authenticate 以帳號與本地密碼驗證使用者，成功時回傳使用者。帳號不存在、沒有本地密碼
+// 或密碼錯誤時回傳 ErrInvalidCredentials，三種情況花費的時間相近。
+//
+// 雜湊的參數與目前的不同時，以這次的密碼重新雜湊並寫回（ADR 0023）。
+// 不更新 last_login，由呼叫端（例如 session 登入）以 RecordLogin 決定。
+func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, error) {
+	row, err := s.q.GetUserPassword(ctx, username)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return User{}, err
+	}
+	if err != nil || row.Password == nil {
+		// 消耗與驗證密碼相同的時間。
+		dummy, derr := s.dummy()
+		if derr != nil {
+			return User{}, derr
+		}
+		if _, verr := s.hasher.Verify(ctx, pw, dummy); verr != nil {
+			return User{}, verr
+		}
+		return User{}, ErrInvalidCredentials
+	}
+
+	ok, err := s.hasher.Verify(ctx, pw, *row.Password)
+	if errors.Is(err, password.ErrMalformed) {
+		s.logger.ErrorContext(ctx, "stored password hash is malformed", "user_id", row.ID)
+		return User{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return User{}, err
+	}
+	if !ok {
+		return User{}, ErrInvalidCredentials
+	}
+	if s.hasher.NeedsRehash(*row.Password) {
+		s.rehash(ctx, row.ID, *row.Password, pw)
+	}
+	u, err := s.GetUser(ctx, row.ID)
+	if errors.Is(err, core.ErrNotFound) {
+		// 驗證之後被刪除。
+		return User{}, ErrInvalidCredentials
+	}
+	return u, err
+}
+
+// rehash 以目前的參數重新雜湊密碼並寫回；失敗只記錄，不影響登入。
+func (s *Service) rehash(ctx context.Context, id int64, old, pw string) {
+	hash, err := s.hasher.Hash(ctx, pw)
+	if err == nil {
+		_, err = s.q.RehashUserPassword(ctx, db.RehashUserPasswordParams{ID: id, OldPassword: &old, NewPassword: &hash})
+	}
+	if err != nil {
+		s.logger.WarnContext(ctx, "rehash password", "user_id", id, "error", err)
+		return
+	}
+	s.logger.InfoContext(ctx, "rehashed password with current parameters", "user_id", id)
+}
+
+// RecordLogin 把使用者的 last_login 設為現在。不存在時回傳 core.ErrNotFound。
+func (s *Service) RecordLogin(ctx context.Context, id int64) error {
+	return affected(s.q.UpdateUserLastLogin(ctx, id))
+}
+
+// hash 回傳密碼的雜湊；空字串表示沒有本地密碼，回傳 nil。
+func (s *Service) hash(ctx context.Context, pw string) (*string, error) {
+	if pw == "" {
+		return nil, nil
+	}
+	h, err := s.hasher.Hash(ctx, pw)
+	if err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
