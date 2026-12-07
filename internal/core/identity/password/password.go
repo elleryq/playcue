@@ -91,10 +91,22 @@ func (h *Hasher) Verify(ctx context.Context, password, encoded string) (bool, er
 	return subtle.ConstantTimeCompare(got, key) == 1, nil
 }
 
-// NeedsRehash 回傳雜湊字串的演算法或參數是否與目前的不同。
+// NeedsRehash 回傳雜湊字串是否應該以目前的參數重新雜湊：演算法不同，或參數比目前的弱
+// （記憶體、迭代次數、salt 與雜湊長度都不超過目前的值，且至少一項較小）。
+//
+// 只看「較弱」而不是「不同」，是因為升級時新舊版本會同時執行（ADR 0020）：
+// 兩邊都在參數不同時重新雜湊的話，同一個密碼會在兩組參數之間來回改寫。
+// 參數有增有減時不重新雜湊；平行度不影響強度，不比較。
 func (h *Hasher) NeedsRehash(encoded string) bool {
 	p, _, _, err := decode(encoded)
-	return err != nil || p != h.params
+	if err != nil {
+		return true
+	}
+	cur := h.params
+	if p.Memory > cur.Memory || p.Time > cur.Time || p.SaltLen > cur.SaltLen || p.KeyLen > cur.KeyLen {
+		return false
+	}
+	return p.Memory < cur.Memory || p.Time < cur.Time || p.SaltLen < cur.SaltLen || p.KeyLen < cur.KeyLen
 }
 
 // derive 取得 semaphore 後計算 argon2id。

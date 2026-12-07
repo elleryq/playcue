@@ -31,8 +31,10 @@ type User struct {
 const userColumns = "{t}.id, {t}.username, {t}.email, {t}.first_name, {t}.last_name, {t}.is_superuser, " +
 	"{t}.last_login, {t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
 
-var userConstraints = map[string]*core.ValidationError{
-	"users_username_key": core.FieldError("username", "A user with that username already exists."),
+var userConstraints = constraintErrors{
+	"users_username_key": func() *core.ValidationError {
+		return core.FieldError("username", "A user with that username already exists.")
+	},
 }
 
 // ListUsers 回傳符合查詢（以 UserSchema 組成）的一頁使用者；limit 小於 0 表示不限制。

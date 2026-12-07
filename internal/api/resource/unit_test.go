@@ -3,6 +3,8 @@ package resource
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 )
 
@@ -294,6 +297,30 @@ func TestAttachID(t *testing.T) {
 		id, has, err := attachID(payload(t, tt.body, false))
 		if id != tt.id || has != tt.has || (err != nil) != tt.isErr {
 			t.Errorf("%s: id=%d has=%v err=%v", tt.body, id, has, err)
+		}
+	}
+}
+
+// core 的錯誤與本套件的錯誤相同處理。
+func TestWriteCoreErrors(t *testing.T) {
+	a := ControllerAPI(slog.New(slog.DiscardHandler))
+	ve := &core.ValidationError{}
+	ve.AddField("name", "Organization with this Name already exists.")
+	ve.AddNonField("Team with this Organization and Name already exists.")
+	tests := []struct {
+		err      error
+		status   int
+		wantBody string
+	}{
+		{fmt.Errorf("create: %w", ve), http.StatusBadRequest,
+			`{"__all__":["Team with this Organization and Name already exists."],"name":["Organization with this Name already exists."]}`},
+		{fmt.Errorf("get: %w", core.ErrNotFound), http.StatusNotFound, `{"detail":"Not found."}`},
+	}
+	for _, tt := range tests {
+		w := httptest.NewRecorder()
+		a.writeError(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v2/x/1/", nil), tt.err)
+		if w.Code != tt.status || strings.TrimSpace(w.Body.String()) != tt.wantBody {
+			t.Errorf("writeError(%v) = %d %s, want %d %s", tt.err, w.Code, w.Body, tt.status, tt.wantBody)
 		}
 	}
 }

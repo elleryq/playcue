@@ -106,14 +106,17 @@ func affected(n int64, err error) error {
 	return nil
 }
 
-// constraintError 把唯一性與外鍵的違反轉成驗證錯誤；messages 以 constraint 名稱為 key。
-// 其他錯誤原樣回傳。
-func constraintError(err error, messages map[string]*core.ValidationError) error {
+// constraintErrors 以 constraint 名稱為 key，產生違反時回傳的驗證錯誤。
+// 每次呼叫都產生新的錯誤，呼叫端可以再加上其他錯誤，不會影響其他請求。
+type constraintErrors map[string]func() *core.ValidationError
+
+// constraintError 把唯一性與外鍵的違反轉成驗證錯誤，其他錯誤原樣回傳。
+func constraintError(err error, errs constraintErrors) error {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case "23505", "23503": // unique_violation、foreign_key_violation
-			if ve, ok := messages[pgErr.ConstraintName]; ok {
-				return ve
+			if newErr, ok := errs[pgErr.ConstraintName]; ok {
+				return newErr()
 			}
 		}
 	}

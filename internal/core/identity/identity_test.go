@@ -336,6 +336,18 @@ func TestAuthenticateRehash(t *testing.T) {
 	if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
 		t.Errorf("Authenticate after rehash: %v", err)
 	}
+
+	// 升級期間舊版本（參數較弱）也在執行：不把雜湊改回舊參數，兩邊交替登入也不會來回改寫。
+	for range 3 {
+		for _, svc := range []*identity.Service{old, s} {
+			if _, err := svc.Authenticate(ctx, "alice", "pw"); err != nil {
+				t.Fatal(err)
+			}
+			if got := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID); got != after {
+				t.Fatalf("password changed to %q, want it to stay %q", got, after)
+			}
+		}
+	}
 	// 重新雜湊不算修改使用者。
 	if got, _ := s.GetUser(ctx, u.ID); !got.Modified.Equal(u.Modified) {
 		t.Errorf("modified changed from %v to %v", u.Modified, got.Modified)
@@ -440,4 +452,21 @@ func TestOrganizationsAndTeams(t *testing.T) {
 	if err := s.DeleteOrganization(ctx, acme.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("DeleteOrganization(deleted) err = %v", err)
 	}
+}
+
+// 違反 constraint 時每次回傳新的錯誤，呼叫端修改它不會影響之後的錯誤。
+func TestConstraintErrorIsNotShared(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	if _, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
+	ve, ok := errors.AsType[*core.ValidationError](err)
+	if !ok {
+		t.Fatalf("err = %v", err)
+	}
+	ve.AddField("username", "extra")
+	_, err = s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
+	wantFieldError(t, err, "username", "A user with that username already exists.")
 }

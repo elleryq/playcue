@@ -78,14 +78,14 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
-    - 回傳 `*ValidationError` 為 400、`ErrNotFound` 為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
+    - 回傳 `*ValidationError`（或 `*core.ValidationError`）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`）、`GatewayAPI`（每頁 50、`non_field_errors`）。
   - `render/`：DRF 相容的 JSON 回應與錯誤（`{"detail": ...}`），以及 OPTIONS 的 `Metadata`／`Actions`／`FieldInfo`。endpoint 填寫完整的 `FieldInfo`，輸出時由 `Actions.MarshalJSON` 依方法套用 AWX 的後處理（GET 不輸出 required 等、POST/PUT 省略唯讀欄位）。
   - `/api/` 下沒有對應的路徑時回 JSON 的 404（`The requested resource could not be found.`），與 AWX 相同。
   - 回應的欄位名稱與順序以 AWX 為準，用 struct 定義欄位順序。
-- `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 API 層轉成 400／404。
+- `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。
   - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
-  - 使用者的密碼雜湊不在 `User` 中，只能以 `SetPassword`、`Authenticate` 存取；空字串表示沒有本地密碼（資料庫為 NULL）。`Authenticate` 對不存在的帳號也做一次雜湊（避免時間差），參數不同時重新雜湊，不更新 `last_login`（由呼叫端以 `RecordLogin` 決定）。
+  - 使用者的密碼雜湊不在 `User` 中，只能以 `SetPassword`、`Authenticate` 存取；空字串表示沒有本地密碼（資料庫為 NULL）。`Authenticate` 對不存在的帳號也做一次雜湊（避免時間差），參數比目前弱時重新雜湊（只看較弱，避免升級期間新舊版本來回改寫），不更新 `last_login`（由呼叫端以 `RecordLogin` 決定）。
   - `identity/password/`：argon2id、PHC 字串（ADR 0023），以 semaphore 限制同時進行的雜湊數。
   - 組織與團隊的成員關係不在 identity，由 RBAC 的角色指派表示。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。

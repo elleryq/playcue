@@ -25,12 +25,16 @@ const teamColumns = "{t}.id, {t}.name, {t}.description, {t}.organization_id, " +
 	"{t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
 
 // teamConstraints 的訊息同 Django 的 unique_together 與 DRF 的 PrimaryKeyRelatedField。
-func teamConstraints(t *Team) map[string]*core.ValidationError {
-	unique := &core.ValidationError{}
-	unique.AddNonField("Team with this Organization and Name already exists.")
-	return map[string]*core.ValidationError{
-		"teams_organization_id_name_key": unique,
-		"teams_organization_id_fkey":     core.FieldError("organization", invalidPK(t.OrganizationID)),
+func teamConstraints(t *Team) constraintErrors {
+	return constraintErrors{
+		"teams_organization_id_name_key": func() *core.ValidationError {
+			ve := &core.ValidationError{}
+			ve.AddNonField("Team with this Organization and Name already exists.")
+			return ve
+		},
+		"teams_organization_id_fkey": func() *core.ValidationError {
+			return core.FieldError("organization", invalidPK(t.OrganizationID))
+		},
 	}
 }
 

@@ -25,8 +25,10 @@ type Organization struct {
 const organizationColumns = "{t}.id, {t}.name, {t}.description, {t}.max_hosts, " +
 	"{t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
 
-var organizationConstraints = map[string]*core.ValidationError{
-	"organizations_name_key": core.FieldError("name", "Organization with this Name already exists."),
+var organizationConstraints = constraintErrors{
+	"organizations_name_key": func() *core.ValidationError {
+		return core.FieldError("name", "Organization with this Name already exists.")
+	},
 }
 
 // ListOrganizations 回傳符合查詢（以 OrganizationSchema 組成）的一頁組織。

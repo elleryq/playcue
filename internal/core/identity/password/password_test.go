@@ -60,27 +60,44 @@ func TestVerifyReferenceVector(t *testing.T) {
 	if !ok {
 		t.Error("reference hash does not verify")
 	}
-	if !h.NeedsRehash(encoded) {
-		t.Error("NeedsRehash = false for different parameters")
+	// 參考向量的記憶體比 DefaultParams 大，不降回目前的參數。
+	if h.NeedsRehash(encoded) {
+		t.Error("NeedsRehash = true for stronger parameters")
 	}
 }
 
 func TestNeedsRehash(t *testing.T) {
-	ctx := t.Context()
-	h := New(fast, 0)
-	encoded, err := h.Hash(ctx, "x")
+	encoded, err := New(fast, 0).Hash(t.Context(), "x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.NeedsRehash(encoded) {
-		t.Error("NeedsRehash = true for current parameters")
+	with := func(f func(*Params)) *Hasher {
+		p := fast
+		f(&p)
+		return New(p, 0)
 	}
-	stronger := fast
-	stronger.Time = 2
-	if !New(stronger, 0).NeedsRehash(encoded) {
-		t.Error("NeedsRehash = false after changing parameters")
+	tests := []struct {
+		name string
+		h    *Hasher
+		want bool
+	}{
+		{"same", New(fast, 0), false},
+		{"more time", with(func(p *Params) { p.Time = 2 }), true},
+		{"more memory", with(func(p *Params) { p.Memory = 128 }), true},
+		{"longer key", with(func(p *Params) { p.KeyLen = 64 }), true},
+		{"longer salt", with(func(p *Params) { p.SaltLen = 32 }), true},
+		{"more threads only", with(func(p *Params) { p.Threads = 2 }), false},
+		// 目前的參數較弱（例如升級期間的舊版本）：不降回去。
+		{"less memory", with(func(p *Params) { p.Memory = 32 }), false},
+		// 有增有減：不重新雜湊，避免兩個版本來回改寫。
+		{"mixed", with(func(p *Params) { p.Time = 2; p.Memory = 32 }), false},
 	}
-	if !h.NeedsRehash("pbkdf2_sha256$600000$salt$hash") {
+	for _, tt := range tests {
+		if got := tt.h.NeedsRehash(encoded); got != tt.want {
+			t.Errorf("%s: NeedsRehash = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+	if !New(fast, 0).NeedsRehash("pbkdf2_sha256$600000$salt$hash") {
 		t.Error("NeedsRehash = false for another algorithm")
 	}
 }

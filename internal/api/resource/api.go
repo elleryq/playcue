@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 )
 
@@ -91,12 +92,17 @@ func NonFieldError(msg string) *ValidationError {
 }
 
 // writeError 依錯誤種類寫出回應；未知的錯誤記錄後回 500。
+// core 回傳的 *core.ValidationError 與 core.ErrNotFound 和本套件的錯誤相同處理，
+// 資源可以直接回傳 core 的錯誤。
 func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	ve, isValidation := errors.AsType[*ValidationError](err)
+	cve, isCoreValidation := errors.AsType[*core.ValidationError](err)
 	switch {
 	case isValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
-	case errors.Is(err, ErrNotFound):
+	case isCoreValidation:
+		render.ValidationErrors(w, a.NonFieldErrorsKey, cve.Fields, cve.NonField)
+	case errors.Is(err, ErrNotFound), errors.Is(err, core.ErrNotFound):
 		render.ObjectNotFound(w, r)
 	case errors.Is(err, ErrPermissionDenied):
 		render.Forbidden(w, "")
