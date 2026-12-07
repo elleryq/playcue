@@ -167,3 +167,54 @@ func TestWeightByMemory(t *testing.T) {
 		t.Errorf("Verify with larger memory = %v, %v", ok, err)
 	}
 }
+
+// 參數超出驗證時接受的範圍是程式錯誤：New 會 panic，而不是產生驗證不過的雜湊。
+func TestNewRejectsInvalidParams(t *testing.T) {
+	for name, modify := range map[string]func(*Params){
+		"zero memory":            func(p *Params) { p.Memory = 0 },
+		"memory too large":       func(p *Params) { p.Memory = maxMemory + 1 },
+		"zero time":              func(p *Params) { p.Time = 0 },
+		"time too large":         func(p *Params) { p.Time = maxTime + 1 },
+		"zero threads":           func(p *Params) { p.Threads = 0 },
+		"threads too large":      func(p *Params) { p.Threads = maxThreads + 1 },
+		"salt too short":         func(p *Params) { p.SaltLen = minSaltLen - 1 },
+		"salt too long":          func(p *Params) { p.SaltLen = maxSaltLen + 1 },
+		"key too short":          func(p *Params) { p.KeyLen = minKeyLen - 1 },
+		"key too long":           func(p *Params) { p.KeyLen = maxKeyLen + 1 },
+		"memory below 8×threads": func(p *Params) { p.Threads = 16; p.Memory = 127 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := fast
+			modify(&p)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("New(%+v) did not panic", p)
+				}
+			}()
+			New(p, 0)
+		})
+	}
+}
+
+// New 接受的參數產生的雜湊都能通過 decode（兩者共用 validate）。
+func TestHashDecodes(t *testing.T) {
+	for name, p := range map[string]Params{
+		"default": DefaultParams(),
+		"fast":    fast,
+		"minimum": {Memory: 8, Time: 1, Threads: 1, SaltLen: minSaltLen, KeyLen: minKeyLen},
+	} {
+		t.Run(name, func(t *testing.T) {
+			encoded, err := New(p, 0).Hash(t.Context(), "x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _, _, err := decode(encoded)
+			if err != nil {
+				t.Fatalf("decode(%q) = %v", encoded, err)
+			}
+			if got != p {
+				t.Errorf("decode params = %+v, want %+v", got, p)
+			}
+		})
+	}
+}

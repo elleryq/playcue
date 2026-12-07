@@ -36,7 +36,8 @@ func DefaultParams() Params {
 	return Params{Memory: 19 * 1024, Time: 2, Threads: 1, SaltLen: 16, KeyLen: 32}
 }
 
-// 驗證時接受的參數上限，避免異常的雜湊字串耗盡資源。
+// 參數的範圍。New 與 decode 共用，因此 Hasher 產生的雜湊一定能通過驗證；
+// 上限也避免異常的雜湊字串耗盡資源。
 const (
 	maxMemory  = 1 << 20 // 1 GiB
 	maxTime    = 16
@@ -46,6 +47,26 @@ const (
 	minSaltLen = 8
 	minKeyLen  = 16
 )
+
+// validate 檢查參數是否在接受的範圍內。
+func (p Params) validate() error {
+	switch {
+	case p.Memory == 0 || p.Memory > maxMemory:
+		return fmt.Errorf("memory %d KiB is out of range [1, %d]", p.Memory, maxMemory)
+	case p.Time == 0 || p.Time > maxTime:
+		return fmt.Errorf("time %d is out of range [1, %d]", p.Time, maxTime)
+	case p.Threads == 0 || p.Threads > maxThreads:
+		return fmt.Errorf("threads %d is out of range [1, %d]", p.Threads, maxThreads)
+	case p.SaltLen < minSaltLen || p.SaltLen > maxSaltLen:
+		return fmt.Errorf("salt length %d is out of range [%d, %d]", p.SaltLen, minSaltLen, maxSaltLen)
+	case p.KeyLen < minKeyLen || p.KeyLen > maxKeyLen:
+		return fmt.Errorf("key length %d is out of range [%d, %d]", p.KeyLen, minKeyLen, maxKeyLen)
+	case p.Memory < 8*uint32(p.Threads):
+		// argon2 要求記憶體至少為 8 × 平行度（KiB）。
+		return fmt.Errorf("memory %d KiB is less than 8 × threads (%d)", p.Memory, p.Threads)
+	}
+	return nil
+}
 
 // ErrMalformed 表示雜湊字串的格式不正確或參數超出範圍。
 var ErrMalformed = errors.New("malformed password hash")
@@ -66,8 +87,12 @@ type Hasher struct {
 }
 
 // New 以參數建立 Hasher；concurrency 是以目前的參數同時進行的計算數上限，
-// 小於 1 時為 GOMAXPROCS。
+// 小於 1 時為 GOMAXPROCS。參數超出驗證時接受的範圍是程式錯誤，New 會 panic：
+// 否則產生的雜湊連自己都驗證不過，或記憶體為 0 時 semaphore 失去作用。
 func New(params Params, concurrency int) *Hasher {
+	if err := params.validate(); err != nil {
+		panic("password: invalid params: " + err.Error())
+	}
 	if concurrency < 1 {
 		concurrency = runtime.GOMAXPROCS(0)
 	}
@@ -169,15 +194,16 @@ func decode(encoded string) (Params, []byte, []byte, error) {
 		}
 		values[i] = v
 	}
-	if values[0] == 0 || values[0] > maxMemory || values[1] == 0 || values[1] > maxTime || values[2] == 0 || values[2] > maxThreads {
+	// 先檢查上限再轉型，validate 在讀出 salt 與 key 後檢查其餘的條件。
+	if values[0] > maxMemory || values[1] > maxTime || values[2] > maxThreads {
 		return p, nil, nil, ErrMalformed
 	}
 	salt, err := b64.Strict().DecodeString(parts[4])
-	if err != nil || len(salt) < minSaltLen || len(salt) > maxSaltLen {
+	if err != nil || len(salt) > maxSaltLen {
 		return p, nil, nil, ErrMalformed
 	}
 	key, err := b64.Strict().DecodeString(parts[5])
-	if err != nil || len(key) < minKeyLen || len(key) > maxKeyLen {
+	if err != nil || len(key) > maxKeyLen {
 		return p, nil, nil, ErrMalformed
 	}
 	p = Params{
@@ -187,8 +213,7 @@ func decode(encoded string) (Params, []byte, []byte, error) {
 		SaltLen: uint32(len(salt)), //nolint:gosec // 長度已檢查在 maxSaltLen 以內
 		KeyLen:  uint32(len(key)),  //nolint:gosec // 長度已檢查在 maxKeyLen 以內
 	}
-	// argon2 要求記憶體至少為 8 × 平行度（KiB）。
-	if p.Memory < 8*uint32(p.Threads) {
+	if p.validate() != nil {
 		return p, nil, nil, ErrMalformed
 	}
 	return p, salt, key, nil

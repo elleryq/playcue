@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
@@ -135,8 +134,17 @@ func constraintError(err error, errs constraintErrors) error {
 	return err
 }
 
-// isActorConstraint 回傳 constraint 是否為 created_by_id／modified_by_id 的外鍵
-// （PostgreSQL 預設的名稱為 <table>_<column>_fkey）。
-func isActorConstraint(name string) bool {
-	return strings.HasSuffix(name, "_created_by_id_fkey") || strings.HasSuffix(name, "_modified_by_id_fkey")
+// actorConstraints 是 created_by_id／modified_by_id 指向 users 的外鍵名稱。
+// 名稱由 PostgreSQL 產生（migration 00003），不以字尾判斷，避免名稱被截短或
+// 名稱相似的其他外鍵造成誤判；TestActorConstraints 從資料庫核對這份清單。
+var actorConstraints = map[string]bool{
+	"users_created_by_id_fkey":          true,
+	"users_modified_by_id_fkey":         true,
+	"organizations_created_by_id_fkey":  true,
+	"organizations_modified_by_id_fkey": true,
+	"teams_created_by_id_fkey":          true,
+	"teams_modified_by_id_fkey":         true,
 }
+
+// isActorConstraint 回傳 constraint 是否為 created_by_id／modified_by_id 的外鍵。
+func isActorConstraint(name string) bool { return actorConstraints[name] }
