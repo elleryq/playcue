@@ -94,7 +94,8 @@ func (s *Service) SetPassword(ctx context.Context, actor *int64, id int64, pw st
 	if err != nil {
 		return err
 	}
-	return affected(s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: hash, ActorID: actor}))
+	n, err := s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: hash, ActorID: actor})
+	return affected(n, constraintError(err, nil))
 }
 
 // DeleteUser 刪除使用者。不存在時回傳 core.ErrNotFound。
@@ -126,7 +127,10 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 
 	ok, err := s.hasher.Verify(ctx, pw, *row.Password)
 	if errors.Is(err, password.ErrMalformed) {
-		s.logger.ErrorContext(ctx, "stored password hash is malformed", "user_id", row.ID)
+		// Basic 驗證每個請求都會走到這裡，同一筆雜湊只記一次，避免被拿來灌 log。
+		if prev, loaded := s.malformed.Swap(row.ID, *row.Password); !loaded || prev != *row.Password {
+			s.logger.ErrorContext(ctx, "stored password hash is malformed", "user_id", row.ID)
+		}
 		return User{}, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -147,16 +151,20 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 }
 
 // rehash 以目前的參數重新雜湊密碼並寫回；失敗只記錄，不影響登入。
+// 同時有其他請求已經寫回（或改了密碼）時，條件不符，不會寫入。
 func (s *Service) rehash(ctx context.Context, id int64, old, pw string) {
+	var n int64
 	hash, err := s.hasher.Hash(ctx, pw)
 	if err == nil {
-		_, err = s.q.RehashUserPassword(ctx, db.RehashUserPasswordParams{ID: id, OldPassword: &old, NewPassword: &hash})
+		n, err = s.q.RehashUserPassword(ctx, db.RehashUserPasswordParams{ID: id, OldPassword: &old, NewPassword: &hash})
 	}
 	if err != nil {
 		s.logger.WarnContext(ctx, "rehash password", "user_id", id, "error", err)
 		return
 	}
-	s.logger.InfoContext(ctx, "rehashed password with current parameters", "user_id", id)
+	if n > 0 {
+		s.logger.InfoContext(ctx, "rehashed password with current parameters", "user_id", id)
+	}
 }
 
 // RecordLogin 把使用者的 last_login 設為現在。不存在時回傳 core.ErrNotFound。

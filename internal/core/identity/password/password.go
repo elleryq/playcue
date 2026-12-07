@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/sync/semaphore"
 )
 
 // Params 是 argon2id 的參數。
@@ -29,13 +30,17 @@ type Params struct {
 	KeyLen  uint32
 }
 
-// DefaultParams 是 OWASP Password Storage Cheat Sheet 列出的第一組參數（ADR 0023）。
-var DefaultParams = Params{Memory: 19 * 1024, Time: 2, Threads: 1, SaltLen: 16, KeyLen: 32}
+// DefaultParams 回傳 OWASP Password Storage Cheat Sheet 列出的第一組參數（ADR 0023）。
+// 以函式提供，其他套件無法修改。
+func DefaultParams() Params {
+	return Params{Memory: 19 * 1024, Time: 2, Threads: 1, SaltLen: 16, KeyLen: 32}
+}
 
 // 驗證時接受的參數上限，避免異常的雜湊字串耗盡資源。
 const (
 	maxMemory  = 1 << 20 // 1 GiB
 	maxTime    = 16
+	maxThreads = 16 // argon2 每個平行度開一個 goroutine
 	maxKeyLen  = 64
 	maxSaltLen = 64
 	minSaltLen = 8
@@ -47,23 +52,31 @@ var ErrMalformed = errors.New("malformed password hash")
 
 const algorithm = "argon2id"
 
-// Hasher 雜湊與驗證密碼，並限制同時進行的計算數量（每次計算配置 Params.Memory 的記憶體）。
-// 可以同時在多個 goroutine 中使用。
+// Hasher 雜湊與驗證密碼，並限制同時進行的計算所用的記憶體。可以同時在多個 goroutine 中使用。
+//
+// 每次計算配置的記憶體取決於參數：Hash 用目前的參數，Verify 用雜湊字串中的參數。
+// 因此 semaphore 以記憶體（KiB）加權，總量為 concurrency × 目前參數的記憶體：
+// 以目前的參數計算時最多同時 concurrency 個；字串中的參數較大時，同時進行的數量
+// 跟著減少，超過總量的計算單獨進行。記憶體的上限約為總量與單次計算（最多 maxMemory）
+// 兩者的較大值，不會隨著請求數增加。
 type Hasher struct {
-	params Params
-	sem    chan struct{}
+	params   Params
+	sem      *semaphore.Weighted
+	capacity int64
 }
 
-// New 以參數建立 Hasher；concurrency 是同時進行的計算數上限，小於 1 時為 GOMAXPROCS。
+// New 以參數建立 Hasher；concurrency 是以目前的參數同時進行的計算數上限，
+// 小於 1 時為 GOMAXPROCS。
 func New(params Params, concurrency int) *Hasher {
 	if concurrency < 1 {
 		concurrency = runtime.GOMAXPROCS(0)
 	}
-	return &Hasher{params: params, sem: make(chan struct{}, concurrency)}
+	capacity := int64(concurrency) * int64(params.Memory)
+	return &Hasher{params: params, sem: semaphore.NewWeighted(capacity), capacity: capacity}
 }
 
 // Default 回傳使用 DefaultParams 的 Hasher，同時計算數為 GOMAXPROCS。
-func Default() *Hasher { return New(DefaultParams, 0) }
+func Default() *Hasher { return New(DefaultParams(), 0) }
 
 // Hash 以新的隨機 salt 雜湊密碼，回傳 PHC 字串。
 func (h *Hasher) Hash(ctx context.Context, password string) (string, error) {
@@ -109,15 +122,20 @@ func (h *Hasher) NeedsRehash(encoded string) bool {
 	return p.Memory < cur.Memory || p.Time < cur.Time || p.SaltLen < cur.SaltLen || p.KeyLen < cur.KeyLen
 }
 
-// derive 取得 semaphore 後計算 argon2id。
+// derive 依記憶體取得 semaphore 後計算 argon2id。
 func (h *Hasher) derive(ctx context.Context, password string, salt []byte, p Params) ([]byte, error) {
-	select {
-	case h.sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	w := h.weight(p)
+	if err := h.sem.Acquire(ctx, w); err != nil {
+		return nil, err
 	}
-	defer func() { <-h.sem }()
+	defer h.sem.Release(w)
 	return argon2.IDKey([]byte(password), salt, p.Time, p.Memory, p.Threads, p.KeyLen), nil
+}
+
+// weight 回傳一次計算在 semaphore 中的權重：記憶體（KiB），最多為總量
+// （超過總量時 Acquire 會一直等不到，因此改為獨佔）。
+func (h *Hasher) weight(p Params) int64 {
+	return min(int64(p.Memory), h.capacity)
 }
 
 var b64 = base64.RawStdEncoding
@@ -151,7 +169,7 @@ func decode(encoded string) (Params, []byte, []byte, error) {
 		}
 		values[i] = v
 	}
-	if values[0] == 0 || values[0] > maxMemory || values[1] == 0 || values[1] > maxTime || values[2] == 0 || values[2] > 255 {
+	if values[0] == 0 || values[0] > maxMemory || values[1] == 0 || values[1] > maxTime || values[2] == 0 || values[2] > maxThreads {
 		return p, nil, nil, ErrMalformed
 	}
 	salt, err := b64.Strict().DecodeString(parts[4])
@@ -165,7 +183,7 @@ func decode(encoded string) (Params, []byte, []byte, error) {
 	p = Params{
 		Memory:  uint32(values[0]), //nolint:gosec // 已檢查在 maxMemory 以內
 		Time:    uint32(values[1]), //nolint:gosec // 已檢查在 maxTime 以內
-		Threads: uint8(values[2]),  //nolint:gosec // 已檢查在 255 以內
+		Threads: uint8(values[2]),  //nolint:gosec // 已檢查在 maxThreads 以內
 		SaltLen: uint32(len(salt)), //nolint:gosec // 長度已檢查在 maxSaltLen 以內
 		KeyLen:  uint32(len(key)),  //nolint:gosec // 長度已檢查在 maxKeyLen 以內
 	}

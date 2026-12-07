@@ -52,7 +52,7 @@ func TestHashAndVerify(t *testing.T) {
 //	            parallelism=4, hash_len=32, type=Type.ID)
 func TestVerifyReferenceVector(t *testing.T) {
 	const encoded = "$argon2id$v=19$m=65536,t=2,p=4$c29tZXNhbHQ$GpZ3sK/oH9p7VIiV56G/64Zo/8GaUw434IimaPqxwCo"
-	h := New(DefaultParams, 0)
+	h := New(DefaultParams(), 0)
 	ok, err := h.Verify(t.Context(), "password", encoded)
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +115,7 @@ func TestVerifyMalformed(t *testing.T) {
 		"$argon2id$v=19$m=0,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
 		"$argon2id$v=19$m=4194304,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
 		"$argon2id$v=19$m=64,t=100,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+		"$argon2id$v=19$m=1024,t=1,p=17$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
 		"$argon2id$v=19$m=64,t=1,p=0$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
 		"$argon2id$v=19$m=8,t=1,p=4$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
 		"$argon2id$v=19$m=64,t=1,p=1$c2FsdA$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
@@ -129,15 +130,40 @@ func TestVerifyMalformed(t *testing.T) {
 }
 
 func TestConcurrencyLimit(t *testing.T) {
-	h := New(fast, 1)
-	h.sem <- struct{}{} // 佔用唯一的名額
+	h := New(fast, 2)
+	// 佔滿兩個名額（以目前的參數計算）。
+	if err := h.sem.Acquire(t.Context(), h.weight(fast)*2); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := h.Hash(ctx, "x"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Hash err = %v, want DeadlineExceeded", err)
 	}
-	<-h.sem
+	h.sem.Release(h.weight(fast) * 2)
 	if _, err := h.Hash(t.Context(), "x"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 字串中的參數用到較多記憶體時，佔用較多的名額；超過總量時單獨進行，不會一直等待。
+func TestWeightByMemory(t *testing.T) {
+	h := New(fast, 2) // 總量 128 KiB
+	if got := h.weight(fast); got != 64 {
+		t.Errorf("weight(current) = %d, want 64", got)
+	}
+	big := fast
+	big.Memory = 1024
+	if got := h.weight(big); got != 128 {
+		t.Errorf("weight(larger than capacity) = %d, want 128 (capacity)", got)
+	}
+	encoded, err := New(big, 0).Hash(t.Context(), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if ok, err := h.Verify(ctx, "x", encoded); err != nil || !ok {
+		t.Errorf("Verify with larger memory = %v, %v", ok, err)
 	}
 }

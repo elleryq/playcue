@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
@@ -21,10 +22,14 @@ import (
 // 三種情況不區分，避免透露帳號是否存在。
 var ErrInvalidCredentials = errors.New("invalid username or password")
 
+// ErrUnknownActor 表示寫入方法的 actor 不是存在的使用者，例如操作期間 actor 被刪除。
+// 這不是請求內容的錯誤，API 層應視為驗證失效處理，而不是 400。
+var ErrUnknownActor = errors.New("actor is not an existing user")
+
 // Service 存取使用者、組織與團隊。可以同時在多個 goroutine 中使用。
 //
 // 寫入的方法接受 actor：執行操作的使用者 id，寫入 created_by／modified_by；
-// nil 表示系統（例如 CLI）。
+// nil 表示系統（例如 CLI）。actor 必須是存在的使用者，否則回傳 ErrUnknownActor。
 type Service struct {
 	conn   db.DBTX
 	q      *db.Queries
@@ -33,6 +38,9 @@ type Service struct {
 
 	// dummy 是沒有可驗證的密碼時用來消耗相同時間的雜湊（ADR 0023）。
 	dummy func() (string, error)
+	// malformed 記錄已經記過 log 的格式錯誤雜湊（user id → 雜湊），同一筆只記一次。
+	// WithTx 的複本共用同一份。
+	malformed *sync.Map
 }
 
 // New 建立 Service。conn 可以是連線池或交易；logger 為 nil 時不輸出。
@@ -40,7 +48,7 @@ func New(conn db.DBTX, hasher *password.Hasher, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Service{conn: conn, q: db.New(conn), hasher: hasher, logger: logger}
+	s := &Service{conn: conn, q: db.New(conn), hasher: hasher, logger: logger, malformed: &sync.Map{}}
 	s.dummy = sync.OnceValues(func() (string, error) {
 		return hasher.Hash(context.Background(), "playcue-dummy-password")
 	})
@@ -110,9 +118,13 @@ func affected(n int64, err error) error {
 // 每次呼叫都產生新的錯誤，呼叫端可以再加上其他錯誤，不會影響其他請求。
 type constraintErrors map[string]func() *core.ValidationError
 
-// constraintError 把唯一性與外鍵的違反轉成驗證錯誤，其他錯誤原樣回傳。
+// constraintError 把唯一性與外鍵的違反轉成驗證錯誤，created_by／modified_by 的外鍵
+// 違反轉成 ErrUnknownActor，其他錯誤原樣回傳。
 func constraintError(err error, errs constraintErrors) error {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		if pgErr.Code == "23503" && isActorConstraint(pgErr.ConstraintName) {
+			return fmt.Errorf("%w (%s)", ErrUnknownActor, pgErr.ConstraintName)
+		}
 		switch pgErr.Code {
 		case "23505", "23503": // unique_violation、foreign_key_violation
 			if newErr, ok := errs[pgErr.ConstraintName]; ok {
@@ -121,4 +133,10 @@ func constraintError(err error, errs constraintErrors) error {
 		}
 	}
 	return err
+}
+
+// isActorConstraint 回傳 constraint 是否為 created_by_id／modified_by_id 的外鍵
+// （PostgreSQL 預設的名稱為 <table>_<column>_fkey）。
+func isActorConstraint(name string) bool {
+	return strings.HasSuffix(name, "_created_by_id_fkey") || strings.HasSuffix(name, "_modified_by_id_fkey")
 }
