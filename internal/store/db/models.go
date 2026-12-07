@@ -9,8 +9,45 @@ import (
 	"time"
 )
 
+type Organization struct {
+	ID           int64
+	Name         string
+	Description  string
+	MaxHosts     int32
+	Created      time.Time
+	Modified     time.Time
+	CreatedByID  *int64
+	ModifiedByID *int64
+}
+
 type Setting struct {
 	Key      string
 	Value    json.RawMessage
 	Modified time.Time
+}
+
+type Team struct {
+	ID             int64
+	Name           string
+	Description    string
+	OrganizationID int64
+	Created        time.Time
+	Modified       time.Time
+	CreatedByID    *int64
+	ModifiedByID   *int64
+}
+
+type User struct {
+	ID           int64
+	Username     string
+	Email        string
+	FirstName    string
+	LastName     string
+	Password     *string
+	IsSuperuser  bool
+	LastLogin    *time.Time
+	Created      time.Time
+	Modified     time.Time
+	CreatedByID  *int64
+	ModifiedByID *int64
 }

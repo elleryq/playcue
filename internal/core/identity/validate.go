@@ -1,0 +1,98 @@
+package identity
+
+import (
+	"fmt"
+	"math"
+	"net/mail"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/elleryq/playcue/internal/core"
+)
+
+// 欄位長度上限，與 Django 的 User 及 AWX 的模型相同。
+const (
+	maxUsername = 150
+	maxName     = 150 // first_name、last_name
+	maxEmail    = 254
+	maxResource = 512 // 組織與團隊的 name
+	noLimit     = math.MaxInt
+)
+
+// Django 驗證錯誤的訊息。
+const (
+	msgBlank         = "This field may not be blank."
+	msgInvalidUser   = "Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters."
+	msgInvalidEmail  = "Enter a valid email address."
+	msgMaxLength     = "Ensure this field has no more than %d characters."
+	msgMinValue      = "Ensure this value is greater than or equal to %d."
+	msgNullCharacter = "Null characters are not allowed."
+)
+
+// usernamePattern 同 Django 的 UnicodeUsernameValidator（^[\w.@+-]+\Z）：
+// Python 的 \w 在 str 中是 Unicode 字母、數字與底線。
+var usernamePattern = regexp.MustCompile(`^[\p{L}\p{N}_.@+-]+$`)
+
+// checkString 檢查必填、長度與 NUL 字元（PostgreSQL 的 text 不能存 NUL）。
+func checkString(ve *core.ValidationError, field, value string, required bool, maxLen int) bool {
+	switch {
+	case strings.ContainsRune(value, 0):
+		ve.AddField(field, msgNullCharacter)
+	case required && value == "":
+		ve.AddField(field, msgBlank)
+	case utf8.RuneCountInString(value) > maxLen:
+		ve.AddField(field, fmt.Sprintf(msgMaxLength, maxLen))
+	default:
+		return true
+	}
+	return false
+}
+
+func validateUser(u *User) error {
+	ve := &core.ValidationError{}
+	if checkString(ve, "username", u.Username, true, maxUsername) && !usernamePattern.MatchString(u.Username) {
+		ve.AddField("username", msgInvalidUser)
+	}
+	if checkString(ve, "email", u.Email, false, maxEmail) && u.Email != "" && !validEmail(u.Email) {
+		ve.AddField("email", msgInvalidEmail)
+	}
+	checkString(ve, "first_name", u.FirstName, false, maxName)
+	checkString(ve, "last_name", u.LastName, false, maxName)
+	return ve.Err()
+}
+
+// validEmail 接受單純的 addr-spec（local@domain），不接受顯示名稱或角括號。
+func validEmail(s string) bool {
+	a, err := mail.ParseAddress(s)
+	if err != nil || a.Name != "" || a.Address != s {
+		return false
+	}
+	_, domain, ok := strings.Cut(s, "@")
+	return ok && domain != "" && !strings.HasPrefix(domain, "[")
+}
+
+func validateOrganization(o *Organization) error {
+	ve := &core.ValidationError{}
+	checkString(ve, "name", o.Name, true, maxResource)
+	checkString(ve, "description", o.Description, false, noLimit)
+	if o.MaxHosts < 0 {
+		ve.AddField("max_hosts", fmt.Sprintf(msgMinValue, 0))
+	}
+	return ve.Err()
+}
+
+func validateTeam(t *Team) error {
+	ve := &core.ValidationError{}
+	checkString(ve, "name", t.Name, true, maxResource)
+	checkString(ve, "description", t.Description, false, noLimit)
+	if t.OrganizationID == 0 {
+		ve.AddField("organization", "This field may not be null.")
+	}
+	return ve.Err()
+}
+
+// invalidPK 是關聯物件不存在時的訊息，同 DRF 的 PrimaryKeyRelatedField。
+func invalidPK(id int64) string {
+	return fmt.Sprintf("Invalid pk \"%d\" - object does not exist.", id)
+}

@@ -1,0 +1,472 @@
+package identity_test
+
+import (
+	"errors"
+	"log/slog"
+	"net/url"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/identity/password"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store"
+	"github.com/elleryq/playcue/internal/store/storetest"
+)
+
+// fast 是測試用的小參數。
+var fast = password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
+
+// newDB 建立已套用 migration 的測試資料庫。
+func newDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	ctx := t.Context()
+	pool, err := store.Open(ctx, storetest.NewDatabase(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+func newService(t *testing.T) (*identity.Service, *pgxpool.Pool) {
+	t.Helper()
+	pool := newDB(t)
+	return identity.New(pool, password.New(fast, 0), nil), pool
+}
+
+// queryString 讀取一個 text 值（NULL 時為 "<nil>"），給測試檢查資料庫的內容。
+func queryString(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) string {
+	t.Helper()
+	var s *string
+	if err := pool.QueryRow(t.Context(), sql, args...).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s == nil {
+		return "<nil>"
+	}
+	return *s
+}
+
+// wantFieldError 確認 err 是 *core.ValidationError，且欄位 field 有訊息 msg。
+func wantFieldError(t *testing.T, err error, field, msg string) {
+	t.Helper()
+	ve, ok := errors.AsType[*core.ValidationError](err)
+	if !ok {
+		t.Fatalf("err = %v, want *core.ValidationError", err)
+	}
+	if got := ve.Fields[field]; !reflect.DeepEqual(got, []string{msg}) {
+		t.Errorf("%s errors = %q, want %q (all: %v)", field, got, msg, ve)
+	}
+}
+
+func TestUserCRUD(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+
+	admin, err := s.CreateUser(ctx, nil, identity.User{Username: "admin", IsSuperuser: true}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if admin.ID == 0 || !admin.IsSuperuser || admin.CreatedByID != nil || admin.LastLogin != nil || admin.Created.IsZero() {
+		t.Errorf("admin = %+v", admin)
+	}
+
+	alice, err := s.CreateUser(ctx, &admin.ID, identity.User{
+		Username: "alice", Email: "alice@example.com", FirstName: "Alice", LastName: "Liddell",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alice.CreatedByID == nil || *alice.CreatedByID != admin.ID || *alice.ModifiedByID != admin.ID {
+		t.Errorf("alice created_by = %v, modified_by = %v", alice.CreatedByID, alice.ModifiedByID)
+	}
+
+	got, err := s.GetUser(ctx, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, alice) {
+		t.Errorf("GetUser = %+v, want %+v", got, alice)
+	}
+
+	_, err = s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
+	wantFieldError(t, err, "username", "A user with that username already exists.")
+
+	alice.Email = "a@example.org"
+	alice.IsSuperuser = true
+	updated, err := s.UpdateUser(ctx, nil, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Email != "a@example.org" || !updated.IsSuperuser || updated.ModifiedByID != nil || !updated.Modified.After(alice.Modified) {
+		t.Errorf("updated = %+v", updated)
+	}
+	if *updated.CreatedByID != admin.ID {
+		t.Errorf("update changed created_by to %v", updated.CreatedByID)
+	}
+
+	updated.Username = "admin"
+	_, err = s.UpdateUser(ctx, nil, updated)
+	wantFieldError(t, err, "username", "A user with that username already exists.")
+
+	if _, err := s.UpdateUser(ctx, nil, identity.User{ID: 999, Username: "x"}); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("UpdateUser(missing) err = %v", err)
+	}
+
+	// 刪除建立者後，created_by 變成 NULL。
+	if err := s.DeleteUser(ctx, admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteUser(ctx, admin.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("DeleteUser twice err = %v", err)
+	}
+	if got, _ := s.GetUser(ctx, alice.ID); got.CreatedByID != nil {
+		t.Errorf("created_by after deleting creator = %v", *got.CreatedByID)
+	}
+	if _, err := s.GetUser(ctx, admin.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("GetUser(deleted) err = %v", err)
+	}
+}
+
+func TestListUsers(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	for _, name := range []string{"carol", "alice", "bob"} {
+		if _, err := s.CreateUser(ctx, nil, identity.User{Username: name, Email: name + "@example.com"}, "pw"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	parse := func(raw string) *query.Query {
+		t.Helper()
+		v, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := query.Parse(identity.UserSchema, v)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", raw, err)
+		}
+		return q
+	}
+	names := func(q *query.Query) []string {
+		t.Helper()
+		users, err := s.ListUsers(ctx, q, -1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, u := range users {
+			out = append(out, u.Username)
+		}
+		return out
+	}
+
+	if got := names(parse("")); !reflect.DeepEqual(got, []string{"alice", "bob", "carol"}) {
+		t.Errorf("default order = %v", got)
+	}
+	if got := names(parse("search=BOB")); !reflect.DeepEqual(got, []string{"bob"}) {
+		t.Errorf("search = %v", got)
+	}
+	if got := names(parse("email__startswith=c&order_by=-id")); !reflect.DeepEqual(got, []string{"carol"}) {
+		t.Errorf("filter = %v", got)
+	}
+	n, err := s.CountUsers(ctx, parse("username__in=alice,bob"))
+	if err != nil || n != 2 {
+		t.Errorf("CountUsers = %d, %v", n, err)
+	}
+
+	// password 不可篩選。
+	_, err = query.Parse(identity.UserSchema, url.Values{"password__startswith": {"$argon2id"}})
+	if qe, ok := query.AsError(err); !ok || !qe.Forbidden {
+		t.Errorf("filter on password err = %v", err)
+	}
+
+	// 其他資源的查詢不能拿來查使用者。
+	if _, err := s.ListUsers(ctx, query.New(identity.TeamSchema), -1, 0); err == nil {
+		t.Error("ListUsers accepted a team query")
+	}
+}
+
+func TestUserValidation(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	tests := []struct {
+		user       identity.User
+		field, msg string
+	}{
+		{identity.User{}, "username", "This field may not be blank."},
+		{identity.User{Username: "has space"}, "username", "Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters."},
+		{identity.User{Username: "semi;colon"}, "username", "Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters."},
+		{identity.User{Username: "trailing\n"}, "username", "Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters."},
+		{identity.User{Username: strings.Repeat("a", 151)}, "username", "Ensure this field has no more than 150 characters."},
+		{identity.User{Username: "nul\x00"}, "username", "Null characters are not allowed."},
+		{identity.User{Username: "u", Email: "not-an-email"}, "email", "Enter a valid email address."},
+		{identity.User{Username: "u", Email: "Alice <a@example.com>"}, "email", "Enter a valid email address."},
+		{identity.User{Username: "u", FirstName: strings.Repeat("名", 151)}, "first_name", "Ensure this field has no more than 150 characters."},
+		{identity.User{Username: "u", LastName: strings.Repeat("x", 151)}, "last_name", "Ensure this field has no more than 150 characters."},
+	}
+	for _, tt := range tests {
+		_, err := s.CreateUser(ctx, nil, tt.user, "pw")
+		wantFieldError(t, err, tt.field, tt.msg)
+	}
+
+	// Unicode 字母與數字、@.+-_ 都可以使用；150 個字元（非位元組）不超過上限。
+	for _, name := range []string{"王小明", "user.name@example.com", "a+b-c_d", "١٢٣", strings.Repeat("名", 150)} {
+		if _, err := s.CreateUser(ctx, nil, identity.User{Username: name, Email: "x@localhost"}, ""); err != nil {
+			t.Errorf("CreateUser(%q): %v", name, err)
+		}
+	}
+}
+
+func TestAuthenticate(t *testing.T) {
+	ctx := t.Context()
+	s, pool := newService(t)
+	alice, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateUser(ctx, nil, identity.User{Username: "external"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryString(t, pool, "SELECT password FROM users WHERE username = 'external'"); got != "<nil>" {
+		t.Errorf("password without local password = %q, want NULL", got)
+	}
+
+	u, err := s.Authenticate(ctx, "alice", "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.ID != alice.ID {
+		t.Errorf("Authenticate returned user %d, want %d", u.ID, alice.ID)
+	}
+	for _, tt := range []struct{ username, pw string }{
+		{"alice", "wrong"},
+		{"alice", ""},
+		{"ALICE", "correct horse"},
+		{"nobody", "correct horse"},
+		{"external", ""},
+		{"external", "anything"},
+	} {
+		if _, err := s.Authenticate(ctx, tt.username, tt.pw); !errors.Is(err, identity.ErrInvalidCredentials) {
+			t.Errorf("Authenticate(%q, %q) err = %v, want ErrInvalidCredentials", tt.username, tt.pw, err)
+		}
+	}
+
+	// Authenticate 不更新 last_login；RecordLogin 才會。
+	if u.LastLogin != nil {
+		t.Errorf("last_login = %v after Authenticate", u.LastLogin)
+	}
+	if err := s.RecordLogin(ctx, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := s.GetUser(ctx, alice.ID); u.LastLogin == nil {
+		t.Error("last_login is nil after RecordLogin")
+	}
+	if err := s.RecordLogin(ctx, 999); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("RecordLogin(missing) err = %v", err)
+	}
+
+	// 移除本地密碼後不能登入；重新設定後可以。
+	if err := s.SetPassword(ctx, nil, alice.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Authenticate(ctx, "alice", "correct horse"); !errors.Is(err, identity.ErrInvalidCredentials) {
+		t.Errorf("Authenticate after removing password err = %v", err)
+	}
+	if err := s.SetPassword(ctx, nil, alice.ID, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Authenticate(ctx, "alice", "new"); err != nil {
+		t.Errorf("Authenticate with new password: %v", err)
+	}
+	if err := s.SetPassword(ctx, nil, 999, "x"); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("SetPassword(missing) err = %v", err)
+	}
+
+	// 資料庫中的雜湊損壞時登入失敗，不回傳其他錯誤。
+	if _, err := s.CreateUser(ctx, nil, identity.User{Username: "broken"}, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	queryString(t, pool, "UPDATE users SET password = 'garbage' WHERE username = 'broken' RETURNING username")
+	if _, err := s.Authenticate(ctx, "broken", "pw"); !errors.Is(err, identity.ErrInvalidCredentials) {
+		t.Errorf("Authenticate with malformed hash err = %v", err)
+	}
+}
+
+func TestAuthenticateRehash(t *testing.T) {
+	ctx := t.Context()
+	old, pool := newService(t)
+	u, err := old.CreateUser(ctx, nil, identity.User{Username: "alice"}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID)
+	if !strings.Contains(before, "$m=64,t=1,p=1$") {
+		t.Fatalf("password = %q", before)
+	}
+
+	// 換成新參數的 Service（同一個資料庫）。
+	stronger := fast
+	stronger.Time = 2
+	s := identity.New(pool, password.New(stronger, 0), nil)
+
+	if _, err := s.Authenticate(ctx, "alice", "wrong"); !errors.Is(err, identity.ErrInvalidCredentials) {
+		t.Fatal(err)
+	}
+	if got := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID); got != before {
+		t.Error("failed login rehashed the password")
+	}
+
+	if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	after := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID)
+	if !strings.Contains(after, "$m=64,t=2,p=1$") {
+		t.Errorf("password after login = %q, want rehashed with t=2", after)
+	}
+	if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
+		t.Errorf("Authenticate after rehash: %v", err)
+	}
+
+	// 升級期間舊版本（參數較弱）也在執行：不把雜湊改回舊參數，兩邊交替登入也不會來回改寫。
+	for range 3 {
+		for _, svc := range []*identity.Service{old, s} {
+			if _, err := svc.Authenticate(ctx, "alice", "pw"); err != nil {
+				t.Fatal(err)
+			}
+			if got := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID); got != after {
+				t.Fatalf("password changed to %q, want it to stay %q", got, after)
+			}
+		}
+	}
+	// 重新雜湊不算修改使用者。
+	if got, _ := s.GetUser(ctx, u.ID); !got.Modified.Equal(u.Modified) {
+		t.Errorf("modified changed from %v to %v", u.Modified, got.Modified)
+	}
+}
+
+func TestOrganizationsAndTeams(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+
+	org, err := s.CreateOrganization(ctx, nil, identity.Organization{Name: "Default", Description: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acme, err := s.CreateOrganization(ctx, nil, identity.Organization{Name: "Acme", MaxHosts: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateOrganization(ctx, nil, identity.Organization{Name: "Default"})
+	wantFieldError(t, err, "name", "Organization with this Name already exists.")
+	_, err = s.CreateOrganization(ctx, nil, identity.Organization{Name: "x", MaxHosts: -1})
+	wantFieldError(t, err, "max_hosts", "Ensure this value is greater than or equal to 0.")
+	_, err = s.CreateOrganization(ctx, nil, identity.Organization{Name: strings.Repeat("o", 513)})
+	wantFieldError(t, err, "name", "Ensure this field has no more than 512 characters.")
+	_, err = s.CreateOrganization(ctx, nil, identity.Organization{})
+	wantFieldError(t, err, "name", "This field may not be blank.")
+
+	acme.Description = "ACME Corp."
+	acme, err = s.UpdateOrganization(ctx, nil, acme)
+	if err != nil || acme.Description != "ACME Corp." || acme.MaxHosts != 10 {
+		t.Fatalf("UpdateOrganization = %+v, %v", acme, err)
+	}
+
+	// 同一個組織內 name 唯一；不同組織可以同名。
+	ops, err := s.CreateTeam(ctx, nil, identity.Team{Name: "ops", OrganizationID: org.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTeam(ctx, nil, identity.Team{Name: "ops", OrganizationID: acme.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTeam(ctx, nil, identity.Team{Name: "dev", OrganizationID: org.ID}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateTeam(ctx, nil, identity.Team{Name: "ops", OrganizationID: org.ID})
+	if ve, ok := errors.AsType[*core.ValidationError](err); !ok ||
+		!reflect.DeepEqual(ve.NonField, []string{"Team with this Organization and Name already exists."}) {
+		t.Errorf("duplicate team err = %v", err)
+	}
+	_, err = s.CreateTeam(ctx, nil, identity.Team{Name: "x", OrganizationID: 999})
+	wantFieldError(t, err, "organization", `Invalid pk "999" - object does not exist.`)
+	_, err = s.CreateTeam(ctx, nil, identity.Team{Name: "x"})
+	wantFieldError(t, err, "organization", "This field may not be null.")
+
+	// 團隊可以移到另一個組織，但不能與該組織的團隊同名。
+	ops.OrganizationID = acme.ID
+	_, err = s.UpdateTeam(ctx, nil, ops)
+	if _, ok := errors.AsType[*core.ValidationError](err); !ok {
+		t.Errorf("moving team to org with same name err = %v", err)
+	}
+	ops.Name = "ops2"
+	if ops, err = s.UpdateTeam(ctx, nil, ops); err != nil || ops.OrganizationID != acme.ID {
+		t.Fatalf("UpdateTeam = %+v, %v", ops, err)
+	}
+
+	// 預設排序：organization__name、name。
+	teams, err := s.ListTeams(ctx, query.New(identity.TeamSchema), -1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, tm := range teams {
+		got = append(got, tm.Name)
+	}
+	if want := []string{"ops", "ops2", "dev"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("teams = %v, want %v", got, want)
+	}
+
+	q, err := query.Parse(identity.OrganizationSchema, url.Values{"teams__name": {"dev"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgs, err := s.ListOrganizations(ctx, q, -1, 0)
+	if err != nil || len(orgs) != 1 || orgs[0].ID != org.ID {
+		t.Errorf("organizations with team dev = %+v, %v", orgs, err)
+	}
+
+	// 刪除組織時一併刪除團隊。
+	if err := s.DeleteOrganization(ctx, acme.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetTeam(ctx, ops.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("team of deleted organization err = %v", err)
+	}
+	n, err := s.CountTeams(ctx, query.New(identity.TeamSchema))
+	if err != nil || n != 1 {
+		t.Errorf("CountTeams = %d, %v", n, err)
+	}
+	if err := s.DeleteTeam(ctx, ops.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("DeleteTeam(deleted) err = %v", err)
+	}
+	if err := s.DeleteOrganization(ctx, acme.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("DeleteOrganization(deleted) err = %v", err)
+	}
+}
+
+// 違反 constraint 時每次回傳新的錯誤，呼叫端修改它不會影響之後的錯誤。
+func TestConstraintErrorIsNotShared(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	if _, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
+	ve, ok := errors.AsType[*core.ValidationError](err)
+	if !ok {
+		t.Fatalf("err = %v", err)
+	}
+	ve.AddField("username", "extra")
+	_, err = s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
+	wantFieldError(t, err, "username", "A user with that username already exists.")
+}

@@ -357,5 +357,6 @@ playcue/
 | Log | `log/slog` | [0018](adr/0018-logging-slog.md) |
 | Lint | golangci-lint v2 | [0019](adr/0019-lint-golangci-lint.md) |
 | receptor mesh | 內嵌 receptor 的 Go 套件 | [0021](adr/0021-embed-receptor.md) |
+| 密碼雜湊 | argon2id（PHC 字串），參數變強時於登入成功後重新雜湊 | [0023](adr/0023-password-hashing-argon2id.md) |
 
 其他技術選擇在實作時遇到再以 ADR 決定。

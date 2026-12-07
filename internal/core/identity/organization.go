@@ -1,0 +1,80 @@
+package identity
+
+import (
+	"context"
+	"time"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store/db"
+)
+
+// Organization 是一個組織。
+type Organization struct {
+	ID          int64  `db:"id"`
+	Name        string `db:"name"`
+	Description string `db:"description"`
+	// MaxHosts 是組織可以管理的主機數上限，0 表示不限制（AWX 的 max_hosts）。
+	MaxHosts     int32     `db:"max_hosts"`
+	Created      time.Time `db:"created"`
+	Modified     time.Time `db:"modified"`
+	CreatedByID  *int64    `db:"created_by_id"`
+	ModifiedByID *int64    `db:"modified_by_id"`
+}
+
+const organizationColumns = "{t}.id, {t}.name, {t}.description, {t}.max_hosts, " +
+	"{t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
+
+var organizationConstraints = constraintErrors{
+	"organizations_name_key": func() *core.ValidationError {
+		return core.FieldError("name", "Organization with this Name already exists.")
+	},
+}
+
+// ListOrganizations 回傳符合查詢（以 OrganizationSchema 組成）的一頁組織。
+func (s *Service) ListOrganizations(ctx context.Context, q *query.Query, limit, offset int) ([]Organization, error) {
+	return list[Organization](ctx, s.conn, OrganizationSchema, q, organizationColumns, limit, offset)
+}
+
+// CountOrganizations 回傳符合查詢的組織數。
+func (s *Service) CountOrganizations(ctx context.Context, q *query.Query) (int64, error) {
+	return count(ctx, s.conn, OrganizationSchema, q)
+}
+
+// GetOrganization 以 id 查詢組織；不存在時回傳 core.ErrNotFound。
+func (s *Service) GetOrganization(ctx context.Context, id int64) (Organization, error) {
+	return get[Organization](ctx, s.conn, OrganizationSchema, organizationColumns, id)
+}
+
+// CreateOrganization 建立組織。o 的 ID 與時間欄位會被忽略。
+func (s *Service) CreateOrganization(ctx context.Context, actor *int64, o Organization) (Organization, error) {
+	if err := validateOrganization(&o); err != nil {
+		return Organization{}, err
+	}
+	row, err := s.q.CreateOrganization(ctx, db.CreateOrganizationParams{
+		Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, ActorID: actor,
+	})
+	if err != nil {
+		return Organization{}, constraintError(err, organizationConstraints)
+	}
+	return Organization(row), nil
+}
+
+// UpdateOrganization 以 o 的內容更新 id 為 o.ID 的組織。不存在時回傳 core.ErrNotFound。
+func (s *Service) UpdateOrganization(ctx context.Context, actor *int64, o Organization) (Organization, error) {
+	if err := validateOrganization(&o); err != nil {
+		return Organization{}, err
+	}
+	row, err := s.q.UpdateOrganization(ctx, db.UpdateOrganizationParams{
+		ID: o.ID, Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, ActorID: actor,
+	})
+	if err != nil {
+		return Organization{}, constraintError(notFound(err), organizationConstraints)
+	}
+	return Organization(row), nil
+}
+
+// DeleteOrganization 刪除組織，組織下的團隊一併刪除。不存在時回傳 core.ErrNotFound。
+func (s *Service) DeleteOrganization(ctx context.Context, id int64) error {
+	return affected(s.q.DeleteOrganization(ctx, id))
+}
