@@ -71,11 +71,18 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
-  - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。每個 endpoint 以 `route(mux, pattern, endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`），其他方法回 405。
+  - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。
+  - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。
+  - `resource/`：資源端點的共用 HTTP 層（ADR 0022）。`resource.Register` 依 `Resource[T]` 掛上列表（`<path>/`）與詳細頁（`<path>/<id 或 named URL>/`），`RegisterSubList` 掛上關聯子端點（GET 列出；POST `{"id": N}` associate、加 `"disassociate": true` 為 disassociate、沒有 id 時在父物件下建立）。
+    - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
+    - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
+    - 回傳 `*ValidationError` 為 400、`ErrNotFound` 為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
+    - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`）、`GatewayAPI`（每頁 50、`non_field_errors`）。
   - `render/`：DRF 相容的 JSON 回應與錯誤（`{"detail": ...}`），以及 OPTIONS 的 `Metadata`／`Actions`／`FieldInfo`。endpoint 填寫完整的 `FieldInfo`，輸出時由 `Actions.MarshalJSON` 依方法套用 AWX 的後處理（GET 不輸出 required 等、POST/PUT 省略唯讀欄位）。
   - `/api/` 下沒有對應的路徑時回 JSON 的 404（`The requested resource could not be found.`），與 AWX 相同。
   - 回應的欄位名稱與順序以 AWX 為準，用 struct 定義欄位順序。
-- `internal/store/`：`Open` 建立 pgxpool 連線池；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
+- `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
+- `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
   - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。
 - `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。
@@ -93,7 +100,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`api/`、`runner/` 與 `executor/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`runner/` 與 `executor/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

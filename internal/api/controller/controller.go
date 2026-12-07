@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/settings"
 )
 
@@ -21,9 +22,9 @@ type Server struct {
 // Register 把 controller API 掛到 mux 的 prefix 之下，prefix 以 / 結尾。
 // 兩個前綴以同一個函式各掛一次（見 ADR 0015）。
 func (s *Server) Register(mux *http.ServeMux, prefix string) {
-	route(mux, prefix+"ping/{$}", endpoint{
-		name:        "Ping",
-		description: "Return basic information about this instance. No authentication is required.",
-		handlers:    map[string]http.HandlerFunc{http.MethodGet: s.ping},
+	endpoint.Register(mux, prefix+"ping/{$}", endpoint.Endpoint{
+		Name:        "Ping",
+		Description: "Return basic information about this instance. No authentication is required.",
+		Handlers:    map[string]http.HandlerFunc{http.MethodGet: s.ping},
 	})
 }

@@ -9,14 +9,17 @@ import (
 // Metadata 是 OPTIONS 的回應，對應 AWX 的 awx.api.metadata.Metadata
 // （DRF SimpleMetadata 的延伸）。欄位順序與 AWX 相同。
 //
-// AWX 另外依 view 加上 types、search_fields、related_search_fields、
-// object_roles、max_page_size，等有對應的資源時再加入。
+// AWX 另外依 view 加上 related_search_fields 與 object_roles，
+// 等有對應的功能（跨關聯搜尋、舊的角色 API）時再加入。
 type Metadata struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Renders     []string `json:"renders"`
-	Parses      []string `json:"parses"`
-	Actions     Actions  `json:"actions,omitempty"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Renders      []string `json:"renders"`
+	Parses       []string `json:"parses"`
+	Actions      Actions  `json:"actions,omitempty"`
+	Types        []string `json:"types,omitempty"`
+	SearchFields []string `json:"search_fields,omitempty"`
+	MaxPageSize  int      `json:"max_page_size,omitempty"`
 }
 
 // Actions 是 metadata 中各方法（GET、POST、PUT）可用的欄位：方法 → 欄位名稱 → 欄位資訊。

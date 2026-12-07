@@ -1,4 +1,6 @@
-package controller
+// Package endpoint 註冊 API endpoint，行為與 DRF 的 APIView 相同（Allow、OPTIONS、405）。
+// controller API 與 gateway API 共用。
+package endpoint
 
 import (
 	"fmt"
@@ -15,32 +17,37 @@ var methodOrder = []string{
 	http.MethodDelete, http.MethodHead, http.MethodOptions,
 }
 
-// endpoint 描述一個 API endpoint，對應 DRF 的一個 APIView。
-type endpoint struct {
-	// name 與 description 出現在 OPTIONS 的 metadata，對應 DRF 的
+// Endpoint 描述一個 API endpoint，對應 DRF 的一個 APIView。
+type Endpoint struct {
+	// Name 與 Description 出現在 OPTIONS 的 metadata，對應 DRF 的
 	// get_view_name()／get_view_description()。
-	name        string
-	description string
-	// handlers 依 HTTP 方法提供 handler。有 GET 時也會處理 HEAD；
-	// OPTIONS 由 route 自動提供。不可包含 HEAD 或 OPTIONS。
-	handlers map[string]http.HandlerFunc
-	// actions 回傳 OPTIONS metadata 中的 actions（方法 → 欄位資訊）。
+	Name        string
+	Description string
+	// Handlers 依 HTTP 方法提供 handler。有 GET 時也會處理 HEAD；
+	// OPTIONS 由 Register 自動提供。不可包含 HEAD 或 OPTIONS。
+	Handlers map[string]http.HandlerFunc
+	// Actions 回傳 OPTIONS metadata 中的 actions（方法 → 欄位資訊）。
 	// 沒有可描述的欄位（例如 ping）時為 nil。
-	actions func(*http.Request) render.Actions
+	Actions func(*http.Request) render.Actions
+	// Types、SearchFields、MaxPageSize 是 AWX 加在 metadata 的資訊：
+	// 這個 endpoint 處理的物件 type、?search= 比對的欄位、列表的每頁筆數上限。
+	Types        []string
+	SearchFields []string
+	MaxPageSize  int
 }
 
-// route 依 endpoint 註冊 handler，行為與 DRF 的 APIView 相同：
+// Register 依 Endpoint 註冊 handler，行為與 DRF 的 APIView 相同：
 //
 //   - 每個回應都帶 Allow header。
 //   - OPTIONS 回 200 與 metadata（name、description、renders、parses、actions）。
 //   - 其他方法回 405 與 {"detail": "Method \"X\" not allowed."}。
-func route(mux *http.ServeMux, pattern string, e endpoint) {
+func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 	for _, m := range []string{http.MethodHead, http.MethodOptions} {
-		if _, ok := e.handlers[m]; ok {
-			panic(fmt.Sprintf("route %s: %s is provided by route and must not be in handlers", pattern, m))
+		if _, ok := e.Handlers[m]; ok {
+			panic(fmt.Sprintf("endpoint %s: %s is provided by Register and must not be in handlers", pattern, m))
 		}
 	}
-	allowed := allowedMethods(e.handlers)
+	allowed := allowedMethods(e.Handlers)
 	allow := strings.Join(allowed, ", ")
 	withAllow := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -49,18 +56,21 @@ func route(mux *http.ServeMux, pattern string, e endpoint) {
 		}
 	}
 
-	for method, h := range e.handlers {
+	for method, h := range e.Handlers {
 		mux.HandleFunc(method+" "+pattern, withAllow(h))
 	}
 	mux.HandleFunc(http.MethodOptions+" "+pattern, withAllow(func(w http.ResponseWriter, r *http.Request) {
 		md := render.Metadata{
-			Name:        e.name,
-			Description: e.description,
-			Renders:     []string{render.MediaTypeJSON},
-			Parses:      []string{render.MediaTypeJSON},
+			Name:         e.Name,
+			Description:  e.Description,
+			Renders:      []string{render.MediaTypeJSON},
+			Parses:       []string{render.MediaTypeJSON},
+			Types:        e.Types,
+			SearchFields: e.SearchFields,
+			MaxPageSize:  e.MaxPageSize,
 		}
-		if e.actions != nil {
-			md.Actions = e.actions(r)
+		if e.Actions != nil {
+			md.Actions = e.Actions(r)
 		}
 		render.JSON(w, http.StatusOK, md)
 	}))

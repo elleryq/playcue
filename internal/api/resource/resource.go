@@ -1,0 +1,281 @@
+package resource
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+
+	"github.com/elleryq/playcue/internal/api/endpoint"
+	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// Resource 描述一種資源的端點：列表（<Path>/）與詳細頁（<Path>/<id 或 named URL>/）。
+type Resource[T any] struct {
+	// ListName、DetailName、Description 出現在 OPTIONS 的 metadata，
+	// 例如 "Organization List"、"Organization Detail"。
+	ListName    string
+	DetailName  string
+	Description string
+	// Path 是 URL 中的名稱，例如 "organizations"。
+	Path string
+	// Schema 是可以篩選與排序的欄位；Schema.Type 是物件的 type。
+	Schema *query.Schema
+	// Fields 是 OPTIONS 的 actions 所列的欄位；nil 表示不輸出 actions。
+	Fields map[string]render.FieldInfo
+
+	// List 回傳符合查詢的一頁資料（limit 小於 0 表示不限制），Count 回傳符合的筆數。
+	// 詳細頁、named URL 與關聯子端點都透過這兩個函式查詢。
+	List  func(ctx context.Context, q *query.Query, limit, offset int) ([]T, error)
+	Count func(ctx context.Context, q *query.Query) (int64, error)
+	// ID 回傳物件的 id。
+	ID func(T) int64
+	// Render 把物件轉成 API 的表示（欄位順序以 struct 定義）。
+	Render func(c *Context, item T) any
+
+	// Create 以請求內容建立物件；nil 表示不提供 POST。
+	Create func(ctx context.Context, p *Payload) (T, error)
+	// Update 以請求內容更新物件（p.Partial 為 true 時是 PATCH）；nil 表示不提供 PUT／PATCH。
+	Update func(ctx context.Context, item T, p *Payload) (T, error)
+	// Delete 刪除物件；nil 表示不提供 DELETE。
+	Delete func(ctx context.Context, item T) error
+
+	// NamedURL 是 named URL 的格式：每一段的欄位路徑，例如 team 為
+	// {{"name"}, {"organization__name"}}。nil 表示不支援 named URL。
+	NamedURL [][]string
+}
+
+// Register 把資源的列表與詳細頁掛到 mux 的 prefix（以 / 結尾）之下。
+//
+// 回應的錯誤：查詢參數不正確 400、使用不允許的欄位 403、物件不存在 404、
+// 驗證錯誤 400（DRF 格式），Create／Update／Delete 回傳 ErrPermissionDenied 時 403。
+func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]) {
+	h := &handlers[T]{api: a, prefix: prefix, res: res}
+
+	list := map[string]http.HandlerFunc{http.MethodGet: h.list}
+	if res.Create != nil {
+		list[http.MethodPost] = h.create
+	}
+	endpoint.Register(mux, prefix+res.Path+"/{$}", endpoint.Endpoint{
+		Name:         res.ListName,
+		Description:  res.Description,
+		Handlers:     list,
+		Actions:      res.actions(http.MethodGet, http.MethodPost, res.Create != nil),
+		Types:        []string{res.Schema.Type},
+		SearchFields: res.Schema.Search,
+		MaxPageSize:  a.MaxPageSize,
+	})
+
+	detail := map[string]http.HandlerFunc{http.MethodGet: h.retrieve}
+	if res.Update != nil {
+		detail[http.MethodPut] = h.update
+		detail[http.MethodPatch] = h.update
+	}
+	if res.Delete != nil {
+		detail[http.MethodDelete] = h.destroy
+	}
+	endpoint.Register(mux, prefix+res.Path+"/{key}/{$}", endpoint.Endpoint{
+		Name:        res.DetailName,
+		Description: res.Description,
+		Handlers:    detail,
+		Actions:     res.actions(http.MethodGet, http.MethodPut, res.Update != nil),
+		Types:       []string{res.Schema.Type},
+	})
+}
+
+// actions 回傳 OPTIONS 的 actions：一定有 GET，write 為 true 時加上寫入的方法。
+func (res *Resource[T]) actions(read, write string, canWrite bool) func(*http.Request) render.Actions {
+	if res.Fields == nil {
+		return nil
+	}
+	return func(*http.Request) render.Actions {
+		a := render.Actions{read: res.Fields}
+		if canWrite {
+			a[write] = res.Fields
+		}
+		return a
+	}
+}
+
+type handlers[T any] struct {
+	api    *API
+	prefix string
+	res    *Resource[T]
+}
+
+func (h *handlers[T]) context(r *http.Request) *Context {
+	return &Context{Request: r, Prefix: h.prefix}
+}
+
+// list 處理列表的 GET。
+func (h *handlers[T]) list(w http.ResponseWriter, r *http.Request) {
+	q, err := query.Parse(h.res.Schema, r.URL.Query())
+	if err != nil {
+		h.api.writeError(w, r, err)
+		return
+	}
+	h.api.writePage(w, r, h.context(r), h.res, q)
+}
+
+// writePage 執行列表查詢並寫出一頁的結果（列表與關聯子端點共用）。
+func (a *API) writePage(w http.ResponseWriter, r *http.Request, c *Context, res pageSource, q *query.Query) {
+	v := r.URL.Query()
+	_, countDisabled := v["count_disabled"]
+	size := a.pageSize(v)
+
+	count := int64(-1)
+	if !countDisabled {
+		n, err := res.count(r.Context(), q)
+		if err != nil {
+			a.writeError(w, r, err)
+			return
+		}
+		count = n
+	}
+	page, err := pageNumber(v, count, size)
+	if err != nil {
+		render.JSON(w, http.StatusNotFound, render.Detail{Detail: err.Error()})
+		return
+	}
+	results, err := res.page(r.Context(), c, q, size, (page-1)*size)
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	if countDisabled {
+		render.JSON(w, http.StatusOK, resultsOnly{Results: results})
+		return
+	}
+	next, previous := a.pageLinks(r, page, int64(page*size) < count)
+	render.JSON(w, http.StatusOK, pageResponse{Count: count, Next: next, Previous: previous, Results: results})
+}
+
+// pageSource 讓 writePage 不需要知道資源的型別參數。
+type pageSource interface {
+	count(ctx context.Context, q *query.Query) (int64, error)
+	page(ctx context.Context, c *Context, q *query.Query, limit, offset int) ([]any, error)
+}
+
+func (res *Resource[T]) count(ctx context.Context, q *query.Query) (int64, error) {
+	return res.Count(ctx, q)
+}
+
+func (res *Resource[T]) page(ctx context.Context, c *Context, q *query.Query, limit, offset int) ([]any, error) {
+	items, err := res.List(ctx, q, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, len(items))
+	for i, it := range items {
+		out[i] = res.Render(c, it)
+	}
+	return out, nil
+}
+
+// lookup 依 URL 中的 key 找出物件：正整數是 id，其他依 named URL 查詢。
+// 找不到（或符合的不只一筆）時回傳 ErrNotFound。
+func (res *Resource[T]) lookup(ctx context.Context, key string) (T, error) {
+	var zero T
+	q := query.New(res.Schema)
+	if id, err := strconv.ParseInt(key, 10, 64); err == nil && id > 0 && isDigits(key) {
+		q.And(res.Schema.Eq("id", id))
+	} else {
+		if res.NamedURL == nil {
+			return zero, ErrNotFound
+		}
+		conds, ok := namedURLConds(res.Schema, res.NamedURL, key)
+		if !ok {
+			return zero, ErrNotFound
+		}
+		q.And(query.And(conds...))
+	}
+	items, err := res.List(ctx, q, 2, 0)
+	if err != nil {
+		return zero, err
+	}
+	if len(items) != 1 {
+		return zero, ErrNotFound
+	}
+	return items[0], nil
+}
+
+// byID 依 id 找出物件，給關聯子端點的 associate 使用。
+func (res *Resource[T]) byID(ctx context.Context, id int64) (T, error) {
+	return res.lookup(ctx, strconv.FormatInt(id, 10))
+}
+
+func isDigits(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// object 依路徑的 key 找出物件；找不到時已寫出回應，回傳 ok 為 false。
+func (h *handlers[T]) object(w http.ResponseWriter, r *http.Request) (T, bool) {
+	item, err := h.res.lookup(r.Context(), r.PathValue("key"))
+	if err != nil {
+		h.api.writeError(w, r, err)
+		return item, false
+	}
+	return item, true
+}
+
+func (h *handlers[T]) retrieve(w http.ResponseWriter, r *http.Request) {
+	item, ok := h.object(w, r)
+	if !ok {
+		return
+	}
+	render.JSON(w, http.StatusOK, h.res.Render(h.context(r), item))
+}
+
+func (h *handlers[T]) create(w http.ResponseWriter, r *http.Request) {
+	p := h.api.readPayload(w, r, false)
+	if p == nil {
+		return
+	}
+	item, err := h.res.Create(r.Context(), p)
+	if err != nil {
+		h.api.writeError(w, r, err)
+		return
+	}
+	c := h.context(r)
+	// 與 DRF 的 CreateModelMixin 相同，Location 是物件的 url。
+	w.Header().Set("Location", c.URL(h.res.Path, h.res.ID(item)))
+	render.JSON(w, http.StatusCreated, h.res.Render(c, item))
+}
+
+func (h *handlers[T]) update(w http.ResponseWriter, r *http.Request) {
+	item, ok := h.object(w, r)
+	if !ok {
+		return
+	}
+	p := h.api.readPayload(w, r, r.Method == http.MethodPatch)
+	if p == nil {
+		return
+	}
+	item, err := h.res.Update(r.Context(), item, p)
+	if err != nil {
+		h.api.writeError(w, r, err)
+		return
+	}
+	render.JSON(w, http.StatusOK, h.res.Render(h.context(r), item))
+}
+
+func (h *handlers[T]) destroy(w http.ResponseWriter, r *http.Request) {
+	item, ok := h.object(w, r)
+	if !ok {
+		return
+	}
+	if err := h.res.Delete(r.Context(), item); err != nil {
+		h.api.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// errorsIsNotFound 回傳 err 是否表示物件不存在。
+func errorsIsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
