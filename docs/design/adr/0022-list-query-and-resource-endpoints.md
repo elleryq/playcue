@@ -33,7 +33,8 @@ controller API 與 gateway API 的列表端點都用同一組 filter backend：[
 
 - `internal/query`：資源以 `Schema` 宣告可以篩選、排序與搜尋的欄位（白名單），`Parse` 把查詢參數解析成條件，`Select`／`Count` 組出 SQL 與參數。不依賴 pgx，也不執行查詢。
 - `store.List`／`store.Count`：執行查詢，把資料列對應到 struct。
-- `internal/api/resource`：列表、詳細頁、建立、更新、刪除與關聯子端點的 HTTP 層，controller API 與 gateway API 共用。詳細頁、named URL 與子端點都透過資源的同一個 `List` 查詢，RBAC 的可見範圍之後只需要在一個地方加入。
+- `internal/api/resource`：列表、詳細頁、建立、更新、刪除與關聯子端點的 HTTP 層，controller API 與 gateway API 共用。詳細頁、named URL 與子端點都透過資源的同一個 `List` 查詢。
+- 可見範圍（RBAC）由資源的 `Visible` 提供條件，框架統一套用在列表、詳細頁、named URL、子端點的父物件與子物件，以及 associate 的對象，資源的 `List`／`Count` 不需要自行處理。associate 的對象看不到時，與不存在相同回 400，不透露物件是否存在。
 
 ### 支援的查詢參數
 
@@ -41,7 +42,8 @@ controller API 與 gateway API 的列表端點都用同一組 filter backend：[
 
 - lookup：`exact`、`iexact`、`contains`、`icontains`、`startswith`、`istartswith`、`endswith`、`iendswith`、`regex`、`iregex`、`gt`、`gte`、`lt`、`lte`、`in`、`isnull`。
 - 前綴 `or__`、`not__`、`chain__`；同一個參數出現多次時以 AND 結合；`pk` 等同 `id`。
-- 值的轉換與錯誤訊息比照 Django：整數、布林（`true`／`1`／`t`）、時間、外鍵（`null`／`none` 為 NULL）；`__in` 以逗號分隔。
+- 值的轉換與錯誤訊息比照 Django：整數、布林（`true`／`1`／`t`）、時間、外鍵（`null`／`none` 為 NULL）；`__in` 以逗號分隔。不合法的 UTF-8 換成 U+FFFD；含 NUL 字元時回 400。
+- 同一個參數出現多次時，`search`、`type`、`order_by`、`page`、`page_size` 取最後一個值（Django 的 `QueryDict.get`）。
 - 保留名稱（`page`、`page_size`、`order_by`、`search`、`type`、`count_disabled` 等）不當作欄位。
 - `search`：每個詞要符合任一個搜尋欄位（`icontains`），所有的詞都要符合；分詞規則同 DRF 的 `search_smart_split`。
 - `order_by`（或 `order`）：以逗號分隔，`-` 表示遞減，後面接資源的預設排序。
@@ -52,7 +54,7 @@ controller API 與 gateway API 的列表端點都用同一組 filter backend：[
 
 - **多值關聯上的多個條件**：每個條件各自是一個 `EXISTS`，不要求符合同一個關聯物件。這等同 Django 的 `chain__`，所以 `chain__` 與一般條件的結果相同。
 - **經過關聯的 `isnull=true`**：以「不存在非 NULL 的值」表示。to-one 關聯與 Django 相同；to-many 關聯中有多個關聯物件且只有部分為 NULL 時，Django 會算符合，這裡不算。
-- **排序**：不能經過 to-many 關聯（Django 會因此產生重複的列），回 400。排序的最後一律加上 `id`，讓分頁穩定。
+- **排序**：不能經過或停在 to-many 關聯（Django 會因此產生重複的列），回 400。依外鍵排序（例如 `order_by=organization`）時以關聯物件的 id 排序，Django 則使用關聯模型的預設排序（例如組織的 name）。排序的最後一律加上 `id`，讓分頁穩定。
 - **正規表示式**：`regex`／`iregex` 使用 PostgreSQL 的語法，不是 Python 的；語法錯誤回 400。
 - **不支援**：`__search`（跨關聯搜尋）、`__int`、JSON 欄位的路徑篩選、多型資源的 `type`。`role_level` 等到 RBAC 實作時再處理。不支援的參數一律回 400，不會被忽略。
 
@@ -65,7 +67,9 @@ controller API 與 gateway API 的列表端點都用同一組 filter backend：[
 
 ### Named URL
 
-格式與 AWX 相同（`awx/main/utils/named_url_graph.py`）：節點之間以 `++` 連接，同一節點的欄位以 `+` 連接，值中的 `+` 寫成 `[+]`，`;/?:@=&[]` 以百分比編碼。關聯不存在的段落是空字串。資源以欄位路徑宣告格式，例如 team 為 `<name>++<organization__name>`，查詢時轉成一般的篩選條件。正整數的 key 一律視為 id。
+格式與 AWX 相同（`awx/main/utils/named_url_graph.py`）：節點之間以 `++` 連接，同一節點的欄位以 `+` 連接，值中的 `+` 寫成 `[+]`，`;/?:@=&[]` 以百分比編碼。關聯不存在的段落是空字串。資源以欄位路徑宣告格式，例如 team 為 `<name>++<organization__name>`，查詢時依欄位型別轉成一般的篩選條件，轉換失敗時回 404。正整數的 key 一律視為 id。
+
+格式是扁平的段落清單，無法表示 AWX 中「巢狀節點為空時整棵子樹都略過」的情況（例如 workflow node 的 workflow job template 為 null）。目前的資源用不到，需要時再擴充。
 
 ## 後果
 

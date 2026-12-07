@@ -75,7 +75,8 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。
   - `resource/`：資源端點的共用 HTTP 層（ADR 0022）。`resource.Register` 依 `Resource[T]` 掛上列表（`<path>/`）與詳細頁（`<path>/<id 或 named URL>/`），`RegisterSubList` 掛上關聯子端點（GET 列出；POST `{"id": N}` associate、加 `"disassociate": true` 為 disassociate、沒有 id 時在父物件下建立）。
     - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
-    - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
+    - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
+    - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
     - 回傳 `*ValidationError` 為 400、`ErrNotFound` 為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`）、`GatewayAPI`（每頁 50、`non_field_errors`）。
   - `render/`：DRF 相容的 JSON 回應與錯誤（`{"detail": ...}`），以及 OPTIONS 的 `Metadata`／`Actions`／`FieldInfo`。endpoint 填寫完整的 `FieldInfo`，輸出時由 `Actions.MarshalJSON` 依方法套用 AWX 的後處理（GET 不輸出 required 等、POST/PUT 省略唯讀欄位）。

@@ -24,9 +24,7 @@ func forbidden(detail string) error { return &Error{Forbidden: true, Detail: det
 
 // AsError 回傳 err 中的 *Error。
 func AsError(err error) (*Error, bool) {
-	var e *Error
-	ok := errors.As(err, &e)
-	return e, ok
+	return errors.AsType[*Error](err)
 }
 
 // validationError 是 Django 的 ValidationError 經 ParseError 包裝後的 detail：

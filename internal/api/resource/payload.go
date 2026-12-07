@@ -99,20 +99,35 @@ func (p *Payload) present(name string, required, allowNull bool) (raw json.RawMe
 type StringField struct {
 	Required   bool
 	AllowBlank bool
-	// AllowNull 允許 null，取出的值為空字串。
-	AllowNull bool
 	// MaxLength 為 0 表示不限制。
 	MaxLength int
 	// KeepWhitespace 為 true 時不去掉前後的空白（DRF 預設會去掉）。
 	KeepWhitespace bool
 }
 
-// String 取出字串欄位。數字會轉成字串（與 DRF 相同），布林值、物件與陣列是錯誤。
+// String 取出字串欄位。數字會轉成字串（與 DRF 相同），null、布林值、物件與陣列是錯誤。
 func (p *Payload) String(name string, f StringField) (string, bool) {
-	raw, isNull, ok := p.present(name, f.Required, f.AllowNull)
-	if !ok || isNull {
-		return "", ok
+	raw, _, ok := p.present(name, f.Required, false)
+	if !ok {
+		return "", false
 	}
+	return p.stringValue(name, raw, f)
+}
+
+// NullableString 取出可以是 null 的字串欄位（DRF 的 allow_null=True）；null 時回傳 nil。
+func (p *Payload) NullableString(name string, f StringField) (*string, bool) {
+	raw, isNull, ok := p.present(name, f.Required, true)
+	if !ok || isNull {
+		return nil, ok
+	}
+	s, ok := p.stringValue(name, raw, f)
+	if !ok {
+		return nil, false
+	}
+	return &s, true
+}
+
+func (p *Payload) stringValue(name string, raw json.RawMessage, f StringField) (string, bool) {
 	var s string
 	switch v := decode(raw).(type) {
 	case string:
@@ -121,6 +136,11 @@ func (p *Payload) String(name string, f StringField) (string, bool) {
 		s = v.String()
 	default:
 		p.AddError(name, "Not a valid string.")
+		return "", false
+	}
+	if strings.ContainsRune(s, 0) {
+		// DRF CharField 預設的 ProhibitNullCharactersValidator。
+		p.AddError(name, "Null characters are not allowed.")
 		return "", false
 	}
 	if !f.KeepWhitespace {

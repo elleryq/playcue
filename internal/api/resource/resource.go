@@ -29,6 +29,10 @@ type Resource[T any] struct {
 	// 詳細頁、named URL 與關聯子端點都透過這兩個函式查詢。
 	List  func(ctx context.Context, q *query.Query, limit, offset int) ([]T, error)
 	Count func(ctx context.Context, q *query.Query) (int64, error)
+	// Visible 回傳使用者看得到的物件的條件（RBAC 的可見範圍）；回傳 nil 表示沒有限制。
+	// 列表、詳細頁、named URL、子端點的父物件與子物件、associate 的對象都會套用，
+	// List／Count 本身不需要再處理。nil 表示沒有限制。
+	Visible func(ctx context.Context) (query.Cond, error)
 	// ID 回傳物件的 id。
 	ID func(T) int64
 	// Render 把物件轉成 API 的表示（欄位順序以 struct 定義）。
@@ -110,7 +114,7 @@ func (h *handlers[T]) context(r *http.Request) *Context {
 
 // list 處理列表的 GET。
 func (h *handlers[T]) list(w http.ResponseWriter, r *http.Request) {
-	q, err := query.Parse(h.res.Schema, r.URL.Query())
+	q, err := h.res.parse(r)
 	if err != nil {
 		h.api.writeError(w, r, err)
 		return
@@ -173,22 +177,61 @@ func (res *Resource[T]) page(ctx context.Context, c *Context, q *query.Query, li
 	return out, nil
 }
 
+// parse 解析列表的查詢參數，並套用可見範圍。
+func (res *Resource[T]) parse(r *http.Request) (*query.Query, error) {
+	q, err := query.Parse(res.Schema, r.URL.Query())
+	if err != nil {
+		return nil, err
+	}
+	if err := res.scope(r.Context(), q); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// scope 在查詢加上可見範圍的條件。
+func (res *Resource[T]) scope(ctx context.Context, q *query.Query) error {
+	if res.Visible == nil {
+		return nil
+	}
+	c, err := res.Visible(ctx)
+	if err != nil {
+		return err
+	}
+	if c != nil {
+		q.And(c)
+	}
+	return nil
+}
+
 // lookup 依 URL 中的 key 找出物件：正整數是 id，其他依 named URL 查詢。
-// 找不到（或符合的不只一筆）時回傳 ErrNotFound。
+// 找不到、看不到或符合的不只一筆時回傳 ErrNotFound。
 func (res *Resource[T]) lookup(ctx context.Context, key string) (T, error) {
+	if id, err := strconv.ParseInt(key, 10, 64); err == nil && id > 0 && isDigits(key) {
+		return res.byID(ctx, id)
+	}
+	if res.NamedURL == nil {
+		return *new(T), ErrNotFound
+	}
+	conds, ok := namedURLConds(res.Schema, res.NamedURL, key)
+	if !ok {
+		return *new(T), ErrNotFound
+	}
+	return res.one(ctx, query.And(conds...))
+}
+
+// byID 依 id 找出物件。
+func (res *Resource[T]) byID(ctx context.Context, id int64) (T, error) {
+	return res.one(ctx, res.Schema.Eq("id", id))
+}
+
+// one 回傳符合條件且看得到的唯一物件；沒有或不只一筆時回傳 ErrNotFound。
+func (res *Resource[T]) one(ctx context.Context, c query.Cond) (T, error) {
 	var zero T
 	q := query.New(res.Schema)
-	if id, err := strconv.ParseInt(key, 10, 64); err == nil && id > 0 && isDigits(key) {
-		q.And(res.Schema.Eq("id", id))
-	} else {
-		if res.NamedURL == nil {
-			return zero, ErrNotFound
-		}
-		conds, ok := namedURLConds(res.Schema, res.NamedURL, key)
-		if !ok {
-			return zero, ErrNotFound
-		}
-		q.And(query.And(conds...))
+	q.And(c)
+	if err := res.scope(ctx, q); err != nil {
+		return zero, err
 	}
 	items, err := res.List(ctx, q, 2, 0)
 	if err != nil {
@@ -198,11 +241,6 @@ func (res *Resource[T]) lookup(ctx context.Context, key string) (T, error) {
 		return zero, ErrNotFound
 	}
 	return items[0], nil
-}
-
-// byID 依 id 找出物件，給關聯子端點的 associate 使用。
-func (res *Resource[T]) byID(ctx context.Context, id int64) (T, error) {
-	return res.lookup(ctx, strconv.FormatInt(id, 10))
 }
 
 func isDigits(s string) bool {

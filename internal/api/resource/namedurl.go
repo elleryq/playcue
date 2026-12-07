@@ -20,6 +20,10 @@ const (
 //
 // 與 AWX 相同，關聯不存在的段落是空字串（例如沒有組織的 team 為 "name++"），
 // 這一段不加條件。
+//
+// 限制：格式是扁平的段落清單，無法表示 AWX 中「巢狀節點為空時整棵子樹都略過」
+// 的情況（例如 workflow node 的 workflow job template 為 null 時，其下的
+// organization 段落也一併省略）。需要時再擴充格式。
 func namedURLConds(s *query.Schema, format [][]string, key string) ([]query.Cond, bool) {
 	key = strings.ReplaceAll(key, "[+]", "%2B")
 	segments := strings.Split(key, namedURLSep)
@@ -27,7 +31,8 @@ func namedURLConds(s *query.Schema, format [][]string, key string) ([]query.Cond
 		return nil, false
 	}
 	var conds []query.Cond
-	for i, seg := range segments {
+	for i, fields := range format {
+		seg := segments[i]
 		if seg == "" {
 			if i == 0 {
 				return nil, false
@@ -35,11 +40,16 @@ func namedURLConds(s *query.Schema, format [][]string, key string) ([]query.Cond
 			continue
 		}
 		parts := strings.Split(seg, namedURLInnerSep)
-		if len(parts) != len(format[i]) {
+		if len(parts) != len(fields) {
 			return nil, false
 		}
-		for j, part := range parts {
-			conds = append(conds, s.Eq(format[i][j], unquote(part)))
+		for j, field := range fields {
+			// 值依欄位型別轉換；轉換失敗（例如整數欄位不是數字）時視為不存在。
+			c, err := s.Filter(field, unquote(parts[j]))
+			if err != nil {
+				return nil, false
+			}
+			conds = append(conds, c)
 		}
 	}
 	return conds, true

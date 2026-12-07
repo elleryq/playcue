@@ -16,9 +16,9 @@ var lookups = []string{
 	"endswith", "iendswith", "regex", "iregex", "gt", "gte", "lt", "lte", "in", "isnull",
 }
 
-// ReservedNames 是不當作欄位篩選的查詢參數，與 django-ansible-base 的
+// reservedNames 是不當作欄位篩選的查詢參數，與 django-ansible-base 的
 // ANSIBLE_BASE_REST_FILTERS_RESERVED_NAMES 預設值相同。
-var ReservedNames = []string{
+var reservedNames = []string{
 	"page", "page_size", "format", "order", "order_by", "search", "type",
 	"host_filter", "count_disabled", "no_truncate", "limit", "validate",
 	"user_ansible_id", "team_ansible_id", "object_ansible_id", "assignment",
@@ -51,7 +51,7 @@ func Parse(s *Schema, v url.Values) (*Query, error) {
 	}
 	slices.Sort(keys) // 讓產生的 SQL 與參數順序固定
 	for _, key := range keys {
-		if slices.Contains(ReservedNames, key) {
+		if slices.Contains(reservedNames, key) {
 			continue
 		}
 		for _, r := range key {
@@ -96,20 +96,20 @@ func Parse(s *Schema, v url.Values) (*Query, error) {
 	if len(orConds) > 0 {
 		q.where = append(q.where, Or(orConds...))
 	}
-	if c, err := s.search(v.Get("search")); err != nil {
+	if c, err := s.search(Last(v, "search")); err != nil {
 		return nil, err
 	} else if c != nil {
 		q.where = append(q.where, c)
 	}
 	q.where = append(q.where, chainConds...)
 
-	if types := v.Get("type"); types != "" && !slices.Contains(strings.Split(types, ","), s.Type) {
+	if types := Last(v, "type"); types != "" && !slices.Contains(strings.Split(types, ","), s.Type) {
 		q.where = append(q.where, False())
 	}
 
-	order := v.Get("order_by")
+	order := Last(v, "order_by")
 	if order == "" {
-		order = v.Get("order")
+		order = Last(v, "order")
 	}
 	if order != "" {
 		for term := range strings.SplitSeq(order, ",") {
@@ -126,8 +126,28 @@ func Parse(s *Schema, v url.Values) (*Query, error) {
 	return q, nil
 }
 
+// Last 回傳查詢參數的最後一個值，與 Django 的 QueryDict.get 相同（url.Values.Get 取第一個）。
+func Last(v url.Values, key string) string {
+	if vs := v[key]; len(vs) > 0 {
+		return vs[len(vs)-1]
+	}
+	return ""
+}
+
+// Filter 解析一個欄位條件，key 是欄位路徑加上選用的 lookup（例如 "name"、
+// "organization__name__icontains"），value 依欄位型別轉換。錯誤是 *Error。
+// 給 named URL 等需要以使用者提供的值建立條件的地方使用。
+func (s *Schema) Filter(key, value string) (Cond, error) { return s.filter(key, value) }
+
 // filter 解析一個查詢參數（不含 or__／not__ 等前綴）成條件。
+//
+// 與 Django 相同，不合法的 UTF-8 換成 U+FFFD；NUL 字元回 400
+// （PostgreSQL 的 text 不能含 NUL）。
 func (s *Schema) filter(key, value string) (Cond, error) {
+	if strings.ContainsRune(value, 0) {
+		return nil, invalid("A string literal cannot contain NUL (0x00) characters.")
+	}
+	value = strings.ToValidUTF8(value, "\uFFFD")
 	path, lookup := key, "exact"
 	if i := strings.LastIndex(key, "__"); i >= 0 && slices.Contains(lookups, key[i+2:]) {
 		path, lookup = key[:i], key[i+2:]
@@ -239,22 +259,25 @@ func unquote(s string) string {
 
 // checkOrder 檢查排序路徑。經過關聯排序時，路徑上的關聯都必須是外鍵（to-one）。
 func (s *Schema) checkOrder(term string) error {
-	steps, _, err := s.resolve(strings.TrimPrefix(term, "-"))
-	if err != nil {
+	path := strings.TrimPrefix(term, "-")
+	if _, _, err := s.resolve(path); err != nil {
 		return err
 	}
-	if len(steps) > 0 && !s.toOnePath(strings.TrimPrefix(term, "-")) {
+	if !s.toOnePath(path) {
 		return invalid(fmt.Sprintf("Cannot order by %s: ordering across a to-many relationship is not supported.", term))
 	}
 	return nil
 }
 
-// toOnePath 回傳路徑上經過的關聯是否都是外鍵。
+// toOnePath 回傳路徑是否只經過外鍵，且不停在 to-many 關聯上。
 func (s *Schema) toOnePath(path string) bool {
 	cur := s
 	parts := strings.Split(path, "__")
-	for _, name := range parts[:len(parts)-1] {
+	for i, name := range parts {
 		f := cur.field(name)
+		if i == len(parts)-1 {
+			return f.Relation == nil || f.toOne()
+		}
 		if !f.toOne() {
 			return false
 		}

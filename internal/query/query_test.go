@@ -193,6 +193,11 @@ func TestParseErrors(t *testing.T) {
 		{teamSchema, "organization__search=x", false, "organization__search: searching across related objects (__search) is not supported"},
 		{userSchema, "order_by=teams__name", false, "Cannot order by teams__name: ordering across a to-many relationship is not supported."},
 		{orgSchema, "order_by=nope", false, "Organization has no field named 'nope'"},
+		// 停在 to-many 關聯的排序（曾經產生不合法的 SQL）
+		{userSchema, "order_by=teams", false, "Cannot order by teams: ordering across a to-many relationship is not supported."},
+		{userSchema, "order_by=-teams", false, "Cannot order by -teams: ordering across a to-many relationship is not supported."},
+		{orgSchema, "name=a%00b", false, "A string literal cannot contain NUL (0x00) characters."},
+		{userSchema, "search=a%00", false, "A string literal cannot contain NUL (0x00) characters."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.query, func(t *testing.T) {
@@ -229,6 +234,23 @@ func TestConvertValues(t *testing.T) {
 	}
 	if _, args = q.Count(); !reflect.DeepEqual(args, []any{[]int64{1, 2}}) {
 		t.Errorf("args = %#v", args)
+	}
+}
+
+// 不合法的 UTF-8 換成 U+FFFD（與 Django 解碼 QueryDict 相同）；參數重複時取最後一個值。
+func TestParseValueHandling(t *testing.T) {
+	v, _ := url.ParseQuery("name=a%ffb&search=first&search=last&order_by=-name&order_by=created")
+	q, err := Parse(orgSchema, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, args := q.Select("{t}.id", -1, 0)
+	want := []any{"a\uFFFDb", "%last%"}
+	if !reflect.DeepEqual(args, want) {
+		t.Errorf("args = %#v, want %#v", args, want)
+	}
+	if !strings.HasSuffix(sql, "ORDER BY t0.created, t0.name, t0.id") {
+		t.Errorf("sql = %s", sql)
 	}
 }
 

@@ -92,9 +92,9 @@ func NonFieldError(msg string) *ValidationError {
 
 // writeError 依錯誤種類寫出回應；未知的錯誤記錄後回 500。
 func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
-	var ve *ValidationError
+	ve, isValidation := errors.AsType[*ValidationError](err)
 	switch {
-	case errors.As(err, &ve):
+	case isValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
 	case errors.Is(err, ErrNotFound):
 		render.ObjectNotFound(w, r)

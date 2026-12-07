@@ -39,11 +39,15 @@ func Count(ctx context.Context, conn db.DBTX, q *query.Query) (int64, error) {
 	return n, nil
 }
 
-// listError 把查詢參數造成的資料庫錯誤轉成 *query.Error，其他錯誤原樣回傳。
+// listError 把查詢參數造成的資料庫錯誤轉成 *query.Error（400），其他錯誤原樣回傳。
 func listError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "2201B" { // invalid_regular_expression
-		return &query.Error{Detail: pgErr.Message}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pgErr.Code {
+		case "2201B", // invalid_regular_expression
+			"22003", // numeric_value_out_of_range：值超出欄位型別的範圍
+			"22021": // character_not_in_repertoire
+			return &query.Error{Detail: pgErr.Message}
+		}
 	}
 	return err
 }

@@ -83,6 +83,10 @@ CREATE TABLE team_members (team_id bigint REFERENCES teams ON DELETE CASCADE, us
 INSERT INTO organizations (name, description) VALUES ('Default', 'default org'), ('Acme', '');
 INSERT INTO teams (name, organization_id) VALUES ('ops', 1), ('dev', 1), ('ops', 2), ('a+b/c', 2), ('orphan', NULL);
 INSERT INTO users (username) VALUES ('alice'), ('bob');
+-- 看不到的物件（Visible 排除）。明確指定 id，不影響序號。
+INSERT INTO organizations (id, name) VALUES (100, 'Hidden');
+INSERT INTO teams (id, name, organization_id) VALUES (100, 'hid', 100);
+INSERT INTO users (id, username) VALUES (100, 'ghost');
 INSERT INTO team_members VALUES (1, 1);
 `
 
@@ -126,8 +130,9 @@ func newServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 		List: func(ctx context.Context, q *query.Query, limit, offset int) ([]org, error) {
 			return store.List[org](ctx, pool, q, "{t}.id, {t}.name, {t}.description", limit, offset)
 		},
-		Count: func(ctx context.Context, q *query.Query) (int64, error) { return store.Count(ctx, pool, q) },
-		ID:    func(o org) int64 { return o.ID },
+		Count:   func(ctx context.Context, q *query.Query) (int64, error) { return store.Count(ctx, pool, q) },
+		Visible: hide("Hidden"),
+		ID:      func(o org) int64 { return o.ID },
 		Render: func(c *resource.Context, o org) any {
 			return orgRender{
 				ID: o.ID, Type: "organization", URL: c.URL("organizations", o.ID),
@@ -195,7 +200,10 @@ func newServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 		List: func(ctx context.Context, q *query.Query, limit, offset int) ([]user, error) {
 			return store.List[user](ctx, pool, q, "{t}.id, {t}.username", limit, offset)
 		},
-		Count:  func(ctx context.Context, q *query.Query) (int64, error) { return store.Count(ctx, pool, q) },
+		Count: func(ctx context.Context, q *query.Query) (int64, error) { return store.Count(ctx, pool, q) },
+		Visible: func(context.Context) (query.Cond, error) {
+			return query.Not(userSchema.Eq("username", "ghost")), nil
+		},
 		ID:     func(u user) int64 { return u.ID },
 		Render: func(_ *resource.Context, u user) any { return u },
 	}
@@ -239,6 +247,11 @@ func newServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, pool
+}
+
+// hide 回傳排除某個組織的可見範圍。
+func hide(name string) func(context.Context) (query.Cond, error) {
+	return func(context.Context) (query.Cond, error) { return query.Not(orgSchema.Eq("name", name)), nil }
 }
 
 // uniqueError 把名稱重複轉成與 Django 相同的驗證錯誤。
@@ -332,7 +345,7 @@ func TestList(t *testing.T) {
 
 	// 分頁
 	expect(t, do(t, srv, http.MethodGet, "/api/v2/teams/?page_size=2&page=2&order_by=id", ""), 200, `{
-		"count": 5, "next": "/api/v2/teams/?order_by=id&page=3&page_size=2", "previous": "/api/v2/teams/?order_by=id&page=1&page_size=2",
+		"count": 6, "next": "/api/v2/teams/?order_by=id&page=3&page_size=2", "previous": "/api/v2/teams/?order_by=id&page=1&page_size=2",
 		"results": [
 		{"id":3,"type":"team","url":"/api/v2/teams/3/","related":{"named_url":"/api/v2/teams/ops++Acme/"},"name":"ops","organization":2},
 		{"id":4,"type":"team","url":"/api/v2/teams/4/","related":{"named_url":"/api/v2/teams/a[+]b%2Fc++Acme/"},"name":"a+b/c","organization":2}]}`)
@@ -355,7 +368,7 @@ func TestList(t *testing.T) {
 	}
 	// Schema 沒有搜尋欄位時，search 不影響結果（與 DRF 的 SearchFilter 相同）。
 	r = do(t, srv, http.MethodGet, "/api/v2/teams/?search=nothing", "")
-	if r.status != 200 || !strings.Contains(r.body, `"count":5,`) {
+	if r.status != 200 || !strings.Contains(r.body, `"count":6,`) {
 		t.Errorf("search without fields: %d %s", r.status, r.body)
 	}
 }
@@ -450,6 +463,25 @@ func TestSubList(t *testing.T) {
 	expect(t, do(t, srv, http.MethodPost, "/api/v2/teams/1/users/", `{"id": "2"}`), 400, `{"msg":"\"id\" field must be an integer."}`)
 	expect(t, do(t, srv, http.MethodPost, "/api/v2/teams/1/users/", `{}`), 400, `{"msg":"User 'id' field is missing."}`)
 	expect(t, do(t, srv, http.MethodPost, "/api/v2/teams/1/users/", `{"disassociate": true}`), 400, `{"msg":"\"id\" is required to disassociate"}`)
+	// 負數 id 不會被當成 named URL。
+	expect(t, do(t, srv, http.MethodPost, "/api/v2/teams/1/users/", `{"id": -5}`), 400, `{"detail":"User matching query does not exist."}`)
+}
+
+// Visible 的可見範圍套用在列表、詳細頁、子端點的父物件與子物件，以及 associate 的對象。
+func TestVisible(t *testing.T) {
+	srv, _ := newServer(t)
+	r := do(t, srv, http.MethodGet, "/api/v2/organizations/?name=Hidden", "")
+	if r.status != 200 || !strings.Contains(r.body, `"count":0,`) {
+		t.Errorf("list: %d %s", r.status, r.body)
+	}
+	expect(t, do(t, srv, http.MethodGet, "/api/v2/organizations/100/", ""), 404, `{"detail":"Not found."}`)
+	expect(t, do(t, srv, http.MethodPatch, "/api/v2/organizations/100/", `{"name": "x"}`), 404, "")
+	expect(t, do(t, srv, http.MethodGet, "/api/v2/organizations/100/teams/", ""), 404, "")
+	r = do(t, srv, http.MethodGet, "/api/v2/teams/1/users/?count_disabled=1", "")
+	if strings.Contains(r.body, "ghost") {
+		t.Errorf("sublist shows hidden user: %s", r.body)
+	}
+	expect(t, do(t, srv, http.MethodPost, "/api/v2/teams/1/users/", `{"id": 100}`), 400, `{"detail":"User matching query does not exist."}`)
 }
 
 func TestOptions(t *testing.T) {

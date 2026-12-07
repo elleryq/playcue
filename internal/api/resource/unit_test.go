@@ -27,7 +27,8 @@ func TestPayloadFields(t *testing.T) {
 		"name": "  ops  ", "blank": " ", "num": 12, "obj": {}, "long": "abcdef", "nul": null,
 		"i1": "5", "i2": 5.0, "i3": 5.5, "i4": true, "i5": -1,
 		"b1": "yes", "b2": 0, "b3": "maybe", "b4": 2,
-		"r1": 3, "r2": "4", "r3": null, "r4": "x", "r5": true
+		"r1": 3, "r2": "4", "r3": null, "r4": "x", "r5": true,
+		"nulchar": "a\u0000b", "ns1": null, "ns2": "x"
 	}`, false)
 
 	check := func(got, want any, ok, wantOK bool, field string) {
@@ -75,6 +76,13 @@ func TestPayloadFields(t *testing.T) {
 	_, ok = p.Bool("b4", BoolField{})
 	check(nil, nil, ok, false, "b4")
 
+	_, ok = p.String("nulchar", StringField{})
+	check(nil, nil, ok, false, "nulchar")
+	ns, ok := p.NullableString("ns1", StringField{})
+	check(ns == nil, true, ok, true, "ns1")
+	ns, ok = p.NullableString("ns2", StringField{})
+	check(*ns, "x", ok, true, "ns2")
+
 	r, ok := p.Ref("r1", RefField{})
 	check(*r, int64(3), ok, true, "r1")
 	r, ok = p.Ref("r2", RefField{})
@@ -105,6 +113,7 @@ func TestPayloadFields(t *testing.T) {
 		"r4":      {"Incorrect type. Expected pk value, received str."},
 		"r5":      {"Incorrect type. Expected pk value, received bool."},
 		"r1":      {`Invalid pk "3" - object does not exist.`},
+		"nulchar": {"Null characters are not allowed."},
 	}
 	if !reflect.DeepEqual(ve.Fields, want) {
 		t.Errorf("errors =\n%v\nwant\n%v", ve.Fields, want)
@@ -241,6 +250,13 @@ func TestNamedURL(t *testing.T) {
 		{"++Default", nil, false},
 		{"a+b++c", nil, false},
 		{"a++b++c", nil, false},
+	}
+	// 值依欄位型別轉換；整數欄位不是數字時視為不存在。
+	if _, ok := namedURLConds(s, [][]string{{"id"}}, "abc"); ok {
+		t.Error("named URL with non-integer id: ok")
+	}
+	if _, ok := namedURLConds(s, [][]string{{"name"}}, "a%00"); ok {
+		t.Error("named URL with NUL: ok")
 	}
 	for _, tt := range tests {
 		conds, ok := namedURLConds(s, format, tt.key)

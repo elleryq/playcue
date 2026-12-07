@@ -80,7 +80,7 @@ func (h *subHandlers[P, T]) list(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	q, err := query.Parse(h.s.Child.Schema, r.URL.Query())
+	q, err := h.s.Child.parse(r)
 	if err != nil {
 		h.api.writeError(w, r, err)
 		return
@@ -159,6 +159,8 @@ func attachID(p *Payload) (int64, bool, error) {
 	return 0, true, errIDNotInteger
 }
 
+// attach 找出子物件並呼叫 fn。子物件不存在或看不到時，與 AWX 的 get_object_or_400
+// 相同回 400；看不到的物件也回 400，不透露它是否存在。
 func (h *subHandlers[P, T]) attach(w http.ResponseWriter, r *http.Request, parent P, id int64, fn func(context.Context, P, T) error) {
 	child, err := h.s.Child.byID(r.Context(), id)
 	if errorsIsNotFound(err) {
