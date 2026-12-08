@@ -1,0 +1,117 @@
+package rbac
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/settings"
+	"github.com/elleryq/playcue/internal/store"
+	"github.com/elleryq/playcue/internal/store/db"
+)
+
+// ErrManagedRole 表示要修改或刪除內建角色。訊息同 DAB；DRF 以字串的 ValidationError
+// 回應（400，內容是只有這個訊息的陣列），由 API 層處理。
+var ErrManagedRole = errors.New("Role is managed by the system") //nolint:staticcheck // 訊息沿用 DAB，首字大寫
+
+// Service 存取 role definition 與角色指派，並計算權限。可以同時在多個 goroutine 中使用。
+//
+// 寫入的方法接受 actor：執行操作的使用者 id，寫入 created_by／modified_by；nil 表示系統。
+// actor 不是存在的使用者時回傳 core.ErrUnknownActor。
+type Service struct {
+	conn     db.DBTX
+	q        *db.Queries
+	settings *settings.Store
+}
+
+// New 建立 Service。conn 可以是連線池或交易；settings 提供 ORG_ADMINS_CAN_SEE_ALL_USERS
+// 與 MANAGE_ORGANIZATION_AUTH。
+func New(conn db.DBTX, s *settings.Store) *Service {
+	return &Service{conn: conn, q: db.New(conn), settings: s}
+}
+
+// Object 是 RBAC 的物件：資源類型與 id。
+type Object struct {
+	Type string
+	ID   int64
+}
+
+func (o Object) String() string { return o.Type + ":" + strconv.FormatInt(o.ID, 10) }
+
+// list 執行列表查詢。
+func list[T any](ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query, columns string, limit, offset int) ([]T, error) {
+	if q.Schema() != schema {
+		return nil, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
+	}
+	return store.List[T](ctx, conn, q, columns, limit, offset)
+}
+
+// count 回傳符合查詢的筆數。
+func count(ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query) (int64, error) {
+	if q.Schema() != schema {
+		return 0, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
+	}
+	return store.Count(ctx, conn, q)
+}
+
+// get 以 id 查詢一個物件；不存在時回傳 core.ErrNotFound。
+func get[T any](ctx context.Context, conn db.DBTX, schema *query.Schema, columns string, id int64) (T, error) {
+	q := query.New(schema)
+	q.And(schema.Eq("id", id))
+	items, err := store.List[T](ctx, conn, q, columns, 1, 0)
+	if err != nil || len(items) == 0 {
+		var zero T
+		if err == nil {
+			err = core.ErrNotFound
+		}
+		return zero, err
+	}
+	return items[0], nil
+}
+
+// notFound 把「沒有資料列」轉成 core.ErrNotFound。
+func notFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return core.ErrNotFound
+	}
+	return err
+}
+
+// affected 依受影響的列數判斷物件是否存在。
+func affected(n int64, err error) error {
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return core.ErrNotFound
+	}
+	return nil
+}
+
+// constraintError 把唯一性與外鍵的違反轉成 errs 中對應的驗證錯誤，created_by／modified_by
+// 的外鍵違反轉成 core.ErrUnknownActor，其他錯誤原樣回傳。
+func constraintError(err error, errs map[string]func() *core.ValidationError) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		if pgErr.Code == "23503" && core.IsActorConstraint(pgErr.ConstraintName) {
+			return fmt.Errorf("%w (%s)", core.ErrUnknownActor, pgErr.ConstraintName)
+		}
+		switch pgErr.Code {
+		case "23505", "23503": // unique_violation、foreign_key_violation
+			if newErr, ok := errs[pgErr.ConstraintName]; ok {
+				return newErr()
+			}
+		}
+	}
+	return err
+}
+
+// invalidPK 是關聯物件不存在時的訊息，同 DRF 的 PrimaryKeyRelatedField。
+func invalidPK(id int64) string {
+	return fmt.Sprintf(`Invalid pk "%d" - object does not exist.`, id)
+}

@@ -1,0 +1,227 @@
+package rbac
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store/db"
+)
+
+// RoleDefinition 是一組 permission 與它適用的資源類型（ADR 0025）。
+type RoleDefinition struct {
+	ID          int64  `db:"id"`
+	Name        string `db:"name"`
+	Description string `db:"description"`
+	// Managed 是內建角色，不能修改或刪除。
+	Managed bool `db:"managed"`
+	// ContentType 是適用的資源類型；nil 是全域角色。
+	ContentType  *string   `db:"content_type"`
+	Created      time.Time `db:"created"`
+	Modified     time.Time `db:"modified"`
+	CreatedByID  *int64    `db:"created_by_id"`
+	ModifiedByID *int64    `db:"modified_by_id"`
+	Permissions  []string  `db:"permissions"` // 依名稱排序
+}
+
+// HasPermission 回傳角色是否包含 permission。
+func (rd *RoleDefinition) HasPermission(perm string) bool {
+	_, ok := slices.BinarySearch(rd.Permissions, perm)
+	return ok
+}
+
+func (rd *RoleDefinition) contentType() string {
+	if rd.ContentType == nil {
+		return ""
+	}
+	return *rd.ContentType
+}
+
+const roleDefinitionColumns = "{t}.id, {t}.name, {t}.description, {t}.managed, {t}.content_type, " +
+	"ARRAY(SELECT p.permission FROM role_definition_permissions p WHERE p.role_definition_id = {t}.id " +
+	"ORDER BY p.permission) AS permissions, " +
+	"{t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
+
+// msgBlank 是 DRF 必填欄位為空字串時的訊息。DAB 的 name 是 TextField，不限長度。
+const msgBlank = "This field may not be blank."
+
+func roleDefinitionConstraints() map[string]func() *core.ValidationError {
+	return map[string]func() *core.ValidationError{
+		"role_definitions_name_key": func() *core.ValidationError {
+			// DRF 的 UniqueValidator（model 的 verbose_name 為 role definition）。
+			return core.FieldError("name", "Role definition with this name already exists.")
+		},
+	}
+}
+
+// ListRoleDefinitions 回傳符合查詢（以 RoleDefinitionSchema 組成）的一頁 role definition。
+func (s *Service) ListRoleDefinitions(ctx context.Context, q *query.Query, limit, offset int) ([]RoleDefinition, error) {
+	return list[RoleDefinition](ctx, s.conn, RoleDefinitionSchema, q, roleDefinitionColumns, limit, offset)
+}
+
+// CountRoleDefinitions 回傳符合查詢的 role definition 數。
+func (s *Service) CountRoleDefinitions(ctx context.Context, q *query.Query) (int64, error) {
+	return count(ctx, s.conn, RoleDefinitionSchema, q)
+}
+
+// GetRoleDefinition 以 id 查詢 role definition；不存在時回傳 core.ErrNotFound。
+func (s *Service) GetRoleDefinition(ctx context.Context, id int64) (RoleDefinition, error) {
+	return get[RoleDefinition](ctx, s.conn, RoleDefinitionSchema, roleDefinitionColumns, id)
+}
+
+// GetRoleDefinitionByName 以名稱查詢 role definition（例如內建角色）；不存在時回傳 core.ErrNotFound。
+func (s *Service) GetRoleDefinitionByName(ctx context.Context, name string) (RoleDefinition, error) {
+	q := query.New(RoleDefinitionSchema)
+	q.And(RoleDefinitionSchema.Eq("name", name))
+	items, err := s.ListRoleDefinitions(ctx, q, 1, 0)
+	if err != nil {
+		return RoleDefinition{}, err
+	}
+	if len(items) == 0 {
+		return RoleDefinition{}, core.ErrNotFound
+	}
+	return items[0], nil
+}
+
+// CreateRoleDefinition 建立自訂角色。rd 的 ID、Managed 與時間欄位會被忽略。
+func (s *Service) CreateRoleDefinition(ctx context.Context, actor *int64, rd RoleDefinition) (RoleDefinition, error) {
+	perms, err := validateRoleDefinition(&rd)
+	if err != nil {
+		return RoleDefinition{}, err
+	}
+	row, err := s.q.CreateRoleDefinition(ctx, db.CreateRoleDefinitionParams{
+		Name: rd.Name, Description: rd.Description, ContentType: rd.ContentType, Permissions: perms, ActorID: actor,
+	})
+	if err != nil {
+		return RoleDefinition{}, constraintError(err, roleDefinitionConstraints())
+	}
+	return RoleDefinition(row), nil
+}
+
+// UpdateRoleDefinition 以 rd 的名稱、說明與 permission 更新 id 為 rd.ID 的自訂角色。
+// 適用的資源類型不能修改，rd.ContentType 會被忽略（同 DAB 的詳細頁 serializer）。
+// 不存在時回傳 core.ErrNotFound；內建角色回傳 ErrManagedRole。
+func (s *Service) UpdateRoleDefinition(ctx context.Context, actor *int64, rd RoleDefinition) (RoleDefinition, error) {
+	cur, err := s.GetRoleDefinition(ctx, rd.ID)
+	if err != nil {
+		return RoleDefinition{}, err
+	}
+	if cur.Managed {
+		return RoleDefinition{}, ErrManagedRole
+	}
+	rd.ContentType = cur.ContentType
+	perms, err := validateRoleDefinition(&rd)
+	if err != nil {
+		return RoleDefinition{}, err
+	}
+	row, err := s.q.UpdateRoleDefinition(ctx, db.UpdateRoleDefinitionParams{
+		ID: rd.ID, Name: rd.Name, Description: rd.Description, Permissions: perms, ActorID: actor,
+	})
+	if err != nil {
+		// 查詢之後被刪除時沒有資料列。
+		return RoleDefinition{}, constraintError(notFound(err), roleDefinitionConstraints())
+	}
+	return RoleDefinition(row), nil
+}
+
+// DeleteRoleDefinition 刪除自訂角色，它的指派一併刪除。不存在時回傳 core.ErrNotFound；
+// 內建角色回傳 ErrManagedRole。
+func (s *Service) DeleteRoleDefinition(ctx context.Context, id int64) error {
+	n, err := s.q.DeleteRoleDefinition(ctx, id)
+	if err != nil || n > 0 {
+		return err
+	}
+	cur, err := s.GetRoleDefinition(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur.Managed {
+		return ErrManagedRole
+	}
+	// 查詢與刪除之間被重新建立的情況不存在（id 不重複使用），視為已刪除。
+	return core.ErrNotFound
+}
+
+// validateRoleDefinition 依 AWX 的設定檢查自訂角色（ADR 0025），回傳排序、去除重複的 permission。
+// 訊息沿用 DAB。
+func validateRoleDefinition(rd *RoleDefinition) ([]string, error) {
+	ve := &core.ValidationError{}
+	checkText(ve, "name", rd.Name, true)
+	checkText(ve, "description", rd.Description, false)
+	perms := slices.Clone(rd.Permissions)
+	slices.Sort(perms)
+	perms = slices.Compact(perms)
+	if perms == nil {
+		perms = []string{}
+	}
+
+	ct := rd.contentType()
+	switch {
+	case rd.ContentType == nil:
+		// ANSIBLE_BASE_ALLOW_SINGLETON_ROLES_API = False
+		ve.AddField("content_type", "System-wide roles are not enabled")
+		return nil, ve
+	case !ValidContentType(ct):
+		ve.AddField("content_type", fmt.Sprintf("Object with model=%s does not exist.", ct))
+		return nil, ve
+	case ct == TypeTeam:
+		// ANSIBLE_BASE_ALLOW_CUSTOM_TEAM_ROLES = False
+		ve.AddNonField("Creating custom roles for teams is disabled")
+		return nil, ve
+	}
+	for _, p := range perms {
+		if t := permissionType(p); t != nil && t.name == TypeTeam {
+			ve.AddNonField("Creating custom roles that include team permissions is disabled")
+			return nil, ve
+		}
+	}
+
+	allowed := AllowedPermissions(ct)
+	var invalid []string
+	for _, p := range perms {
+		if t := permissionType(p); t == nil || !slices.Contains(allowed[t.name], p) {
+			invalid = append(invalid, fmt.Sprintf("%q", p))
+		}
+	}
+	if len(invalid) > 0 {
+		ve.AddField("permissions", fmt.Sprintf("Permissions %s are not valid for %s roles", strings.Join(invalid, ", "), ct))
+		return nil, ve
+	}
+	// 同 DAB 的 check_view_permission_criteria 與 check_has_change_with_delete
+	// （ANSIBLE_BASE_ROLES_REQUIRE_VIEW、ANSIBLE_BASE_DELETE_REQUIRE_CHANGE）。
+	for _, name := range typeOrder {
+		var local []string
+		for _, p := range allowed[name] {
+			if !isAdd(p) && slices.Contains(perms, p) {
+				local = append(local, p)
+			}
+		}
+		if len(local) == 0 {
+			continue
+		}
+		slices.Sort(local)
+		if !slices.Contains(local, "view_"+name) {
+			ve.AddField("permissions", fmt.Sprintf("Permissions for model %s needs to include view, got: %s", name, strings.Join(local, ", ")))
+			return nil, ve
+		}
+		if slices.Contains(local, "delete_"+name) && !slices.Contains(local, "change_"+name) {
+			ve.AddField("permissions", fmt.Sprintf("Permissions for model %s needs to include change, got: %s", name, strings.Join(local, ", ")))
+			return nil, ve
+		}
+	}
+	return perms, ve.Err()
+}
+
+// checkText 檢查必填與 NUL 字元（PostgreSQL 的 text 不能存 NUL）。
+func checkText(ve *core.ValidationError, field, value string, required bool) {
+	switch {
+	case strings.ContainsRune(value, 0):
+		ve.AddField(field, "Null characters are not allowed.")
+	case required && value == "":
+		ve.AddField(field, msgBlank)
+	}
+}

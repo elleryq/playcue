@@ -91,11 +91,15 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `Basic`：訊息同 DRF；`AUTH_BASIC_ENABLED` 為 false 時視為沒有憑證；不建立 session、不更新 `last_login`。驗證失敗記 warning（帳號、來源位址），不記密碼。
   - `Sessions`：session 存在 `sessions` 表，cookie（`playcue_sessionid`）是隨機 token，資料庫只存 SHA-256。閒置逾時為 `SESSION_COOKIE_AGE`，剩餘時間少於逾時減 1 分鐘時才延長（避免每個請求都寫入），是否延長以資料庫的時間判斷，在 CSRF 檢查之後才延長。`Session` 的 `String`／`LogValue` 不輸出 token。`DeleteUser` 給修改密碼時使用。
   - `SessionAuth`：無效或過期的 session 視為沒有憑證；寫入請求以 `http.CrossOriginProtection` 檢查 CSRF（不發 csrftoken）。Basic 與 token 不檢查 CSRF。
-- `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。
-  - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統；actor 不是存在的使用者時回傳 `ErrUnknownActor`（以 `actorConstraints` 列出的外鍵名稱判斷，新增有 `created_by_id`／`modified_by_id` 的資料表時要更新，`TestActorConstraints` 會從資料庫核對）。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
+- `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。寫入方法的 actor 不是存在的使用者時回傳 `core.ErrUnknownActor`，以 `core.IsActorConstraint` 判斷外鍵名稱；新增有 `created_by_id`／`modified_by_id` 的資料表時要更新 `core/actor.go` 的清單，`TestActorConstraints` 會從資料庫核對。
+  - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統；actor 不是存在的使用者時回傳 `ErrUnknownActor`（即 `core.ErrUnknownActor`）。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
   - 使用者的密碼雜湊不在 `User` 中，只能以 `SetPassword`、`Authenticate` 存取；空字串表示沒有本地密碼（資料庫為 NULL）。`Authenticate` 對不存在的帳號也做一次雜湊（避免時間差），PostgreSQL 的 text 不接受的帳號（NUL、不合法的 UTF-8）視為不存在，不查詢資料庫，參數比目前弱時重新雜湊（只看較弱，避免升級期間新舊版本來回改寫），不更新 `last_login`（由呼叫端以 `RecordLogin` 決定）。
   - `identity/password/`：argon2id、PHC 字串（ADR 0023）。semaphore 以記憶體加權（總量為同時計算數 × 目前參數的記憶體），`Verify` 依字串中的參數計算時也不會超過；`DefaultParams()` 是函式，不可修改；`New` 與解析雜湊共用參數範圍，參數超出範圍時 `New` 會 panic。
   - 組織與團隊的成員關係不在 identity，由 RBAC 的角色指派表示。
+  - `rbac/`：RBAC 核心（ADR 0009、0025），沿用 django-ansible-base 的模型、依 AWX 的設定。資源類型、permission 與父資源定義在 `registry.go`（不是資料表），內建角色由 migration 建立，`TestManagedRoles` 核對 `ManagedRoles()` 與資料庫。
+    - role definition 與使用者／團隊的指派（`AssignUser`／`AssignTeam` 依角色的資源類型取物件 id，重複指派回傳既有的指派）。指派以 `content_type`＋`object_id` 參照物件，沒有外鍵：每個 RBAC 物件的資料表都要有呼叫 `rbac_delete_object_assignments` 的 trigger。
+    - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAddUser`（DAB 的政策，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`）。superuser 一律通過。
+    - 新增 RBAC 資源時：在 `registry.go` 註冊、資料表加上 trigger、以 migration 更新內建角色。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
@@ -115,7 +119,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`runner/`、`executor/` 與 `core/identity/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`runner/`、`executor/`、`core/identity/` 與 `core/rbac/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

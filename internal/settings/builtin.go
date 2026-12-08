@@ -48,6 +48,23 @@ func NewDefaultRegistry() *Registry {
 			Label:    "Enable HTTP Basic Auth",
 			Help:     "Enable HTTP Basic Auth for the API.",
 		},
+		// RBAC 的政策（ADR 0025）。名稱、分類與說明沿用 AWX。
+		Definition{
+			Key:      "ORG_ADMINS_CAN_SEE_ALL_USERS",
+			Category: CategorySystem,
+			Type:     Bool,
+			Default:  true,
+			Label:    "All Users Visible to Organization Admins",
+			Help:     "Controls whether any Organization Admin can view all users and teams, even those not associated with their Organization.",
+		},
+		Definition{
+			Key:      "MANAGE_ORGANIZATION_AUTH",
+			Category: CategorySystem,
+			Type:     Bool,
+			Default:  true,
+			Label:    "Organization Admins Can Manage Users and Teams",
+			Help:     "Controls whether any Organization Admin has the privileges to create and manage users and teams.",
+		},
 	)
 	return r
 }

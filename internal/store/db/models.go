@@ -20,6 +20,43 @@ type Organization struct {
 	ModifiedByID *int64
 }
 
+type RoleDefinition struct {
+	ID           int64
+	Name         string
+	Description  string
+	Managed      bool
+	ContentType  *string
+	Created      time.Time
+	Modified     time.Time
+	CreatedByID  *int64
+	ModifiedByID *int64
+}
+
+type RoleDefinitionPermission struct {
+	RoleDefinitionID int64
+	Permission       string
+}
+
+type RoleTeamAssignment struct {
+	ID               int64
+	RoleDefinitionID int64
+	TeamID           int64
+	ContentType      *string
+	ObjectID         *int64
+	Created          time.Time
+	CreatedByID      *int64
+}
+
+type RoleUserAssignment struct {
+	ID               int64
+	RoleDefinitionID int64
+	UserID           int64
+	ContentType      *string
+	ObjectID         *int64
+	Created          time.Time
+	CreatedByID      *int64
+}
+
 type Session struct {
 	KeyHash []byte
 	UserID  int64
