@@ -3,6 +3,7 @@ package rbac
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -63,7 +64,7 @@ func (s *Service) CountTeamAssignments(ctx context.Context, q *query.Query) (int
 // AssignUser 把角色指派給使用者：objectID 是角色適用的資源類型的物件 id，全域角色為 nil。
 // 已經有相同的指派時回傳既有的指派。角色、使用者或物件不存在時回傳驗證錯誤。
 func (s *Service) AssignUser(ctx context.Context, actor *int64, roleDefinitionID, userID int64, objectID *int64) (UserAssignment, error) {
-	rd, obj, err := s.assignmentTarget(ctx, roleDefinitionID, objectID)
+	rd, obj, err := assignmentTarget(ctx, s.conn, roleDefinitionID, objectID)
 	if err != nil {
 		return UserAssignment{}, err
 	}
@@ -75,19 +76,31 @@ func (s *Service) AssignUser(ctx context.Context, actor *int64, roleDefinitionID
 }
 
 // AssignTeam 把角色指派給團隊，規則同 AssignUser，另外依 AWX 的設定限制團隊可以擁有的角色
-// （ADR 0025）：不能是全域角色、團隊上的角色、含團隊 permission 或 member_organization 的角色。
+// （ADR 0025）：不能是全域角色、團隊上的角色、含 member_organization 或 member_team 的組織角色。
+// 角色在交易中鎖住，檢查到建立指派之間不會被 UpdateRoleDefinition 修改。
 func (s *Service) AssignTeam(ctx context.Context, actor *int64, roleDefinitionID, teamID int64, objectID *int64) (TeamAssignment, error) {
-	rd, obj, err := s.assignmentTarget(ctx, roleDefinitionID, objectID)
-	if err != nil {
-		return TeamAssignment{}, err
-	}
-	if err := validateTeamRole(&rd); err != nil {
-		return TeamAssignment{}, err
-	}
-	return insertAssignment[TeamAssignment](ctx, s.conn, "role_team_assignments", "team_id", teamAssignmentColumns,
-		rd, teamID, obj, actor, map[string]func() *core.ValidationError{
-			"role_team_assignments_team_id_fkey": func() *core.ValidationError { return core.FieldError("team", invalidPK(teamID)) },
-		})
+	var a TeamAssignment
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if _, err := q.ShareRoleDefinition(ctx, roleDefinitionID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return core.FieldError("role_definition", invalidPK(roleDefinitionID))
+			}
+			return err
+		}
+		rd, obj, err := assignmentTarget(ctx, tx, roleDefinitionID, objectID)
+		if err != nil {
+			return err
+		}
+		if err := validateTeamRole(&rd); err != nil {
+			return err
+		}
+		a, err = insertAssignment[TeamAssignment](ctx, tx, "role_team_assignments", "team_id", teamAssignmentColumns,
+			rd, teamID, obj, actor, map[string]func() *core.ValidationError{
+				"role_team_assignments_team_id_fkey": func() *core.ValidationError { return core.FieldError("team", invalidPK(teamID)) },
+			})
+		return err
+	})
+	return a, err
 }
 
 // UnassignUser 刪除使用者在物件上（objectID 為 nil 時是全域）的角色；沒有這個指派時回傳 core.ErrNotFound。
@@ -131,8 +144,10 @@ func objectType(rd *RoleDefinition, objectID *int64) *string {
 }
 
 // assignmentTarget 讀取角色並檢查物件與角色的資源類型是否相符。訊息沿用 DAB。
-func (s *Service) assignmentTarget(ctx context.Context, roleDefinitionID int64, objectID *int64) (RoleDefinition, *Object, error) {
-	rd, err := s.GetRoleDefinition(ctx, roleDefinitionID)
+// 角色的資源類型來自資料庫，可能是較新版本的 migration 加入、這個版本不認得的類型，
+// 這時回傳驗證錯誤。
+func assignmentTarget(ctx context.Context, conn db.DBTX, roleDefinitionID int64, objectID *int64) (RoleDefinition, *Object, error) {
+	rd, err := get[RoleDefinition](ctx, conn, RoleDefinitionSchema, roleDefinitionColumns, roleDefinitionID)
 	if errors.Is(err, core.ErrNotFound) {
 		return rd, nil, core.FieldError("role_definition", invalidPK(roleDefinitionID))
 	}
@@ -140,6 +155,8 @@ func (s *Service) assignmentTarget(ctx context.Context, roleDefinitionID int64, 
 		return rd, nil, err
 	}
 	switch {
+	case rd.ContentType != nil && !ValidContentType(*rd.ContentType):
+		return rd, nil, core.FieldError("role_definition", fmt.Sprintf("Object with model=%s does not exist.", *rd.ContentType))
 	case rd.ContentType == nil && objectID != nil:
 		return rd, nil, core.FieldError("object_id", "System role does not allow for object assignment")
 	case rd.ContentType != nil && objectID == nil:
@@ -151,7 +168,8 @@ func (s *Service) assignmentTarget(ctx context.Context, roleDefinitionID int64, 
 }
 
 // validateTeamRole 檢查團隊可以擁有這個角色（同 DAB 的 validate_team_assignment_enabled 與
-// validate_global_assignment，依 AWX 的設定）。
+// validate_global_assignment，依 AWX 的設定）。同 DAB，組織角色只看 member_organization 與
+// member_team：團隊成員關係只由 member_team 決定，其他團隊 permission 不會讓團隊擁有其他團隊。
 func validateTeamRole(rd *RoleDefinition) error {
 	ve := &core.ValidationError{}
 	switch rd.contentType() {
@@ -163,15 +181,11 @@ func validateTeamRole(rd *RoleDefinition) error {
 		ve.AddNonField("Assigning team permissions to other teams is not allowed")
 	case types[TypeTeam].parent:
 		// ANSIBLE_BASE_ALLOW_TEAM_ORG_MEMBER = False、ANSIBLE_BASE_ALLOW_TEAM_ORG_ADMIN = False
-		if rd.HasPermission(MemberOrganization) {
+		switch {
+		case rd.HasPermission(MemberOrganization):
 			ve.AddNonField("Assigning organization member permission to teams is not allowed")
-			break
-		}
-		for _, p := range rd.Permissions {
-			if t := permissionType(p); t != nil && t.name == TypeTeam {
-				ve.AddNonField("Assigning organization permissions that manage other teams is not allowed")
-				break
-			}
+		case rd.HasPermission(MemberTeam):
+			ve.AddNonField("Assigning organization permissions that manage other teams is not allowed")
 		}
 	}
 	return ve.Err()

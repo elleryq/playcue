@@ -48,10 +48,10 @@
 
 - **有效的指派**：使用者 u 的有效指派 = u 自己的指派 ∪ u 所屬團隊的指派。
   - u 所屬的團隊：u 有一個含 `member_team` 的指派，指派在該團隊上，或在該團隊的組織上（例如 Organization Admin）。
-  - 依 AWX 的設定，團隊不能擁有團隊角色、不能擁有含團隊 permission 或 `member_organization` 的組織角色，所以成員關係只有一層，不需要遞迴。
+  - 依 AWX 的設定，團隊不能擁有團隊角色、不能擁有含 `member_team` 或 `member_organization` 的組織角色，所以成員關係只有一層，不需要遞迴。
 - **判斷**：u 對物件 o 有 permission p，當 u 是 superuser，或有一個有效指派的角色包含 p，且指派是全域、在 o 上，或在 o 的父組織上。`add_<model>` 的對象是父物件，例如 `add_team` 檢查組織。
 - **列表的可見範圍**：以 `query.Cond` 提供，加在列表查詢的 WHERE（ADR 0022 的 `Resource.Visible`）。條件寫成不相關子查詢 `{t}.id IN (看得到的物件 id)`，PostgreSQL 先算出 id 的集合，再以主鍵比對（semi-join），不會每一列重算。superuser 與擁有全域 permission 時不加條件。
-- **效能的預估**：一個使用者的有效指派通常在數十筆以內，子查詢的結果很小。500 台主機規模下 RBAC 物件在數千以內，不需要預先展開。指派表在 `user_id`、`team_id`、`(content_type, object_id)` 上建立索引。實測 2,000 個組織與 2,000 個團隊時，一般使用者的團隊列表（含可見範圍）執行時間約 0.5 毫秒。
+- **效能的預估**：一個使用者的有效指派通常在數十筆以內，子查詢的結果很小。500 台主機規模下 RBAC 物件在數千以內，不需要預先展開。指派表的唯一索引以 `user_id`／`team_id` 開頭，另有 `(content_type, object_id)` 的索引。實測 2,000 個組織與 2,000 個團隊時，一般使用者的團隊列表（含可見範圍）執行時間約 0.5 毫秒。
 - **階層變深時**：目前所有 RBAC 物件的父資源都是組織。之後若出現多層的父子關係，或量測到列表變慢，再新增 ADR 考慮預先展開或快取。
 
 ### 資料模型
@@ -59,7 +59,7 @@
 - `role_definitions`：`name`（唯一）、`description`、`managed`、`content_type`（`organization`、`team`，之後加入其他資源；NULL 為全域角色）。
 - `role_definition_permissions`：role definition 與 permission codename（例如 `view_team`）。permission 的清單與每種資源的父資源定義在程式中（`internal/core/rbac`），不是資料表。API 的 content type 與 permission 的表示（例如 DAB 的 `shared.team`、`shared.view_team`）由 API 層轉換。
 - `role_user_assignments`、`role_team_assignments`：role definition、使用者或團隊、`content_type`、`object_id`（全域時皆為 NULL）。指派建立後不修改，只有 `created`、`created_by`。
-  - 同一個對象、角色、物件只能有一筆（以 partial unique index 處理全域與物件兩種情況）。
+  - 同一個對象、角色、物件只能有一筆：`(對象, role_definition_id, content_type, object_id)` 的唯一索引處理物件上的指派（NULL 彼此不相等，全域指派不會衝突），全域指派另以 `content_type IS NULL` 的部分唯一索引處理。前者不是部分索引，權限計算中只以 `user_id`／`team_id` 查詢時也用得到。PostgreSQL 15 的 `NULLS NOT DISTINCT` 可以合併成一個索引，但目前不要求 15 以上。
   - 物件的參照採用選項 A。每個 RBAC 物件的資料表都有 `AFTER DELETE` trigger 刪除該物件的指派；使用者、團隊、role definition 刪除時以外鍵 cascade 刪除指派。
   - 建立指派時以 `FOR KEY SHARE` 鎖住物件，避免物件在同時被刪除而留下指派。
 - 不實作 DAB 的 `ObjectRole`：它是指派的中介表，API 不直接使用。
@@ -85,7 +85,8 @@
 - **自訂角色**：只能適用於組織（之後加上其他資源），不能是全域，也不能適用於團隊。permission 必須屬於該資源或其子資源（自己的 `add_*` 除外）；包含某種資源的其他 permission 時必須包含它的 `view_*`；包含 `delete_*` 時必須包含 `change_*`。適用的資源類型建立後不能修改。
 - **指派**：
   - 角色的 content type 必須與物件的類型相同；全域角色沒有物件。
-  - 團隊不能擁有全域角色、團隊上的角色、含團隊 permission 的組織角色，以及含 `member_organization` 的組織角色。
+  - 團隊不能擁有全域角色、團隊上的角色，以及含 `member_organization` 或 `member_team` 的組織角色（同 DAB 的 `validate_team_assignment_enabled`，只看這兩個 permission）。
+  - 修改已經指派給團隊的自訂角色時，新的 permission 也要符合上一點，否則修改角色就能繞過指派時的檢查。DAB 沒有這項檢查。修改角色與指派給團隊以角色的 row lock 互斥。
   - 重複指派時回傳既有的指派。
 - **superuser**：`users.is_superuser` 擁有所有 permission。
 - **使用者的可見範圍與修改權**：沿用 DAB 的 `visible_users`、`visible_teams` 與 `can_change_user`，設定 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH` 沿用 AWX 的名稱與預設值（皆為 true），是執行期設定。

@@ -364,3 +364,122 @@ func TestAssignmentsFollowDeletes(t *testing.T) {
 		t.Errorf("user assignments after deleting user = %d, want 1", n)
 	}
 }
+
+// rawRole 直接在資料庫建立角色，用於 API 不允許建立的角色（例如較新版本的 migration 加入的）。
+func (e *env) rawRole(name string, contentType *string, perms ...string) int64 {
+	e.t.Helper()
+	var id int64
+	err := e.pool.QueryRow(e.t.Context(), `WITH rd AS (
+		INSERT INTO role_definitions (name, content_type) VALUES ($1, $2) RETURNING id
+	), p AS (
+		INSERT INTO role_definition_permissions SELECT rd.id, unnest($3::text[]) FROM rd
+	) SELECT id FROM rd`, name, contentType, perms).Scan(&id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return id
+}
+
+// 資料庫中有這個版本不認得的資源類型時，回傳錯誤而不是 panic。
+func TestUnknownContentTypeInDatabase(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	widget := "widget"
+	id := e.rawRole("Widget Admin", &widget, "view_widget")
+	u, o := e.user("u", false), e.org("o")
+	tm := e.team("t", o)
+	obj := int64(1)
+
+	_, err := e.rbac.AssignUser(ctx, nil, id, u.ID, &obj)
+	wantValidation(t, err, "role_definition", "Object with model=widget does not exist.")
+	_, err = e.rbac.AssignTeam(ctx, nil, id, tm.ID, &obj)
+	wantValidation(t, err, "role_definition", "Object with model=widget does not exist.")
+
+	rd, err := e.rbac.GetRoleDefinition(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.rbac.UpdateRoleDefinition(ctx, nil, rd)
+	wantValidation(t, err, "content_type", "Object with model=widget does not exist.")
+	// 權限計算不受影響。
+	if ok, err := e.rbac.Has(ctx, u, rbac.ViewOrganization, &rbac.Object{Type: rbac.TypeOrganization, ID: o.ID}); err != nil || ok {
+		t.Errorf("Has = %v, %v", ok, err)
+	}
+}
+
+// 團隊角色的限制同 DAB：組織角色只看 member_organization 與 member_team。
+func TestTeamRoleRulesFollowDAB(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	org := rbac.TypeOrganization
+	o := e.org("o")
+	tm := e.team("t", o)
+
+	manage := e.rawRole("Team Manager", &org, "view_organization", "view_team", "change_team")
+	if _, err := e.rbac.AssignTeam(ctx, nil, manage, tm.ID, &o.ID); err != nil {
+		t.Errorf("role without member_team: %v", err)
+	}
+	member := e.rawRole("Team Joiner", &org, "view_organization", "view_team", "member_team")
+	_, err := e.rbac.AssignTeam(ctx, nil, member, tm.ID, &o.ID)
+	wantValidation(t, err, "", "Assigning organization permissions that manage other teams is not allowed")
+
+	missing := int64(999999)
+	_, err = e.rbac.AssignTeam(ctx, nil, missing, tm.ID, &o.ID)
+	wantValidation(t, err, "role_definition", `Invalid pk "999999" - object does not exist.`)
+	_, err = e.rbac.AssignTeam(ctx, nil, manage, missing, &o.ID)
+	wantValidation(t, err, "team", `Invalid pk "999999" - object does not exist.`)
+}
+
+func TestUpdateRoleDefinitionValidation(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	org := rbac.TypeOrganization
+	o := e.org("o")
+	tm := e.team("t", o)
+	rd, err := e.rbac.CreateRoleDefinition(ctx, nil, rbac.RoleDefinition{Name: "Org Viewer", ContentType: &org, Permissions: []string{"view_organization"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bad := rd
+	bad.Permissions = []string{"change_organization"}
+	_, err = e.rbac.UpdateRoleDefinition(ctx, nil, bad)
+	wantValidation(t, err, "permissions", "Permissions for model organization needs to include view, got: change_organization")
+	bad = rd
+	bad.Name = ""
+	_, err = e.rbac.UpdateRoleDefinition(ctx, nil, bad)
+	wantValidation(t, err, "name", "This field may not be blank.")
+	if _, err := e.rbac.CreateRoleDefinition(ctx, nil, rbac.RoleDefinition{Name: "Other", ContentType: &org, Permissions: []string{"view_organization"}}); err != nil {
+		t.Fatal(err)
+	}
+	bad = rd
+	bad.Name = "Other"
+	_, err = e.rbac.UpdateRoleDefinition(ctx, nil, bad)
+	wantValidation(t, err, "name", "Role definition with this name already exists.")
+	missing := int64(999999)
+	if _, err := e.rbac.UpdateRoleDefinition(ctx, &missing, rd); !errors.Is(err, core.ErrUnknownActor) {
+		t.Errorf("unknown actor err = %v", err)
+	}
+
+	// 已經指派給團隊的角色，修改後也要符合團隊的限制。
+	e.assignTeam(rd.ID, tm, &o.ID)
+	bad = rd
+	bad.Permissions = []string{"view_organization", "member_organization"}
+	_, err = e.rbac.UpdateRoleDefinition(ctx, nil, bad)
+	wantValidation(t, err, "", "Assigning organization member permission to teams is not allowed")
+	if got, _ := e.rbac.GetRoleDefinition(ctx, rd.ID); !reflect.DeepEqual(got.Permissions, []string{"view_organization"}) {
+		t.Errorf("permissions after rejected update = %v", got.Permissions)
+	}
+	ok := rd
+	ok.Permissions = []string{"view_organization", "change_organization"}
+	if _, err := e.rbac.UpdateRoleDefinition(ctx, nil, ok); err != nil {
+		t.Errorf("update within team rules: %v", err)
+	}
+	// 取消團隊的指派後就可以加入 member_organization。
+	if err := e.rbac.UnassignTeam(ctx, rd.ID, tm.ID, &o.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.rbac.UpdateRoleDefinition(ctx, nil, bad); err != nil {
+		t.Errorf("update without team assignments: %v", err)
+	}
+}

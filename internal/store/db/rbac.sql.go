@@ -165,6 +165,42 @@ func (q *Queries) DeleteUserAssignmentOf(ctx context.Context, arg DeleteUserAssi
 	return result.RowsAffected(), nil
 }
 
+const lockRoleDefinition = `-- name: LockRoleDefinition :one
+SELECT id FROM role_definitions WHERE id = $1 FOR UPDATE
+`
+
+// 修改角色前鎖住，與 ShareRoleDefinition 互斥：修改角色的 permission 與指派給團隊不會同時進行，
+// 兩邊的檢查都看得到另一邊的結果。
+func (q *Queries) LockRoleDefinition(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockRoleDefinition, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const roleDefinitionHasTeamAssignments = `-- name: RoleDefinitionHasTeamAssignments :one
+SELECT EXISTS (SELECT 1 FROM role_team_assignments WHERE role_definition_id = $1)
+`
+
+func (q *Queries) RoleDefinitionHasTeamAssignments(ctx context.Context, id int64) (bool, error) {
+	row := q.db.QueryRow(ctx, roleDefinitionHasTeamAssignments, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const shareRoleDefinition = `-- name: ShareRoleDefinition :one
+SELECT id FROM role_definitions WHERE id = $1 FOR SHARE
+`
+
+// 指派給團隊前鎖住角色，見 LockRoleDefinition。
+func (q *Queries) ShareRoleDefinition(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, shareRoleDefinition, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const updateRoleDefinition = `-- name: UpdateRoleDefinition :one
 WITH rd AS (
     UPDATE role_definitions

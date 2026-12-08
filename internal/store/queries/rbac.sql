@@ -34,6 +34,18 @@ SELECT rd.id, rd.name, rd.description, rd.managed, rd.content_type, rd.created, 
     rd.created_by_id, rd.modified_by_id, @permissions::text[] AS permissions
 FROM rd;
 
+-- name: LockRoleDefinition :one
+-- 修改角色前鎖住，與 ShareRoleDefinition 互斥：修改角色的 permission 與指派給團隊不會同時進行，
+-- 兩邊的檢查都看得到另一邊的結果。
+SELECT id FROM role_definitions WHERE id = @id FOR UPDATE;
+
+-- name: ShareRoleDefinition :one
+-- 指派給團隊前鎖住角色，見 LockRoleDefinition。
+SELECT id FROM role_definitions WHERE id = @id FOR SHARE;
+
+-- name: RoleDefinitionHasTeamAssignments :one
+SELECT EXISTS (SELECT 1 FROM role_team_assignments WHERE role_definition_id = @id);
+
 -- name: DeleteRoleDefinition :execrows
 -- 內建角色不刪除。指派以外鍵 cascade 刪除。
 DELETE FROM role_definitions WHERE id = @id AND NOT managed;

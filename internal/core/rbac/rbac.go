@@ -25,15 +25,26 @@ var ErrManagedRole = errors.New("Role is managed by the system") //nolint:static
 // 寫入的方法接受 actor：執行操作的使用者 id，寫入 created_by／modified_by；nil 表示系統。
 // actor 不是存在的使用者時回傳 core.ErrUnknownActor。
 type Service struct {
-	conn     db.DBTX
+	conn     Conn
 	q        *db.Queries
 	settings *settings.Store
 }
 
+// Conn 是 Service 使用的連線：*pgxpool.Pool 或 pgx.Tx（在交易中時以 savepoint 處理需要交易的操作）。
+type Conn interface {
+	db.DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 // New 建立 Service。conn 可以是連線池或交易；settings 提供 ORG_ADMINS_CAN_SEE_ALL_USERS
 // 與 MANAGE_ORGANIZATION_AUTH。
-func New(conn db.DBTX, s *settings.Store) *Service {
+func New(conn Conn, s *settings.Store) *Service {
 	return &Service{conn: conn, q: db.New(conn), settings: s}
+}
+
+// inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。
+func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, q *db.Queries) error) error {
+	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error { return fn(tx, s.q.WithTx(tx)) })
 }
 
 // Object 是 RBAC 的物件：資源類型與 id。

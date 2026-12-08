@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/store/db"
@@ -104,28 +106,49 @@ func (s *Service) CreateRoleDefinition(ctx context.Context, actor *int64, rd Rol
 
 // UpdateRoleDefinition 以 rd 的名稱、說明與 permission 更新 id 為 rd.ID 的自訂角色。
 // 適用的資源類型不能修改，rd.ContentType 會被忽略（同 DAB 的詳細頁 serializer）。
+// 角色已經指派給團隊時，新的 permission 也要符合團隊的限制（validateTeamRole），
+// 否則修改角色就能繞過 AssignTeam 的檢查；DAB 沒有這項檢查（ADR 0025）。
 // 不存在時回傳 core.ErrNotFound；內建角色回傳 ErrManagedRole。
 func (s *Service) UpdateRoleDefinition(ctx context.Context, actor *int64, rd RoleDefinition) (RoleDefinition, error) {
-	cur, err := s.GetRoleDefinition(ctx, rd.ID)
-	if err != nil {
-		return RoleDefinition{}, err
-	}
-	if cur.Managed {
-		return RoleDefinition{}, ErrManagedRole
-	}
-	rd.ContentType = cur.ContentType
-	perms, err := validateRoleDefinition(&rd)
-	if err != nil {
-		return RoleDefinition{}, err
-	}
-	row, err := s.q.UpdateRoleDefinition(ctx, db.UpdateRoleDefinitionParams{
-		ID: rd.ID, Name: rd.Name, Description: rd.Description, Permissions: perms, ActorID: actor,
+	var out RoleDefinition
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// 鎖住角色，與 AssignTeam 互斥。
+		if _, err := q.LockRoleDefinition(ctx, rd.ID); err != nil {
+			return notFound(err)
+		}
+		cur, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, rd.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Managed {
+			return ErrManagedRole
+		}
+		rd.ContentType = cur.ContentType
+		perms, err := validateRoleDefinition(&rd)
+		if err != nil {
+			return err
+		}
+		teams, err := q.RoleDefinitionHasTeamAssignments(ctx, rd.ID)
+		if err != nil {
+			return err
+		}
+		if teams {
+			next := rd
+			next.Permissions = perms
+			if err := validateTeamRole(&next); err != nil {
+				return err
+			}
+		}
+		row, err := q.UpdateRoleDefinition(ctx, db.UpdateRoleDefinitionParams{
+			ID: rd.ID, Name: rd.Name, Description: rd.Description, Permissions: perms, ActorID: actor,
+		})
+		if err != nil {
+			return constraintError(err, roleDefinitionConstraints())
+		}
+		out = RoleDefinition(row)
+		return nil
 	})
-	if err != nil {
-		// 查詢之後被刪除時沒有資料列。
-		return RoleDefinition{}, constraintError(notFound(err), roleDefinitionConstraints())
-	}
-	return RoleDefinition(row), nil
+	return out, err
 }
 
 // DeleteRoleDefinition 刪除自訂角色，它的指派一併刪除。不存在時回傳 core.ErrNotFound；
