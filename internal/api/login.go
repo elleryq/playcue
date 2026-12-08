@@ -1,0 +1,161 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/settings"
+)
+
+// loginPrefixes 是提供 login/、logout/ 的前綴：AWX 的 /api/，以及 awxkit 以
+// /api/controller/ 為 API base 時使用的路徑（ADR 0024）。
+var loginPrefixes = []string{"/api/", "/api/controller/"}
+
+// defaultNext 是沒有（或不接受）next 時轉址的目的地，與 AWX 的 logout 相同。
+const defaultNext = "/api/"
+
+// maxLoginBody 是登入請求內容的上限。
+const maxLoginBody = 64 << 10
+
+// loginHandler 提供 session 的登入與登出。這兩個不是 DRF 的 view，
+// 不經過 endpoint 的驗證檢查（AWX 以 Django 的 LoginView／LogoutView 提供）。
+type loginHandler struct {
+	users    *identity.Service
+	sessions *auth.Sessions
+	settings *settings.Store
+	csrf     *http.CrossOriginProtection
+	logger   *slog.Logger
+}
+
+// login 以帳號密碼建立 session：POST 表單或 JSON 的 username、password、next。
+// 成功時設定 cookie、更新 last_login，並 302 轉址到 next。
+func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		render.MethodNotAllowed(w, r)
+		return
+	}
+	if h.csrf.Check(r) != nil {
+		render.Forbidden(w, auth.ErrCSRF.Detail)
+		return
+	}
+	in, err := parseLogin(w, r)
+	if err != nil {
+		render.BadRequest(w, err.Error())
+		return
+	}
+	ctx := r.Context()
+	u, err := h.users.Authenticate(ctx, in.Username, in.Password)
+	if errors.Is(err, identity.ErrInvalidCredentials) {
+		if in.Username != "" {
+			h.logger.WarnContext(ctx, "authentication failed",
+				"method", "login", "username", in.Username, "remote_addr", r.RemoteAddr)
+		}
+		render.JSON(w, http.StatusUnauthorized, render.Detail{Detail: auth.ErrInvalidCredentials.Detail})
+		return
+	}
+	if err != nil {
+		render.ServerError(w, r, h.logger, err)
+		return
+	}
+	age, err := auth.Age(ctx, h.settings)
+	if err != nil {
+		render.ServerError(w, r, h.logger, err)
+		return
+	}
+	sess, err := h.sessions.Create(ctx, u.ID, age)
+	if err != nil {
+		render.ServerError(w, r, h.logger, err)
+		return
+	}
+	// 每次登入都換新的 session；舊 cookie 的 session 一併刪除。
+	if old, err := r.Cookie(auth.CookieName); err == nil {
+		if err := h.sessions.Delete(ctx, old.Value); err != nil {
+			h.logger.WarnContext(ctx, "delete previous session", "error", err)
+		}
+	}
+	if err := h.users.RecordLogin(ctx, u.ID); err != nil {
+		h.logger.WarnContext(ctx, "record last login", "user_id", u.ID, "error", err)
+	}
+	h.logger.InfoContext(ctx, "user logged in", "username", u.Username, "user_id", u.ID, "remote_addr", r.RemoteAddr)
+
+	http.SetCookie(w, h.sessions.Cookie(sess))
+	w.Header().Set("X-API-Session-Cookie-Name", auth.CookieName)
+	http.Redirect(w, r, safeNext(in.Next), http.StatusFound)
+}
+
+// logout 刪除 session 並讓 cookie 失效，再轉址到 next。與 AWX 相同接受 GET 與 POST。
+func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+	case http.MethodPost:
+		if h.csrf.Check(r) != nil {
+			render.Forbidden(w, auth.ErrCSRF.Detail)
+			return
+		}
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		render.MethodNotAllowed(w, r)
+		return
+	}
+	ctx := r.Context()
+	if c, err := r.Cookie(auth.CookieName); err == nil {
+		if err := h.sessions.Delete(ctx, c.Value); err != nil {
+			render.ServerError(w, r, h.logger, err)
+			return
+		}
+	}
+	if id := auth.FromContext(ctx).Identity; id != nil && id.Method == auth.MethodSession {
+		h.logger.InfoContext(ctx, "user logged out", "username", id.User.Username, "user_id", id.User.ID)
+	}
+	http.SetCookie(w, h.sessions.ClearCookie())
+	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusFound) //nolint:gosec // safeNext 只接受同站的路徑
+}
+
+type loginInput struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Next     string `json:"next"`
+}
+
+// parseLogin 讀取 JSON 或表單（application/x-www-form-urlencoded）的登入內容。
+func parseLogin(w http.ResponseWriter, r *http.Request) (loginInput, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBody)
+	var in loginInput
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType == render.MediaTypeJSON {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			return in, errors.New("JSON parse error")
+		}
+		return in, nil
+	}
+	if err := r.ParseForm(); err != nil {
+		return in, errors.New("form parse error")
+	}
+	in.Username, in.Password, in.Next = r.PostForm.Get("username"), r.PostForm.Get("password"), r.PostForm.Get("next")
+	if in.Next == "" {
+		in.Next = r.URL.Query().Get("next")
+	}
+	return in, nil
+}
+
+// safeNext 回傳可以轉址的 next：只接受同站的絕對路徑，其他（包括 //host、
+// 帶 scheme 或 host 的網址）一律改為 defaultNext，避免被用來轉址到其他網站。
+func safeNext(next string) string {
+	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.ContainsAny(next, "\\\x00\r\n\t") {
+		return defaultNext
+	}
+	u, err := url.Parse(next)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return defaultNext
+	}
+	return next
+}

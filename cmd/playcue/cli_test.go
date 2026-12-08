@@ -51,6 +51,22 @@ func TestServeDefaults(t *testing.T) {
 	}
 }
 
+// session cookie 預設帶 Secure，可以用旗標或環境變數關閉（ADR 0024）。
+func TestSessionCookieSecure(t *testing.T) {
+	if cli, _ := mustParse(t, "serve"); !cli.Serve.SessionCookieSecure {
+		t.Error("default SessionCookieSecure = false, want true")
+	}
+	for _, args := range [][]string{{"serve", "--no-session-cookie-secure"}, {"serve", "--session-cookie-secure=false"}} {
+		if cli, _ := mustParse(t, args...); cli.Serve.SessionCookieSecure {
+			t.Errorf("%v: SessionCookieSecure = true", args)
+		}
+	}
+	t.Setenv("PLAYCUE_SESSION_COOKIE_SECURE", "false")
+	if cli, _ := mustParse(t, "serve"); cli.Serve.SessionCookieSecure {
+		t.Error("PLAYCUE_SESSION_COOKIE_SECURE=false: SessionCookieSecure = true")
+	}
+}
+
 func TestServeRejectsUnknownRole(t *testing.T) {
 	var cli CLI
 	_, err := parse(&cli, []string{"serve", "--role", "scheduler"}, kong.Exit(func(int) {}), kong.Writers(&bytes.Buffer{}, &bytes.Buffer{}))

@@ -8,6 +8,8 @@ import (
 
 	"github.com/elleryq/playcue/internal/api/controller"
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/settings"
 )
 
@@ -16,19 +18,39 @@ type Options struct {
 	Version  string // Playcue 的版本
 	Node     string // 這個行程的節點名稱，回報在 X-API-Node 與 ping
 	Settings *settings.Store
+	Users    *identity.Service
+	Sessions *auth.Sessions
 	Logger   *slog.Logger
 }
 
 // NewHandler 建立 API 的 http.Handler。
-func NewHandler(o Options) http.Handler {
+func NewHandler(o Options) http.Handler { return newHandler(o) }
+
+// newHandler 建立 API 的 http.Handler；register 讓測試加上自己的 endpoint。
+func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
+	csrf := http.NewCrossOriginProtection()
+	chain := auth.Chain{
+		// 先看 Authorization header，再看 session cookie（ADR 0024）。
+		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger},
+		&auth.SessionAuth{Sessions: o.Sessions, Users: o.Users, Settings: o.Settings, CSRF: csrf},
+	}
+
 	mux := http.NewServeMux()
 	c := &controller.Server{Version: o.Version, Node: o.Node, Settings: o.Settings, Logger: o.Logger}
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)
 	}
+	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, logger: o.Logger}
+	for _, prefix := range loginPrefixes {
+		mux.HandleFunc(prefix+"login/{$}", l.login)
+		mux.HandleFunc(prefix+"logout/{$}", l.logout)
+	}
+	for _, f := range register {
+		f(mux)
+	}
 	// /api/ 下沒有對應的路徑時，與 AWX 相同回 JSON 的 404（不帶 Allow）。
 	mux.HandleFunc("/api/", render.NotFound)
-	return withAPIHeaders(o.Node, mux)
+	return withAPIHeaders(o.Node, withAuth(chain, o.Sessions, o.Logger, mux))
 }
 
 // withAPIHeaders 加上 AWX 在每個 API 回應都會帶的 X-API-Node 與 X-API-Time。

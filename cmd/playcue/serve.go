@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/elleryq/playcue/internal/api"
+	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
 )
@@ -27,11 +31,16 @@ const (
 // shutdownTimeout 是收到停止訊號後，等待進行中的 request 完成的時間。
 const shutdownTimeout = 10 * time.Second
 
+// sessionCleanupInterval 是 worker 刪除過期 session 的間隔。
+const sessionCleanupInterval = 10 * time.Minute
+
 // ServeCmd 啟動 Playcue 伺服器。
 type ServeCmd struct {
 	Role     string `help:"Process role (${enum})." env:"PLAYCUE_ROLE" enum:"api,worker,all" default:"all"`
 	Listen   string `help:"HTTP listen address for the api role." env:"PLAYCUE_LISTEN" default:":8080" placeholder:"ADDR"`
 	NodeName string `help:"Node name reported by the API (default: hostname)." env:"PLAYCUE_NODE_NAME" placeholder:"NAME"`
+	// 預設與 AWX 相同帶 Secure；以 HTTP 測試時關閉（ADR 0024）。
+	SessionCookieSecure bool `help:"Set the Secure attribute on the session cookie." env:"PLAYCUE_SESSION_COOKIE_SECURE" default:"true" negatable:""`
 }
 
 // Run 執行 serve 子指令。
@@ -56,8 +65,17 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		return err
 	}
 
+	sessions := auth.NewSessions(pool, c.SessionCookieSecure)
+	if c.Role == RoleWorker || c.Role == RoleAll {
+		// 定期維護屬於 worker（ADR 0008）。結束前先停止並等待，才關閉連線池。
+		cleanupCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Go(func() { sessions.RunCleanup(cleanupCtx, sessionCleanupInterval, logger) })
+		defer wg.Wait()
+		defer cancel()
+	}
 	if c.Role == RoleWorker {
-		// TODO: 啟動 worker 元件。
+		// TODO: 啟動其他 worker 元件。
 		<-ctx.Done()
 		logger.Info("shutting down")
 		return nil
@@ -71,6 +89,8 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		Version:  resolveVersion(),
 		Node:     node,
 		Settings: settings.NewStore(settings.NewDefaultRegistry(), pool, logger),
+		Users:    identity.New(pool, password.Default(), logger),
+		Sessions: sessions,
 		Logger:   logger,
 	})
 	return serveHTTP(ctx, ln, handler, logger)

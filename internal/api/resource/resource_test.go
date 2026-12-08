@@ -16,6 +16,8 @@ import (
 
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/store/storetest"
@@ -244,7 +246,11 @@ func newServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 			},
 		})
 	}
-	srv := httptest.NewServer(mux)
+	// 以已驗證的使用者通過 endpoint 的驗證檢查（驗證本身在 internal/api 測試）。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := auth.State{Identity: &auth.Identity{User: identity.User{ID: 1, Username: "admin"}, Method: auth.MethodBasic}}
+		mux.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), st)))
+	}))
 	t.Cleanup(srv.Close)
 	return srv, pool
 }

@@ -8,9 +8,22 @@ import (
 	"testing"
 
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/identity"
 )
 
 func noop(http.ResponseWriter, *http.Request) {}
+
+// authenticated 讓請求以已驗證的使用者通過 endpoint 的驗證檢查。
+func authenticated(h http.Handler) http.Handler {
+	return withState(auth.State{Identity: &auth.Identity{User: identity.User{ID: 1, Username: "admin"}, Method: auth.MethodBasic}}, h)
+}
+
+func withState(st auth.State, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), st)))
+	})
+}
 
 func TestAllowedMethods(t *testing.T) {
 	tests := []struct {
@@ -55,7 +68,7 @@ func TestRegisterOptionsWithActions(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "/api/v2/widgets/", nil))
+	authenticated(mux).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "/api/v2/widgets/", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Allow") != "GET, POST, HEAD, OPTIONS" {
 		t.Fatalf("status = %d, Allow = %q", rec.Code, rec.Header().Get("Allow"))
 	}
@@ -98,7 +111,7 @@ func TestRegisterAllowOnSuccess(t *testing.T) {
 	mux := http.NewServeMux()
 	Register(mux, "/x/{$}", Endpoint{Handlers: map[string]http.HandlerFunc{http.MethodGet: noop}})
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x/", nil))
+	authenticated(mux).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x/", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Allow") != "GET, HEAD, OPTIONS" {
 		t.Errorf("status = %d, Allow = %q", rec.Code, rec.Header().Get("Allow"))
 	}
@@ -122,7 +135,7 @@ func TestRegisterMethodNotAllowed(t *testing.T) {
 	Register(mux, "/x/{$}", Endpoint{Handlers: map[string]http.HandlerFunc{http.MethodPost: noop}})
 	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete, "TRACE"} {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), method, "/x/", nil))
+		authenticated(mux).ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), method, "/x/", nil))
 		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "POST, OPTIONS" {
 			t.Errorf("%s: status = %d, Allow = %q", method, rec.Code, rec.Header().Get("Allow"))
 		}
