@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/auth"
 )
 
 // methodOrder 是 Django View.http_method_names 的順序，Allow header 依此排列。
@@ -32,11 +33,17 @@ type Endpoint struct {
 	Types        []string
 	SearchFields []string
 	MaxPageSize  int
+	// Anonymous 為 true 時不需要驗證（例如 API 根路徑與 ping），對應 DRF 的 AllowAny。
+	// 預設需要驗證。
+	Anonymous bool
 }
 
 // Register 依 Endpoint 註冊 handler，行為與 DRF 的 APIView 相同：
 //
 //   - 每個回應都帶 Allow header。
+//   - 先檢查驗證（見 [auth.FromContext]）：憑證錯誤或 CSRF 失敗時回 401／403，
+//     即使是匿名的 endpoint；不是匿名的 endpoint 沒有憑證時回 401。
+//     驗證先於方法的檢查，與 DRF 相同。
 //   - OPTIONS 回 200 與 metadata（name、description、renders、parses、actions）。
 //   - 其他方法回 405 與 {"detail": "Method \"X\" not allowed."}。
 func Register(mux *http.ServeMux, pattern string, e Endpoint) {
@@ -50,7 +57,15 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 	withAllow := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", allow)
-			h(w, r)
+			st := auth.FromContext(r.Context())
+			switch {
+			case st.Err != nil:
+				writeAuthError(w, r, st.Err)
+			case st.Identity == nil && !e.Anonymous:
+				writeAuthError(w, r, auth.ErrNotAuthenticated)
+			default:
+				h(w, r)
+			}
 		}
 	}
 

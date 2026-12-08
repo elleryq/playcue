@@ -26,5 +26,6 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 		Name:        "Ping",
 		Description: "Return basic information about this instance. No authentication is required.",
 		Handlers:    map[string]http.HandlerFunc{http.MethodGet: s.ping},
+		Anonymous:   true,
 	})
 }

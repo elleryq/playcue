@@ -20,6 +20,13 @@ type Organization struct {
 	ModifiedByID *int64
 }
 
+type Session struct {
+	KeyHash []byte
+	UserID  int64
+	Created time.Time
+	Expires time.Time
+}
+
 type Setting struct {
 	Key      string
 	Value    json.RawMessage

@@ -37,3 +37,4 @@
 | [0021](0021-embed-receptor.md) | 內嵌 receptor 套件作為 mesh 節點 | 已採用 |
 | [0022](0022-list-query-and-resource-endpoints.md) | 列表查詢參數：沿用 django-ansible-base 的語意，關聯條件以 EXISTS 組成 | 已採用 |
 | [0023](0023-password-hashing-argon2id.md) | 密碼雜湊：argon2id，參數變強時於登入成功後重新雜湊 | 已採用 |
+| [0024](0024-authenticator-chain-session-csrf.md) | 驗證器鏈、PostgreSQL session 與以 Fetch Metadata 防 CSRF | 已採用 |

@@ -3,7 +3,9 @@ package identity
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -109,7 +111,13 @@ func (s *Service) DeleteUser(ctx context.Context, id int64) error {
 // 雜湊的參數與目前的不同時，以這次的密碼重新雜湊並寫回（ADR 0023）。
 // 不更新 last_login，由呼叫端（例如 session 登入）以 RecordLogin 決定。
 func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, error) {
-	row, err := s.q.GetUserPassword(ctx, username)
+	var row db.GetUserPasswordRow
+	err := pgx.ErrNoRows
+	// PostgreSQL 的 text 不接受 NUL 與不合法的 UTF-8，查詢會失敗；這種帳號一定不存在，
+	// 與不存在的帳號同樣處理，不讓任意輸入變成 500。
+	if validLookupName(username) {
+		row, err = s.q.GetUserPassword(ctx, username)
+	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return User{}, err
 	}
@@ -148,6 +156,11 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 		return User{}, ErrInvalidCredentials
 	}
 	return u, err
+}
+
+// validLookupName 回傳 name 是否能當作 PostgreSQL 的 text 參數（合法的 UTF-8、不含 NUL）。
+func validLookupName(name string) bool {
+	return utf8.ValidString(name) && !strings.ContainsRune(name, 0)
 }
 
 // rehash 以目前的參數重新雜湊密碼並寫回；失敗只記錄，不影響登入。

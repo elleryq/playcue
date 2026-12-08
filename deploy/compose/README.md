@@ -40,6 +40,8 @@ docker compose exec exec podman pull quay.io/ansible/awx-ee:latest
 
 本機以 docker 測試過。podman compose 應該也能使用，但沒有實際測試。
 
+ping 以外的 API 都需要驗證，可以用 Basic（`curl -u admin ...`）。這個範例以 HTTP 提供 API，而 session cookie 預設帶 `Secure`（ADR 0024），客戶端不會在 HTTP 連線送回。要以 session 登入（`/api/login/`）時，在 `playcue` 的環境變數加上 `PLAYCUE_SESSION_COOKIE_SECURE: "false"`。Basic 驗證不受影響。
+
 ## 執行 playbook
 
 v0.2 還沒有 job API，以 `internal/executor/receptor` 的整合測試把 playbook 送到執行節點。測試以 node ID `playcue` 加入 mesh，連到 `localhost:27199`，送到執行節點 `exec`：
