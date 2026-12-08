@@ -257,6 +257,9 @@ func TestAuthenticate(t *testing.T) {
 		{"nobody", "correct horse"},
 		{"external", ""},
 		{"external", "anything"},
+		// PostgreSQL 的 text 不接受的帳號也是帳密錯誤，不是資料庫錯誤。
+		{"ali\x00ce", "correct horse"},
+		{"\xff", "correct horse"},
 	} {
 		if _, err := s.Authenticate(ctx, tt.username, tt.pw); !errors.Is(err, identity.ErrInvalidCredentials) {
 			t.Errorf("Authenticate(%q, %q) err = %v, want ErrInvalidCredentials", tt.username, tt.pw, err)

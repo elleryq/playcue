@@ -6,8 +6,12 @@ VALUES (@key_hash, @user_id, now() + make_interval(secs => @age_seconds::bigint)
 RETURNING expires;
 
 -- name: GetSession :one
--- 只回傳還沒有過期的 session。
-SELECT user_id, expires FROM sessions WHERE key_hash = @key_hash AND expires > now();
+-- 只回傳還沒有過期的 session。stale 表示要延長：剩餘時間少於 refresh_below 秒，
+-- 或超過閒置逾時（逾時被調短）。以資料庫的時間判斷，與 expires 的基準相同。
+SELECT user_id, expires,
+    (expires < now() + make_interval(secs => @refresh_below_seconds::bigint)
+     OR expires > now() + make_interval(secs => @age_seconds::bigint))::boolean AS stale
+FROM sessions WHERE key_hash = @key_hash AND expires > now();
 
 -- name: TouchSession :one
 -- 延長閒置逾時；已經過期的 session 不延長。

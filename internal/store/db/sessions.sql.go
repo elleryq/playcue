@@ -68,19 +68,30 @@ func (q *Queries) DeleteUserSessions(ctx context.Context, userID int64) (int64, 
 }
 
 const getSession = `-- name: GetSession :one
-SELECT user_id, expires FROM sessions WHERE key_hash = $1 AND expires > now()
+SELECT user_id, expires,
+    (expires < now() + make_interval(secs => $1::bigint)
+     OR expires > now() + make_interval(secs => $2::bigint))::boolean AS stale
+FROM sessions WHERE key_hash = $3 AND expires > now()
 `
+
+type GetSessionParams struct {
+	RefreshBelowSeconds int64
+	AgeSeconds          int64
+	KeyHash             []byte
+}
 
 type GetSessionRow struct {
 	UserID  int64
 	Expires time.Time
+	Stale   bool
 }
 
-// 只回傳還沒有過期的 session。
-func (q *Queries) GetSession(ctx context.Context, keyHash []byte) (GetSessionRow, error) {
-	row := q.db.QueryRow(ctx, getSession, keyHash)
+// 只回傳還沒有過期的 session。stale 表示要延長：剩餘時間少於 refresh_below 秒，
+// 或超過閒置逾時（逾時被調短）。以資料庫的時間判斷，與 expires 的基準相同。
+func (q *Queries) GetSession(ctx context.Context, arg GetSessionParams) (GetSessionRow, error) {
+	row := q.db.QueryRow(ctx, getSession, arg.RefreshBelowSeconds, arg.AgeSeconds, arg.KeyHash)
 	var i GetSessionRow
-	err := row.Scan(&i.UserID, &i.Expires)
+	err := row.Scan(&i.UserID, &i.Expires, &i.Stale)
 	return i, err
 }
 

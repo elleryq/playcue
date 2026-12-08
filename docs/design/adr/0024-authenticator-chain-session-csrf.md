@@ -84,17 +84,20 @@ API 要支援數種憑證，之後還會增加（見 `docs/design/scope.md`「�
   - 屬性：`Path=/`、`HttpOnly`、`SameSite=Lax`、`Max-Age` 等於閒置逾時。
   - `Secure` 預設開啟，與 AWX 相同。啟動設定 `--session-cookie-secure=false` 可以關閉，給以 HTTP 測試的環境使用。Python 的 cookie jar 不會在 HTTP 連線送出 `Secure` 的 cookie。
 - **逾時**：
-  - 閒置逾時沿用 AWX 的執行期設定 `SESSION_COOKIE_AGE`（預設 1800 秒，最少 60 秒）。
+  - 閒置逾時沿用 AWX 的執行期設定 `SESSION_COOKIE_AGE`（預設 1800 秒，最少 60 秒）。上限沿用 AWX 的 3e10 秒，但 Go 的 `time.Duration` 最多約 292 年（約 9.2e9 秒），超過時以 292 年計算。
   - 以 session 驗證的請求會延長到期時間，並回傳 `Session-Timeout` header。
   - 為了避免每個請求都寫入資料庫，剩餘時間少於逾時減 60 秒時才延長，同時重送 cookie。因此實際的閒置逾時最多短 60 秒。
+  - 是否延長由資料庫以自己的時間判斷，與到期時間的基準相同，不受副本時鐘誤差影響。
+  - 延長在 CSRF 檢查之後：被拒絕的請求不延長 session。
 - **登入**：`POST /api/login/`（也接受 `/api/controller/login/`）。
   - 接受表單或 JSON 的 `username`、`password`、`next`。
   - 成功時：
     - 建立新的 session，舊 cookie 的 session 一併刪除。
     - 更新 `last_login`，記 info log。
     - 302 轉址到 `next`。`next` 只接受同站的路徑，否則轉到 `/api/`，與 Django 檢查 `next` 的目的相同。
-  - 失敗時回 401 `{"detail": "Invalid username/password."}`。AWX 回 HTML 表單，Playcue 沒有 UI，改回 JSON。
-- **登出**：`GET` 或 `POST /api/logout/`（也接受 `/api/controller/logout/`），刪除 session、讓 cookie 失效，轉址到 `next` 或 `/api/`。AWX 為了相容保留 GET，這裡相同；但瀏覽器以 `Sec-Fetch-Site` 標示為跨站的 GET 回 403，避免其他網站以連結或圖片強制登出。直接輸入網址與非瀏覽器的客戶端不受影響。
+  - 失敗時回 401 `{"detail": "Invalid username/password."}`，帶與 controller API 相同的 `WWW-Authenticate`。AWX 回 HTML 表單，Playcue 沒有 UI，改回 JSON。
+  - `GET` 回 405（AWX 回登入表單）。
+- **登出**：`GET` 或 `POST /api/logout/`（也接受 `/api/controller/logout/`），刪除 session、讓 cookie 失效，轉址到 `next` 或 `/api/`。AWX 為了相容保留 GET，這裡相同；但瀏覽器以 `Sec-Fetch-Site` 標示為跨站的 GET 回 403，避免其他網站以連結或圖片強制登出。直接輸入網址與非瀏覽器的客戶端不受影響。`HEAD` 是安全方法，不接受（405）。
 - **gateway API**：`login/`、`logout/`、`session/` 使用同一個 session，在 gateway API 的身分端點中提供。
 - **清除**：過期的 session 不能再用於驗證。資料列由 `worker` 角色定期刪除，因為定期維護屬於 worker（ADR 0008）。
 
@@ -110,16 +113,23 @@ API 要支援數種憑證，之後還會增加（見 `docs/design/scope.md`「�
 
 - 驗證器鏈的介面讓之後的 token、OAuth2、LDAP（以帳密登入時）只是多一個驗證器或登入方式，不需要改 API 層。
 - endpoint 預設需要驗證；新增匿名 endpoint 時要明確標示。API 根路徑在 controller API 與 gateway API 的身分端點中加入時，要標為匿名。
-- 以 session 驗證的每個請求多一次 session 查詢與一次使用者查詢；之後若成為瓶頸，再合併成一次查詢或加上短暫的快取。
+- 驗證會增加資料庫查詢，執行期設定目前沒有快取：
+  - 以 session 驗證的每個請求：讀取 `SESSION_COOKIE_AGE`、查詢 session、查詢使用者；需要延長時再多一次 UPDATE。
+  - 以 Basic 驗證的每個請求：讀取 `AUTH_BASIC_ENABLED`、查詢使用者，以及一次密碼雜湊。
+
+  之後若成為瓶頸，再合併查詢，或為設定與 session 加上短暫的快取。
 - `Origin` 與 `Host` 不一致的部署（例如反向代理改寫了 `Host`），session 的寫入請求會被拒絕。之後要提供信任來源的設定（相當於 AWX 的 `CSRF_TRUSTED_ORIGINS`）。
 - 尚未實作：
   - `SESSIONS_PER_USER`（同時登入數上限）。
   - 修改密碼時讓該使用者的 session 失效：`internal/auth` 提供刪除某個使用者所有 session 的方法，由修改密碼的 endpoint 呼叫。
   - AWX 登入時設定的 `userLoggedIn` cookie（給 UI 用）。
+  - gateway API 的 `login/`、`logout/`、`session/`：在 gateway API 的身分端點中提供。
 - 與 AWX 的差異：
   - 驗證順序（header 優先）。
   - CSRF 的做法（不發 token）。
-  - 登入失敗回 JSON。
+  - 登入失敗回 JSON 的 401，`GET` 登入回 405。
+  - 登出不接受 `HEAD`。
+  - `SESSION_COOKIE_AGE` 超過約 292 年時以 292 年計算。
   - cookie 名稱。
 
   這些在相容測試中若造成問題，再個別調整。

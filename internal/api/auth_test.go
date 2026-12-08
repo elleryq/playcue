@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/auth"
@@ -27,6 +29,7 @@ import (
 // /api/v2/secret/（GET、POST）與 /api/gateway/v1/secret/（GET）。
 type authEnv struct {
 	h        http.Handler
+	pool     *pgxpool.Pool
 	users    *identity.Service
 	settings *settings.Store
 	sessions *auth.Sessions
@@ -45,7 +48,7 @@ func newAuthEnv(t *testing.T) *authEnv {
 	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
-	e := &authEnv{log: &syncBuffer{}}
+	e := &authEnv{log: &syncBuffer{}, pool: pool}
 	logger := slog.New(slog.NewTextHandler(e.log, nil))
 	e.settings = settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
@@ -192,6 +195,9 @@ func TestBasic(t *testing.T) {
 		{"spaces", "Authorization: Basic a b", "Invalid basic header. Credentials string should not contain spaces. To establish a login session, visit /api/login/."},
 		{"not base64", "Authorization: Basic !!!", "Invalid basic header. Credentials not correctly base64 encoded. To establish a login session, visit /api/login/."},
 		{"no colon", "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("alice")), "Invalid basic header. Credentials not correctly base64 encoded. To establish a login session, visit /api/login/."},
+		// PostgreSQL 的 text 不接受的帳號是帳密錯誤，不是 500。
+		{"NUL in username", basic("ali\x00ce", "s3cret"), invalid},
+		{"invalid UTF-8 username", basic("\xff", "s3cret"), invalid},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -255,9 +261,10 @@ func TestLogin(t *testing.T) {
 	}
 
 	// JSON 也可以登入；/api/controller/login/ 也可以使用。再次登入時換新的 session，舊的失效。
+	// JSON 沒有 next 時與表單相同，改用 query string 的 next。
 	body, _ := json.Marshal(map[string]string{"username": "alice", "password": "s3cret"})
-	rec = e.request(t, http.MethodPost, "/api/controller/login/", "application/json", string(body), cookie)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/api/" {
+	rec = e.request(t, http.MethodPost, "/api/controller/login/?next=/api/controller/", "application/json", string(body), cookie)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/api/controller/" {
 		t.Fatalf("JSON login: %d %q %s", rec.Code, rec.Header().Get("Location"), rec.Body)
 	}
 	if sessionCookie(t, rec).Value == c.Value {
@@ -274,6 +281,20 @@ func TestLoginFailure(t *testing.T) {
 	rec := e.request(t, http.MethodPost, "/api/login/", form, url.Values{"username": {"alice"}, "password": {"wrong"}}.Encode())
 	if rec.Code != http.StatusUnauthorized || detail(t, rec) != "Invalid username/password." {
 		t.Errorf("wrong password: %d %s", rec.Code, rec.Body)
+	}
+	// 401 帶 WWW-Authenticate，與 controller API 相同。
+	if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer realm=api" {
+		t.Errorf("WWW-Authenticate = %q", got)
+	}
+	// PostgreSQL 的 text 不接受的帳號（表單與 JSON）也是 401，不是 500。
+	for _, body := range []struct{ contentType, body string }{
+		{form, "username=ali%00ce&password=s3cret"},
+		{form, "username=%FF&password=s3cret"},
+		{"application/json", `{"username": "ali\u0000ce", "password": "s3cret"}`},
+	} {
+		if rec := e.request(t, http.MethodPost, "/api/login/", body.contentType, body.body); rec.Code != http.StatusUnauthorized {
+			t.Errorf("login %s: %d %s", body.body, rec.Code, rec.Body)
+		}
 	}
 	if len(rec.Result().Cookies()) != 0 {
 		t.Errorf("failed login sets cookies %v", rec.Result().Cookies())
@@ -391,9 +412,78 @@ func TestLogout(t *testing.T) {
 	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie); rec.Code != http.StatusOK {
 		t.Errorf("session invalid after rejected logout: %d", rec.Code)
 	}
+	// HEAD 是安全方法，不接受登出。
+	if rec := e.request(t, http.MethodHead, "/api/logout/", "", "", cookie); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST" {
+		t.Errorf("HEAD logout: %d Allow %q", rec.Code, rec.Header().Get("Allow"))
+	}
 	// 直接輸入網址（Sec-Fetch-Site: none）可以登出。
 	if rec := e.request(t, http.MethodGet, "/api/logout/", "", "", cookie, "Sec-Fetch-Site: none"); rec.Code != http.StatusFound {
 		t.Errorf("direct navigation logout: %d", rec.Code)
+	}
+}
+
+// expireSoon 把所有 session 的到期時間改為 10 分鐘後（少於逾時減 1 分鐘，下次使用時要延長）。
+func (e *authEnv) expireSoon(t *testing.T) {
+	t.Helper()
+	if _, err := e.pool.Exec(t.Context(), `UPDATE sessions SET expires = now() + interval '10 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *authEnv) expires(t *testing.T) string {
+	t.Helper()
+	var s string
+	if err := e.pool.QueryRow(t.Context(), `SELECT expires::text FROM sessions`).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// 延長 session 時重送 cookie；不需要延長時不送。被 CSRF 拒絕的請求不延長。
+func TestSessionRefresh(t *testing.T) {
+	e := newAuthEnv(t)
+	cookie := e.login(t)
+	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie); rec.Code != http.StatusOK || len(rec.Header().Values("Set-Cookie")) != 0 {
+		t.Errorf("fresh session: %d Set-Cookie %v", rec.Code, rec.Header().Values("Set-Cookie"))
+	}
+
+	e.expireSoon(t)
+	before := e.expires(t)
+	rec := e.request(t, http.MethodPost, "/api/v2/secret/", "", "", cookie, "Sec-Fetch-Site: cross-site")
+	if rec.Code != http.StatusForbidden || len(rec.Header().Values("Set-Cookie")) != 0 {
+		t.Errorf("cross-site POST: %d Set-Cookie %v", rec.Code, rec.Header().Values("Set-Cookie"))
+	}
+	if after := e.expires(t); after != before {
+		t.Errorf("rejected request extended the session: %s -> %s", before, after)
+	}
+
+	rec = e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if c := sessionCookie(t, rec); c.MaxAge != 1800 || "Cookie: "+c.Name+"="+c.Value != cookie {
+		t.Errorf("refreshed cookie = %+v", c)
+	}
+	if e.expires(t) == before {
+		t.Error("session was not extended")
+	}
+}
+
+// 登出與再次登入時，withAuth 為舊 session 重送的 cookie 不留在回應中。
+func TestSingleSetCookie(t *testing.T) {
+	e := newAuthEnv(t)
+	cookie := e.login(t)
+	e.expireSoon(t)
+	rec := e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded",
+		url.Values{"username": {"alice"}, "password": {"s3cret"}}.Encode(), cookie)
+	if got := rec.Header().Values("Set-Cookie"); rec.Code != http.StatusFound || len(got) != 1 {
+		t.Fatalf("login: %d Set-Cookie %v", rec.Code, got)
+	}
+	cookie = "Cookie: " + auth.CookieName + "=" + sessionCookie(t, rec).Value
+	e.expireSoon(t)
+	rec = e.request(t, http.MethodPost, "/api/logout/", "", "", cookie)
+	if got := rec.Header().Values("Set-Cookie"); rec.Code != http.StatusFound || len(got) != 1 || sessionCookie(t, rec).MaxAge >= 0 {
+		t.Errorf("logout: %d Set-Cookie %v", rec.Code, got)
 	}
 }
 

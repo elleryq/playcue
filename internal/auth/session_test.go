@@ -3,9 +3,11 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,6 +43,15 @@ func newUser(t *testing.T, users *identity.Service, name string) identity.User {
 	return u
 }
 
+// get 依 SessionAuth 的順序查詢並延長 session。
+func (s *Sessions) get(ctx context.Context, token string, age time.Duration) (int64, *Session, error) {
+	id, sess, err := s.lookup(ctx, token, age)
+	if err == nil {
+		err = s.refresh(ctx, sess)
+	}
+	return id, sess, err
+}
+
 func TestSessionLifecycle(t *testing.T) {
 	ctx := t.Context()
 	pool, users := newDB(t)
@@ -65,22 +76,26 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 
 	// 剛建立的 session 不需要延長。
-	id, got, err := s.lookup(ctx, sess.Token, age)
+	id, got, err := s.get(ctx, sess.Token, age)
 	if err != nil || id != u.ID || got.Refreshed {
 		t.Fatalf("lookup = %d, %+v, %v", id, got, err)
 	}
 
-	// 剩餘時間少於逾時減 refreshMargin 時延長。
+	// 剩餘時間少於逾時減 refreshMargin 時延長；lookup 本身不寫入。
 	if _, err := pool.Exec(ctx, `UPDATE sessions SET expires = now() + interval '10 minutes'`); err != nil {
 		t.Fatal(err)
 	}
 	_, got, err = s.lookup(ctx, sess.Token, age)
+	if err != nil || !got.stale || got.Refreshed || time.Until(got.Expires) > 10*time.Minute {
+		t.Fatalf("lookup of idle session = %+v, %v", got, err)
+	}
+	_, got, err = s.get(ctx, sess.Token, age)
 	if err != nil || !got.Refreshed || time.Until(got.Expires) <= age-time.Minute {
 		t.Fatalf("lookup after idle = %+v, %v", got, err)
 	}
 
 	// 逾時被調短時，到期時間跟著縮短。
-	_, got, err = s.lookup(ctx, sess.Token, 5*time.Minute)
+	_, got, err = s.get(ctx, sess.Token, 5*time.Minute)
 	if err != nil || !got.Refreshed || time.Until(got.Expires) > 5*time.Minute {
 		t.Fatalf("lookup with shorter age = %+v, %v", got, err)
 	}
@@ -89,7 +104,7 @@ func TestSessionLifecycle(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE sessions SET expires = now() - interval '1 second'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.lookup(ctx, sess.Token, age); !errors.Is(err, errNoSession) {
+	if _, _, err := s.get(ctx, sess.Token, age); !errors.Is(err, errNoSession) {
 		t.Errorf("expired lookup err = %v", err)
 	}
 	if n, err := s.DeleteExpired(ctx); err != nil || n != 1 {
@@ -98,7 +113,7 @@ func TestSessionLifecycle(t *testing.T) {
 
 	// 格式不正確或不存在的 token。
 	for _, token := range []string{"", "short", sess.Token[:len(sess.Token)-1] + "!", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {
-		if _, _, err := s.lookup(ctx, token, age); !errors.Is(err, errNoSession) {
+		if _, _, err := s.get(ctx, token, age); !errors.Is(err, errNoSession) {
 			t.Errorf("lookup(%q) err = %v", token, err)
 		}
 		if err := s.Delete(ctx, token); err != nil {
@@ -121,58 +136,80 @@ func TestDeleteSessions(t *testing.T) {
 	if err := s.Delete(ctx, a1.Token); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.lookup(ctx, a1.Token, time.Hour); !errors.Is(err, errNoSession) {
+	if _, _, err := s.get(ctx, a1.Token, time.Hour); !errors.Is(err, errNoSession) {
 		t.Errorf("deleted session err = %v", err)
 	}
 	if n, err := s.DeleteUser(ctx, alice.ID); err != nil || n != 1 {
 		t.Errorf("DeleteUser = %d, %v", n, err)
 	}
-	if _, _, err := s.lookup(ctx, a2.Token, time.Hour); !errors.Is(err, errNoSession) {
+	if _, _, err := s.get(ctx, a2.Token, time.Hour); !errors.Is(err, errNoSession) {
 		t.Errorf("session of alice still valid: %v", err)
 	}
-	if _, _, err := s.lookup(ctx, b1.Token, time.Hour); err != nil {
+	if _, _, err := s.get(ctx, b1.Token, time.Hour); err != nil {
 		t.Errorf("session of bob: %v", err)
 	}
 }
 
-func TestRunCleanup(t *testing.T) {
-	ctx := t.Context()
-	pool, users := newDB(t)
+// 刪除本身由 TestSessionLifecycle 的 DeleteExpired 測試；這裡只確認取消後會結束。
+func TestRunCleanupStops(t *testing.T) {
+	pool, _ := newDB(t)
 	s := NewSessions(pool, false)
-	u := newUser(t, users, "alice")
-	if _, err := s.Create(ctx, u.ID, time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, `UPDATE sessions SET expires = now() - interval '1 second'`); err != nil {
-		t.Fatal(err)
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		s.RunCleanup(runCtx, time.Hour, slog.New(slog.DiscardHandler))
+		s.RunCleanup(ctx, time.Hour, slog.New(slog.DiscardHandler))
 		close(done)
 	}()
-	// 第一輪在啟動時立即執行。
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var n int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM sessions`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		if n == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("expired session was not deleted")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunCleanup did not stop after cancel")
+	}
+}
+
+func TestAgeFromSeconds(t *testing.T) {
+	if got := ageFromSeconds(1800); got != 30*time.Minute {
+		t.Errorf("ageFromSeconds(1800) = %v", got)
+	}
+	// SESSION_COOKIE_AGE 的上限（3e10 秒）超過 time.Duration 的範圍，不可溢位成負數。
+	for _, secs := range []int64{maxAgeSeconds, maxAgeSeconds + 1, 30_000_000_000} {
+		if got := ageFromSeconds(secs); got <= 0 || got != time.Duration(maxAgeSeconds)*time.Second {
+			t.Errorf("ageFromSeconds(%d) = %v", secs, got)
+		}
+	}
+}
+
+// 最大的閒置逾時也能建立、使用 session。
+func TestMaxAgeSession(t *testing.T) {
+	ctx := t.Context()
+	pool, users := newDB(t)
+	s := NewSessions(pool, false)
+	u := newUser(t, users, "alice")
+	age := ageFromSeconds(30_000_000_000)
+	sess, err := s.Create(ctx, u.ID, age)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(sess.Expires) < 200*365*24*time.Hour {
+		t.Errorf("Expires = %v", sess.Expires)
+	}
+	if c := s.Cookie(sess); c.MaxAge <= 0 {
+		t.Errorf("cookie MaxAge = %d", c.MaxAge)
+	}
+	if _, got, err := s.get(ctx, sess.Token, age); err != nil || got.Refreshed {
+		t.Errorf("get = %+v, %v", got, err)
+	}
+}
+
+func TestSessionRedactsToken(t *testing.T) {
+	sess := &Session{Token: "secret-token", Age: time.Minute}
+	var buf strings.Builder
+	slog.New(slog.NewTextHandler(&buf, nil)).Info("x", "session", sess, "identity", &Identity{Session: sess})
+	for _, out := range []string{fmt.Sprint(sess), fmt.Sprintf("%+v", sess), fmt.Sprintf("%#v", sess), fmt.Sprintf("%+v", Identity{Session: sess}), buf.String()} {
+		if strings.Contains(out, "secret-token") {
+			t.Errorf("token in output: %s", out)
+		}
 	}
 }
 

@@ -59,6 +59,8 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 			h.logger.WarnContext(ctx, "authentication failed",
 				"method", "login", "username", in.Username, "remote_addr", r.RemoteAddr)
 		}
+		// 401 要帶 WWW-Authenticate（RFC 9110）；login 不是 endpoint，自行設定。
+		w.Header().Set("WWW-Authenticate", challengeFor(r.URL.Path).Header)
 		render.JSON(w, http.StatusUnauthorized, render.Detail{Detail: auth.ErrInvalidCredentials.Detail})
 		return
 	}
@@ -87,15 +89,18 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logger.InfoContext(ctx, "user logged in", "username", u.Username, "user_id", u.ID, "remote_addr", r.RemoteAddr)
 
+	// withAuth 可能已經為舊的 session 重送 cookie，只留下新的。
+	w.Header().Del("Set-Cookie")
 	http.SetCookie(w, h.sessions.Cookie(sess))
 	w.Header().Set("X-API-Session-Cookie-Name", auth.CookieName)
 	http.Redirect(w, r, safeNext(in.Next), http.StatusFound)
 }
 
 // logout 刪除 session 並讓 cookie 失效，再轉址到 next。與 AWX 相同接受 GET 與 POST。
+// HEAD 是安全方法，不應改變狀態，因此不接受。
 func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
-	case http.MethodGet, http.MethodHead:
+	case http.MethodGet:
 		// CrossOriginProtection 不檢查 GET。登出會改變狀態，瀏覽器標示為跨站的
 		// GET（例如其他網站的連結或圖片）不接受，避免被拿來強制登出。
 		if crossSite(r) {
@@ -122,6 +127,8 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	if id := auth.FromContext(ctx).Identity; id != nil && id.Method == auth.MethodSession {
 		h.logger.InfoContext(ctx, "user logged out", "username", id.User.Username, "user_id", id.User.ID)
 	}
+	// withAuth 可能已經為這個 session 重送延長的 cookie，只留下清除的 cookie。
+	w.Header().Del("Set-Cookie")
 	http.SetCookie(w, h.sessions.ClearCookie())
 	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusFound) //nolint:gosec // safeNext 只接受同站的路徑
 }
@@ -151,12 +158,13 @@ func parseLogin(w http.ResponseWriter, r *http.Request) (loginInput, error) {
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			return in, errors.New("JSON parse error")
 		}
-		return in, nil
+	} else {
+		if err := r.ParseForm(); err != nil {
+			return in, errors.New("form parse error")
+		}
+		in.Username, in.Password, in.Next = r.PostForm.Get("username"), r.PostForm.Get("password"), r.PostForm.Get("next")
 	}
-	if err := r.ParseForm(); err != nil {
-		return in, errors.New("form parse error")
-	}
-	in.Username, in.Password, in.Next = r.PostForm.Get("username"), r.PostForm.Get("password"), r.PostForm.Get("next")
+	// 內容沒有 next 時，兩種格式都改用 query string 的 next（與 Django 的 LoginView 相同）。
 	if in.Next == "" {
 		in.Next = r.URL.Query().Get("next")
 	}

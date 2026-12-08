@@ -44,6 +44,8 @@ const (
 	msgCSRFFailed = "CSRF Failed: Cross-origin request rejected."
 )
 
+// 以下的錯誤是共用的值（指標，讓 errors.Is 可以比較），所有請求都會用到，不可修改其欄位。
+
 // ErrNotAuthenticated 是沒有憑證時的錯誤（401），給需要驗證的 endpoint 使用。
 var ErrNotAuthenticated = &Error{Status: http.StatusUnauthorized, Detail: msgNotProvided}
 

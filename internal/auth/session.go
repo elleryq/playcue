@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"time"
 
@@ -30,12 +32,29 @@ const tokenLen = 32
 var tokenEncoding = base64.RawURLEncoding
 
 // Session 是一個登入 session。
+//
+// Token 是登入憑證：String 與 LogValue 都不輸出它，避免 Identity 被記錄時寫進 log。
 type Session struct {
 	Token   string // cookie 的值；資料庫只存它的 SHA-256
 	Expires time.Time
 	Age     time.Duration // 閒置逾時（SESSION_COOKIE_AGE）
 	// Refreshed 表示這次延長了到期時間，回應要重送 cookie。
 	Refreshed bool
+
+	stale bool // lookup 判斷需要延長，由 refresh 處理
+}
+
+// String 實作 fmt.Stringer，不含 token。
+func (s *Session) String() string {
+	return fmt.Sprintf("Session{Expires:%s Age:%s Refreshed:%t}", s.Expires.Format(time.RFC3339), s.Age, s.Refreshed)
+}
+
+// GoString 實作 fmt.GoStringer（%#v），不含 token。
+func (s *Session) GoString() string { return s.String() }
+
+// LogValue 實作 slog.LogValuer，不含 token。
+func (s *Session) LogValue() slog.Value {
+	return slog.GroupValue(slog.Time("expires", s.Expires), slog.Duration("age", s.Age), slog.Bool("refreshed", s.Refreshed))
 }
 
 // Sessions 存取存在 PostgreSQL 的 session。可以同時在多個 goroutine 中使用。
@@ -55,7 +74,15 @@ func Age(ctx context.Context, s *settings.Store) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	return time.Duration(secs) * time.Second, nil
+	return ageFromSeconds(secs), nil
+}
+
+// maxAgeSeconds 是 time.Duration 能表示的最大秒數（約 292 年）。
+// SESSION_COOKIE_AGE 的上限沿用 AWX 的 3e10 秒，超過這個值時以此為準，避免溢位。
+const maxAgeSeconds = math.MaxInt64 / int64(time.Second)
+
+func ageFromSeconds(secs int64) time.Duration {
+	return time.Duration(min(secs, maxAgeSeconds)) * time.Second
 }
 
 // Create 為使用者建立新的 session。
@@ -77,33 +104,40 @@ func (s *Sessions) Create(ctx context.Context, userID int64, age time.Duration) 
 // errNoSession 表示 token 不是有效的 session（不存在、已過期或格式不正確）。
 var errNoSession = errors.New("no valid session")
 
-// lookup 回傳 token 對應的使用者與 session；需要時延長到期時間。
-// 閒置逾時被調短時，到期時間也跟著縮短。
+// lookup 回傳 token 對應的使用者與 session，不寫入資料庫。是否需要延長由資料庫依
+// 自己的時間判斷，記在 session 中，由 refresh 延長。
 func (s *Sessions) lookup(ctx context.Context, token string, age time.Duration) (int64, *Session, error) {
 	if !validToken(token) {
 		return 0, nil, errNoSession
 	}
-	hash := keyHash(token)
-	row, err := s.q.GetSession(ctx, hash)
+	ageSecs := int64(age / time.Second)
+	row, err := s.q.GetSession(ctx, db.GetSessionParams{
+		KeyHash: keyHash(token), AgeSeconds: ageSecs, RefreshBelowSeconds: ageSecs - int64(refreshMargin/time.Second),
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil, errNoSession
 	}
 	if err != nil {
 		return 0, nil, err
 	}
-	sess := &Session{Token: token, Expires: row.Expires, Age: age}
-	if remaining := time.Until(row.Expires); remaining < age-refreshMargin || remaining > age {
-		expires, err := s.q.TouchSession(ctx, db.TouchSessionParams{KeyHash: hash, AgeSeconds: int64(age / time.Second)})
-		if errors.Is(err, pgx.ErrNoRows) {
-			// 查詢之後剛好過期或被刪除。
-			return 0, nil, errNoSession
-		}
-		if err != nil {
-			return 0, nil, err
-		}
-		sess.Expires, sess.Refreshed = expires, true
+	return row.UserID, &Session{Token: token, Expires: row.Expires, Age: age, stale: row.Stale}, nil
+}
+
+// refresh 在 lookup 判斷需要時延長到期時間：剩餘時間少於閒置逾時減 refreshMargin，
+// 或閒置逾時被調短而超過逾時。session 在這之間過期或被刪除時回傳 errNoSession。
+func (s *Sessions) refresh(ctx context.Context, sess *Session) error {
+	if !sess.stale {
+		return nil
 	}
-	return row.UserID, sess, nil
+	expires, err := s.q.TouchSession(ctx, db.TouchSessionParams{KeyHash: keyHash(sess.Token), AgeSeconds: int64(sess.Age / time.Second)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errNoSession
+	}
+	if err != nil {
+		return err
+	}
+	sess.Expires, sess.Refreshed, sess.stale = expires, true, false
+	return nil
 }
 
 // Delete 刪除 token 對應的 session；不存在時不視為錯誤。
@@ -211,8 +245,16 @@ func (a *SessionAuth) Authenticate(r *http.Request) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
+	// CSRF 在延長之前檢查：被拒絕的請求不延長 session。
 	if err := a.CSRF.Check(r); err != nil {
 		return nil, ErrCSRF
+	}
+	err = a.Sessions.refresh(ctx, sess)
+	if errors.Is(err, errNoSession) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &Identity{User: u, Method: MethodSession, Session: sess}, nil
 }
