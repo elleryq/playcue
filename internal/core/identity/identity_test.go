@@ -1,11 +1,13 @@
 package identity_test
 
 import (
+	"bytes"
 	"errors"
 	"log/slog"
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -469,4 +471,181 @@ func TestConstraintErrorIsNotShared(t *testing.T) {
 	ve.AddField("username", "extra")
 	_, err = s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
 	wantFieldError(t, err, "username", "A user with that username already exists.")
+}
+
+// actor 不是存在的使用者（例如操作期間被刪除）時回傳 ErrUnknownActor，不是資料庫錯誤。
+func TestUnknownActor(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	alice, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, err := s.CreateOrganization(ctx, nil, identity.Organization{Name: "Default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	team, err := s.CreateTeam(ctx, nil, identity.Team{Name: "ops", OrganizationID: org.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ghost := new(int64(999))
+	calls := map[string]func() error{
+		"CreateUser": func() error {
+			_, err := s.CreateUser(ctx, ghost, identity.User{Username: "bob"}, "pw")
+			return err
+		},
+		"UpdateUser":  func() error { _, err := s.UpdateUser(ctx, ghost, alice); return err },
+		"SetPassword": func() error { return s.SetPassword(ctx, ghost, alice.ID, "new") },
+		"CreateOrganization": func() error {
+			_, err := s.CreateOrganization(ctx, ghost, identity.Organization{Name: "Acme"})
+			return err
+		},
+		"UpdateOrganization": func() error { _, err := s.UpdateOrganization(ctx, ghost, org); return err },
+		"CreateTeam": func() error {
+			_, err := s.CreateTeam(ctx, ghost, identity.Team{Name: "dev", OrganizationID: org.ID})
+			return err
+		},
+		"UpdateTeam": func() error { _, err := s.UpdateTeam(ctx, ghost, team); return err },
+	}
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, identity.ErrUnknownActor) {
+			t.Errorf("%s err = %v, want ErrUnknownActor", name, err)
+		}
+	}
+}
+
+// 格式錯誤的雜湊只記一次 log；換成另一個格式錯誤的值時再記一次。
+func TestMalformedHashLoggedOnce(t *testing.T) {
+	ctx := t.Context()
+	pool := newDB(t)
+	var buf bytes.Buffer
+	s := identity.New(pool, password.New(fast, 0), slog.New(slog.NewTextHandler(&buf, nil)))
+	if _, err := s.CreateUser(ctx, nil, identity.User{Username: "broken"}, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	logs := func() int { return strings.Count(buf.String(), "stored password hash is malformed") }
+
+	queryString(t, pool, "UPDATE users SET password = 'garbage' WHERE username = 'broken' RETURNING username")
+	for range 3 {
+		if _, err := s.Authenticate(ctx, "broken", "pw"); !errors.Is(err, identity.ErrInvalidCredentials) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if n := logs(); n != 1 {
+		t.Errorf("logged %d times, want 1", n)
+	}
+
+	queryString(t, pool, "UPDATE users SET password = 'other garbage' WHERE username = 'broken' RETURNING username")
+	for range 2 {
+		_, _ = s.Authenticate(ctx, "broken", "pw")
+	}
+	if n := logs(); n != 2 {
+		t.Errorf("logged %d times after the hash changed, want 2", n)
+	}
+	if strings.Contains(buf.String(), "garbage") {
+		t.Error("log contains the stored hash")
+	}
+}
+
+// 同時建立同名的使用者與團隊時，只有一個成功，其他都是驗證錯誤。
+func TestConcurrentCreate(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	org, err := s.CreateOrganization(ctx, nil, identity.Organization{Name: "Default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	run := func(name string, create func() error) {
+		t.Helper()
+		var (
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			errs []error
+		)
+		for range n {
+			wg.Go(func() {
+				err := create()
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			})
+		}
+		wg.Wait()
+		ok := 0
+		for _, err := range errs {
+			if err == nil {
+				ok++
+			} else if _, isVE := errors.AsType[*core.ValidationError](err); !isVE {
+				t.Errorf("%s: err = %v, want *core.ValidationError", name, err)
+			}
+		}
+		if ok != 1 {
+			t.Errorf("%s: %d succeeded, want 1", name, ok)
+		}
+	}
+	run("user", func() error {
+		_, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "pw")
+		return err
+	})
+	run("team", func() error {
+		_, err := s.CreateTeam(ctx, nil, identity.Team{Name: "ops", OrganizationID: org.ID})
+		return err
+	})
+}
+
+// 並行登入同時觸發重新雜湊時，所有登入都成功，最後的雜湊是新參數且可以驗證。
+func TestConcurrentAuthenticateRehash(t *testing.T) {
+	ctx := t.Context()
+	old, pool := newService(t)
+	u, err := old.CreateUser(ctx, nil, identity.User{Username: "alice"}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stronger := fast
+	stronger.Time = 2
+	var buf syncBuffer
+	s := identity.New(pool, password.New(stronger, 0), slog.New(slog.NewTextHandler(&buf, nil)))
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
+				t.Errorf("Authenticate: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+
+	after := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID)
+	if !strings.Contains(after, "$m=64,t=2,p=1$") {
+		t.Errorf("password = %q, want rehashed with t=2", after)
+	}
+	if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
+		t.Errorf("Authenticate after concurrent rehash: %v", err)
+	}
+	// 以舊雜湊為條件寫回，只有一個請求真的寫入。
+	if n := strings.Count(buf.String(), "rehashed password"); n != 1 {
+		t.Errorf("rehashed %d times, want 1", n)
+	}
+}
+
+// syncBuffer 是可以同時寫入的 bytes.Buffer，給並行測試的 log 使用。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

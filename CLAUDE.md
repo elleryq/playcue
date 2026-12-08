@@ -84,9 +84,9 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `/api/` 下沒有對應的路徑時回 JSON 的 404（`The requested resource could not be found.`），與 AWX 相同。
   - 回應的欄位名稱與順序以 AWX 為準，用 struct 定義欄位順序。
 - `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。
-  - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
+  - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統；actor 不是存在的使用者時回傳 `ErrUnknownActor`（以 `actorConstraints` 列出的外鍵名稱判斷，新增有 `created_by_id`／`modified_by_id` 的資料表時要更新，`TestActorConstraints` 會從資料庫核對）。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
   - 使用者的密碼雜湊不在 `User` 中，只能以 `SetPassword`、`Authenticate` 存取；空字串表示沒有本地密碼（資料庫為 NULL）。`Authenticate` 對不存在的帳號也做一次雜湊（避免時間差），參數比目前弱時重新雜湊（只看較弱，避免升級期間新舊版本來回改寫），不更新 `last_login`（由呼叫端以 `RecordLogin` 決定）。
-  - `identity/password/`：argon2id、PHC 字串（ADR 0023），以 semaphore 限制同時進行的雜湊數。
+  - `identity/password/`：argon2id、PHC 字串（ADR 0023）。semaphore 以記憶體加權（總量為同時計算數 × 目前參數的記憶體），`Verify` 依字串中的參數計算時也不會超過；`DefaultParams()` 是函式，不可修改；`New` 與解析雜湊共用參數範圍，參數超出範圍時 `New` 會 panic。
   - 組織與團隊的成員關係不在 identity，由 RBAC 的角色指派表示。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
