@@ -94,14 +94,14 @@ API 要支援數種憑證，之後還會增加（見 `docs/design/scope.md`「�
     - 更新 `last_login`，記 info log。
     - 302 轉址到 `next`。`next` 只接受同站的路徑，否則轉到 `/api/`，與 Django 檢查 `next` 的目的相同。
   - 失敗時回 401 `{"detail": "Invalid username/password."}`。AWX 回 HTML 表單，Playcue 沒有 UI，改回 JSON。
-- **登出**：`GET` 或 `POST /api/logout/`（也接受 `/api/controller/logout/`），刪除 session、讓 cookie 失效，轉址到 `next` 或 `/api/`。AWX 為了相容保留 GET，這裡相同。
+- **登出**：`GET` 或 `POST /api/logout/`（也接受 `/api/controller/logout/`），刪除 session、讓 cookie 失效，轉址到 `next` 或 `/api/`。AWX 為了相容保留 GET，這裡相同；但瀏覽器以 `Sec-Fetch-Site` 標示為跨站的 GET 回 403，避免其他網站以連結或圖片強制登出。直接輸入網址與非瀏覽器的客戶端不受影響。
 - **gateway API**：`login/`、`logout/`、`session/` 使用同一個 session，在 gateway API 的身分端點中提供。
 - **清除**：過期的 session 不能再用於驗證。資料列由 `worker` 角色定期刪除，因為定期維護屬於 worker（ADR 0008）。
 
 ### CSRF
 
 - **做法**：採用選項 A，`http.CrossOriginProtection`。
-  - 只檢查以 session 驗證的請求，以及登入、登出的 POST。Basic 與 token 不檢查，與 AWX 相同。
+  - 只檢查以 session 驗證的請求，以及登入、登出的 POST（GET 登出另外拒絕跨站的請求，見上文）。Basic 與 token 不檢查，與 AWX 相同。
   - GET、HEAD、OPTIONS 不檢查。
   - 失敗時回 403，`detail` 以 DRF 的 `CSRF Failed: ` 開頭。
 - **與 awxkit 的相容**：Playcue 不發 `csrftoken` cookie。awxkit 送出的 `X-CSRFToken` 是空值，不影響結果。非瀏覽器的客戶端不帶 `Sec-Fetch-Site` 與 `Origin`，會被放行。

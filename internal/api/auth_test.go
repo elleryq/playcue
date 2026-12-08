@@ -377,13 +377,23 @@ func TestLogout(t *testing.T) {
 			}
 		})
 	}
-	// 跨站的 POST 登出被拒絕，session 仍有效。
+	// 跨站的登出（POST，以及瀏覽器標示為跨站的 GET）被拒絕，session 仍有效。
 	cookie := e.login(t)
-	if rec := e.request(t, http.MethodPost, "/api/logout/", "", "", cookie, "Sec-Fetch-Site: cross-site"); rec.Code != http.StatusForbidden {
-		t.Errorf("cross-site logout: %d", rec.Code)
+	for _, tt := range []struct{ method, site string }{
+		{http.MethodPost, "cross-site"},
+		{http.MethodGet, "cross-site"},
+		{http.MethodGet, "same-site"},
+	} {
+		if rec := e.request(t, tt.method, "/api/logout/", "", "", cookie, "Sec-Fetch-Site: "+tt.site); rec.Code != http.StatusForbidden {
+			t.Errorf("%s logout from %s: %d", tt.method, tt.site, rec.Code)
+		}
 	}
 	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie); rec.Code != http.StatusOK {
 		t.Errorf("session invalid after rejected logout: %d", rec.Code)
+	}
+	// 直接輸入網址（Sec-Fetch-Site: none）可以登出。
+	if rec := e.request(t, http.MethodGet, "/api/logout/", "", "", cookie, "Sec-Fetch-Site: none"); rec.Code != http.StatusFound {
+		t.Errorf("direct navigation logout: %d", rec.Code)
 	}
 }
 

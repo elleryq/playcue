@@ -96,6 +96,12 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
+		// CrossOriginProtection 不檢查 GET。登出會改變狀態，瀏覽器標示為跨站的
+		// GET（例如其他網站的連結或圖片）不接受，避免被拿來強制登出。
+		if crossSite(r) {
+			render.Forbidden(w, auth.ErrCSRF.Detail)
+			return
+		}
 	case http.MethodPost:
 		if h.csrf.Check(r) != nil {
 			render.Forbidden(w, auth.ErrCSRF.Detail)
@@ -118,6 +124,16 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, h.sessions.ClearCookie())
 	http.Redirect(w, r, safeNext(r.URL.Query().Get("next")), http.StatusFound) //nolint:gosec // safeNext 只接受同站的路徑
+}
+
+// crossSite 回傳瀏覽器是否把請求標示為來自其他來源（Sec-Fetch-Site）。
+// 直接輸入網址（none）與非瀏覽器的客戶端（沒有這個 header）不算。
+func crossSite(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+		return false
+	}
+	return true
 }
 
 type loginInput struct {
