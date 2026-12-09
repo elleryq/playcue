@@ -8,6 +8,7 @@ import (
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 )
 
@@ -22,8 +23,8 @@ type Resource[T any] struct {
 	Path string
 	// Schema 是可以篩選與排序的欄位；Schema.Type 是物件的 type。
 	Schema *query.Schema
-	// Fields 是 OPTIONS 的 actions 所列的欄位；nil 表示不輸出 actions。
-	Fields map[string]render.FieldInfo
+	// Fields 是 OPTIONS 的 actions 所列的欄位，依 serializer 的欄位順序；nil 表示不輸出 actions。
+	Fields []render.Field
 
 	// List 回傳符合查詢的一頁資料（limit 小於 0 表示不限制），Count 回傳符合的筆數。
 	// 詳細頁、named URL 與關聯子端點都透過這兩個函式查詢。
@@ -45,6 +46,12 @@ type Resource[T any] struct {
 	// Delete 刪除物件；nil 表示不提供 DELETE。
 	Delete func(ctx context.Context, item T) error
 
+	// CanCreate 與 CanUpdate 決定 OPTIONS 是否列出 POST（列表）與 PUT（詳細頁）的
+	// actions，只在 API.SimpleMetadata 時使用（DRF 的 SimpleMetadata 依權限決定）；
+	// nil 表示有權限。實際的權限檢查在 Create／Update 中。
+	CanCreate func(ctx context.Context) (bool, error)
+	CanUpdate func(ctx context.Context, item T) (bool, error)
+
 	// NamedURL 是 named URL 的格式：每一段的欄位路徑，例如 team 為
 	// {{"name"}, {"organization__name"}}。nil 表示不支援 named URL。
 	NamedURL [][]string
@@ -61,15 +68,20 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 	if res.Create != nil {
 		list[http.MethodPost] = h.create
 	}
-	endpoint.Register(mux, prefix+res.Path+"/{$}", endpoint.Endpoint{
+	listEndpoint := endpoint.Endpoint{
 		Name:         res.ListName,
 		Description:  res.Description,
 		Handlers:     list,
-		Actions:      res.actions(http.MethodGet, http.MethodPost, res.Create != nil),
+		Actions:      res.actions(a, http.MethodGet, http.MethodPost, res.Create != nil, res.canCreate),
+		OnError:      a.writeError,
 		Types:        []string{res.Schema.Type},
 		SearchFields: res.Schema.Search,
 		MaxPageSize:  a.MaxPageSize,
-	})
+	}
+	if a.SimpleMetadata {
+		listEndpoint.Types, listEndpoint.SearchFields, listEndpoint.MaxPageSize = nil, nil, 0
+	}
+	endpoint.Register(mux, prefix+res.Path+"/{$}", listEndpoint)
 
 	detail := map[string]http.HandlerFunc{http.MethodGet: h.retrieve}
 	if res.Update != nil {
@@ -79,27 +91,72 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 	if res.Delete != nil {
 		detail[http.MethodDelete] = h.destroy
 	}
-	endpoint.Register(mux, prefix+res.Path+"/{key}/{$}", endpoint.Endpoint{
+	detailEndpoint := endpoint.Endpoint{
 		Name:        res.DetailName,
 		Description: res.Description,
 		Handlers:    detail,
-		Actions:     res.actions(http.MethodGet, http.MethodPut, res.Update != nil),
+		Actions:     res.actions(a, http.MethodGet, http.MethodPut, res.Update != nil, res.canUpdate),
+		OnError:     a.writeError,
 		Types:       []string{res.Schema.Type},
-	})
+	}
+	if a.SimpleMetadata {
+		detailEndpoint.Types = nil
+	}
+	endpoint.Register(mux, prefix+res.Path+"/{key}/{$}", detailEndpoint)
 }
 
-// actions 回傳 OPTIONS 的 actions：一定有 GET，write 為 true 時加上寫入的方法。
-func (res *Resource[T]) actions(read, write string, canWrite bool) func(*http.Request) render.Actions {
+// actions 回傳 OPTIONS 的 actions。AWX 的格式一定有 GET，canWrite 為 true 時加上寫入的方法；
+// SimpleMetadata 只有寫入的方法，而且 allowed 回傳 true 時才列出。
+func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
+	allowed func(*http.Request) (bool, error),
+) func(*http.Request) (any, error) {
 	if res.Fields == nil {
 		return nil
 	}
-	return func(*http.Request) render.Actions {
-		a := render.Actions{read: res.Fields}
-		if canWrite {
-			a[write] = res.Fields
+	if a.SimpleMetadata {
+		return func(r *http.Request) (any, error) {
+			if !canWrite {
+				return nil, nil
+			}
+			ok, err := allowed(r)
+			if err != nil || !ok {
+				return nil, err
+			}
+			return render.SimpleActions{write: res.Fields}, nil
 		}
-		return a
 	}
+	fields := render.FieldMap(res.Fields)
+	return func(*http.Request) (any, error) {
+		a := render.Actions{read: fields}
+		if canWrite {
+			a[write] = fields
+		}
+		return a, nil
+	}
+}
+
+// canCreate 回傳 OPTIONS 的列表是否列出 POST。
+func (res *Resource[T]) canCreate(r *http.Request) (bool, error) {
+	if res.CanCreate == nil {
+		return true, nil
+	}
+	return res.CanCreate(r.Context())
+}
+
+// canUpdate 回傳 OPTIONS 的詳細頁是否列出 PUT：物件不存在或看不到時不列出（DRF 的
+// determine_actions 略過 Http404）。
+func (res *Resource[T]) canUpdate(r *http.Request) (bool, error) {
+	item, err := res.lookup(r.Context(), r.PathValue("key"))
+	if errorsIsNotFound(err) || errors.Is(err, core.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if res.CanUpdate == nil {
+		return true, nil
+	}
+	return res.CanUpdate(r.Context(), item)
 }
 
 type handlers[T any] struct {

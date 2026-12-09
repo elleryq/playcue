@@ -39,3 +39,4 @@
 | [0023](0023-password-hashing-argon2id.md) | 密碼雜湊：argon2id，參數變強時於登入成功後重新雜湊 | 已採用 |
 | [0024](0024-authenticator-chain-session-csrf.md) | 驗證器鏈、PostgreSQL session 與以 Fetch Metadata 防 CSRF | 已採用 |
 | [0025](0025-rbac-evaluation-in-sql.md) | RBAC：沿用 django-ansible-base 的角色模型，權限在查詢時以 SQL 計算 | 已採用 |
+| [0026](0026-gateway-identity-endpoints.md) | gateway API 的身分端點：沿用 django-ansible-base 的表示與權限檢查 | 已採用 |

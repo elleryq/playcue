@@ -22,7 +22,10 @@ type API struct {
 	// PreviousOmitsFirstPage 為 true 時，前一頁是第 1 頁的 previous 連結不帶 page 參數
 	// （django-ansible-base 的 DefaultPaginator）；AWX 的 Pagination 則帶 page=1。
 	PreviousOmitsFirstPage bool
-	Logger                 *slog.Logger
+	// SimpleMetadata 為 true 時 OPTIONS 採用 DRF 的 SimpleMetadata（django-ansible-base），
+	// 否則採用 AWX 的 Metadata（見 render.SimpleActions 與 render.Actions）。
+	SimpleMetadata bool
+	Logger         *slog.Logger
 }
 
 // ControllerAPI 回傳 controller API（/api/v2/）的設定，與 AWX 相同：
@@ -36,7 +39,7 @@ func ControllerAPI(logger *slog.Logger) *API {
 func GatewayAPI(logger *slog.Logger) *API {
 	return &API{
 		PageSize: 50, MaxPageSize: 200, NonFieldErrorsKey: "non_field_errors",
-		PreviousOmitsFirstPage: true, Logger: logger,
+		PreviousOmitsFirstPage: true, SimpleMetadata: true, Logger: logger,
 	}
 }
 
@@ -65,6 +68,16 @@ var ErrNotFound = errors.New("not found")
 
 // ErrPermissionDenied 表示沒有權限，回應 403 與 DRF 的預設訊息。
 var ErrPermissionDenied = errors.New("permission denied")
+
+// PermissionError 是有內容的 403：Detail 不是空字串時回應 {"detail": Detail}，否則回應
+// Fields（欄位 → 訊息），例如 django-ansible-base 對關聯物件沒有權限時的
+// {"organization": ["You do not have permission to use this object."]}。
+type PermissionError struct {
+	Detail string
+	Fields map[string][]string
+}
+
+func (e *PermissionError) Error() string { return "permission denied: " + e.Detail }
 
 // ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。
 type ValidationError struct {
@@ -106,6 +119,13 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		render.ObjectNotFound(w, r)
 	case errors.Is(err, ErrPermissionDenied):
 		render.Forbidden(w, "")
+	case isPermission(err):
+		pe, _ := errors.AsType[*PermissionError](err)
+		if pe.Detail != "" || pe.Fields == nil {
+			render.Forbidden(w, pe.Detail)
+		} else {
+			render.JSON(w, http.StatusForbidden, pe.Fields)
+		}
 	default:
 		if qe, ok := query.AsError(err); ok {
 			if qe.Forbidden {
@@ -117,4 +137,9 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 		render.ServerError(w, r, a.Logger, err)
 	}
+}
+
+func isPermission(err error) bool {
+	_, ok := errors.AsType[*PermissionError](err)
+	return ok
 }

@@ -1,6 +1,7 @@
 package rbac_test
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -321,5 +322,44 @@ func TestCanChangeUser(t *testing.T) {
 		if ok, err := w.rbac.CanAddUser(ctx, *u); err != nil || ok != want {
 			t.Errorf("CanAddUser(%s) = %t, %v", u.Username, ok, err)
 		}
+	}
+}
+
+// CanAdministerUser 同 CanChangeUser，但修改自己不算。
+func TestCanAdministerUser(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	tests := []struct {
+		actor, target identity.User
+		want          bool
+	}{
+		{w.super, w.super, true},
+		{w.adminA, w.memberA, true},
+		{w.adminA, w.adminA, true}, // adminA 是 A 的成員（Organization Admin 含 member_organization），且管理 A
+		{w.memberA, w.memberA, false},
+		{w.outsider, w.outsider, false},
+	}
+	for _, tt := range tests {
+		got, err := w.rbac.CanAdministerUser(ctx, tt.actor, tt.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tt.want {
+			t.Errorf("CanAdministerUser(%s, %s) = %t, want %t", tt.actor.Username, tt.target.Username, got, tt.want)
+		}
+	}
+}
+
+func TestPlatformAuditors(t *testing.T) {
+	w := newWorld(t)
+	got, err := w.rbac.PlatformAuditors(t.Context(), []int64{w.super.ID, w.auditor.ID, w.memberA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, map[int64]bool{w.auditor.ID: true}) {
+		t.Errorf("PlatformAuditors = %v", got)
+	}
+	if got, err := w.rbac.PlatformAuditors(t.Context(), nil); err != nil || len(got) != 0 {
+		t.Errorf("empty = %v, %v", got, err)
 	}
 }
