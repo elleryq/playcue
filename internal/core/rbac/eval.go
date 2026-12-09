@@ -1,0 +1,254 @@
+package rbac
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// 權限在查詢時以 SQL 計算（ADR 0025）：
+//
+//   - 有效的指派：使用者自己的指派，加上所屬團隊的指派。
+//   - 所屬的團隊：有含 member_team 的指派，在該團隊上或在它的父物件上。
+//     團隊不能擁有團隊角色（ADR 0025），成員關係只有一層。
+//   - u 對物件 o 有 permission p：u 是 superuser，或有一個有效指派的角色包含 p，
+//     且指派是全域、在 o 上，或在 o 的父物件上。
+//
+// SQL 中的資源類型與資料表名稱都來自 registry，使用者的輸入一律是參數。
+
+// argFunc 加入一個參數並回傳佔位符，與 query.SQL 的 arg 相同。
+type argFunc = func(any) string
+
+// args 收集直接執行的查詢的參數。
+type args []any
+
+func (a *args) arg(v any) string {
+	*a = append(*a, v)
+	return "$" + strconv.Itoa(len(*a))
+}
+
+func quote(s string) string { return "'" + s + "'" }
+
+// memberTeamsSQL 回傳使用者 u（佔位符）所屬團隊的 id。
+func memberTeamsSQL(u string) string {
+	team := types[TypeTeam]
+	member := quote(MemberTeam)
+	return "SELECT m.object_id FROM role_user_assignments m " +
+		"JOIN role_definition_permissions mp ON mp.role_definition_id = m.role_definition_id AND mp.permission = " + member +
+		" WHERE m.user_id = " + u + " AND m.content_type = " + quote(team.name) +
+		" UNION SELECT x.id FROM " + team.table + " x JOIN role_user_assignments m ON m.content_type = " + quote(team.parent) +
+		" AND m.object_id = x." + team.parentColumn +
+		" JOIN role_definition_permissions mp ON mp.role_definition_id = m.role_definition_id AND mp.permission = " + member +
+		" WHERE m.user_id = " + u
+}
+
+// effectiveSQL 回傳使用者的有效指派（role_definition_id、content_type、object_id）。
+func effectiveSQL(arg argFunc, userID int64) string {
+	u := arg(userID)
+	return "SELECT a.role_definition_id, a.content_type, a.object_id FROM role_user_assignments a WHERE a.user_id = " + u +
+		" UNION ALL SELECT ta.role_definition_id, ta.content_type, ta.object_id FROM role_team_assignments ta" +
+		" WHERE ta.team_id IN (" + memberTeamsSQL(u) + ")"
+}
+
+// grantsSQL 回傳授予 perm 的有效指派中，資源類型為 contentType 的物件 id。
+func grantsSQL(arg argFunc, userID int64, perm, contentType string) string {
+	return "SELECT e.object_id FROM (" + effectiveSQL(arg, userID) + ") e " +
+		"JOIN role_definition_permissions p ON p.role_definition_id = e.role_definition_id AND p.permission = " + arg(perm) +
+		" WHERE e.content_type = " + quote(contentType)
+}
+
+// accessibleIDsSQL 回傳使用者有 perm 的物件（perm 所屬的資源類型）的 id，不含全域指派
+// 與 superuser（呼叫端先判斷）。perm 不可是 add permission。
+func accessibleIDsSQL(arg argFunc, userID int64, perm string) string {
+	t := permissionType(perm)
+	sql := grantsSQL(arg, userID, perm, t.name)
+	if t.parent != "" {
+		sql += " UNION SELECT x.id FROM " + t.table + " x WHERE x." + t.parentColumn +
+			" IN (" + grantsSQL(arg, userID, perm, t.parent) + ")"
+	}
+	return sql
+}
+
+// mustPermission 回傳 perm 所屬的資源類型；不是已知的 permission 是程式錯誤。
+func mustPermission(perm string) *resourceType {
+	t := permissionType(perm)
+	if t == nil {
+		panic("rbac: unknown permission " + perm)
+	}
+	return t
+}
+
+func (s *Service) exists(ctx context.Context, build func(arg argFunc) string) (bool, error) {
+	var a args
+	sql := "SELECT EXISTS (" + build(a.arg) + ")"
+	var ok bool
+	err := s.conn.QueryRow(ctx, sql, a...).Scan(&ok)
+	return ok, err
+}
+
+// HasGlobal 回傳使用者是否在全域擁有 perm：superuser，或有全域指派的角色包含 perm。
+func (s *Service) HasGlobal(ctx context.Context, u identity.User, perm string) (bool, error) {
+	mustPermission(perm)
+	if u.IsSuperuser {
+		return true, nil
+	}
+	return s.exists(ctx, func(arg argFunc) string {
+		return "SELECT 1 FROM (" + effectiveSQL(arg, u.ID) + ") e " +
+			"JOIN role_definition_permissions p ON p.role_definition_id = e.role_definition_id AND p.permission = " + arg(perm) +
+			" WHERE e.content_type IS NULL"
+	})
+}
+
+// HasAnywhere 回傳使用者是否在任何物件上（或全域）擁有 perm，例如 OPTIONS 判斷能不能建立物件。
+func (s *Service) HasAnywhere(ctx context.Context, u identity.User, perm string) (bool, error) {
+	mustPermission(perm)
+	if u.IsSuperuser {
+		return true, nil
+	}
+	return s.exists(ctx, func(arg argFunc) string {
+		return "SELECT 1 FROM (" + effectiveSQL(arg, u.ID) + ") e " +
+			"JOIN role_definition_permissions p ON p.role_definition_id = e.role_definition_id AND p.permission = " + arg(perm)
+	})
+}
+
+// Has 回傳使用者對物件是否有 perm。add_<type> 的對象是父物件（例如 add_team 檢查組織），
+// 沒有父資源的類型（add_organization）只看全域，obj 為 nil。
+// 物件的類型與 perm 不相符是程式錯誤。
+func (s *Service) Has(ctx context.Context, u identity.User, perm string, obj *Object) (bool, error) {
+	t := mustPermission(perm)
+	if u.IsSuperuser {
+		return true, nil
+	}
+	target, parent := t, (*resourceType)(nil)
+	if isAdd(perm) {
+		if t.parent == "" {
+			return s.HasGlobal(ctx, u, perm)
+		}
+		target = types[t.parent]
+	} else if t.parent != "" {
+		parent = types[t.parent]
+	}
+	if obj == nil || obj.Type != target.name {
+		panic(fmt.Sprintf("rbac: %s is checked on %s, got %v", perm, target.name, obj))
+	}
+	return s.exists(ctx, func(arg argFunc) string {
+		id := arg(obj.ID)
+		match := "e.content_type IS NULL OR (e.content_type = " + quote(target.name) + " AND e.object_id = " + id + ")"
+		if parent != nil {
+			match += " OR (e.content_type = " + quote(parent.name) + " AND e.object_id = (SELECT x." + target.parentColumn +
+				" FROM " + target.table + " x WHERE x.id = " + id + "))"
+		}
+		return "SELECT 1 FROM (" + effectiveSQL(arg, u.ID) + ") e " +
+			"JOIN role_definition_permissions p ON p.role_definition_id = e.role_definition_id AND p.permission = " + arg(perm) +
+			" WHERE " + match
+	})
+}
+
+// Visible 回傳使用者有 perm 的物件的條件，加在 perm 所屬資源的列表查詢上
+// （resource.Resource.Visible）。superuser 與在全域擁有 perm 時回傳 nil（沒有限制）。
+func (s *Service) Visible(ctx context.Context, u identity.User, perm string) (query.Cond, error) {
+	if mustPermission(perm); isAdd(perm) {
+		panic("rbac: Visible with add permission " + perm)
+	}
+	all, err := s.HasGlobal(ctx, u, perm)
+	if err != nil || all {
+		return nil, err
+	}
+	return query.SQL(func(arg argFunc, t string) string {
+		return t + ".id IN (" + accessibleIDsSQL(arg, u.ID, perm) + ")"
+	}), nil
+}
+
+// hasGlobalRole 回傳使用者是否有任何全域指派。全域角色只有 view permission（ADR 0025）。
+func (s *Service) hasGlobalRole(ctx context.Context, u identity.User) (bool, error) {
+	return s.exists(ctx, func(arg argFunc) string {
+		return "SELECT 1 FROM role_user_assignments a WHERE a.user_id = " + arg(u.ID) + " AND a.content_type IS NULL"
+	})
+}
+
+// canViewAllUsers 同 DAB 的 can_view_all_users，另外加上擁有全域角色的使用者（ADR 0025）。
+func (s *Service) canViewAllUsers(ctx context.Context, u identity.User) (bool, error) {
+	if u.IsSuperuser {
+		return true, nil
+	}
+	if ok, err := s.hasGlobalRole(ctx, u); err != nil || ok {
+		return ok, err
+	}
+	orgAdminsSeeAll, err := s.settings.Bool(ctx, "ORG_ADMINS_CAN_SEE_ALL_USERS")
+	if err != nil || !orgAdminsSeeAll {
+		return false, err
+	}
+	return s.HasAnywhere(ctx, u, ChangeOrganization)
+}
+
+// VisibleUsers 回傳使用者看得到的使用者的條件（同 DAB 的 visible_users）：看得到的組織的成員、
+// superuser 與自己。看得到所有使用者時回傳 nil。
+func (s *Service) VisibleUsers(ctx context.Context, u identity.User) (query.Cond, error) {
+	all, err := s.canViewAllUsers(ctx, u)
+	if err != nil || all {
+		return nil, err
+	}
+	return query.SQL(func(arg argFunc, t string) string {
+		return t + ".id IN (SELECT a.user_id FROM role_user_assignments a " +
+			"JOIN role_definition_permissions p ON p.role_definition_id = a.role_definition_id AND p.permission = " + quote(MemberOrganization) +
+			" WHERE a.content_type = " + quote(TypeOrganization) +
+			" AND a.object_id IN (" + accessibleIDsSQL(arg, u.ID, ViewOrganization) + "))" +
+			" OR " + t + ".is_superuser OR " + t + ".id = " + arg(u.ID)
+	}), nil
+}
+
+// VisibleTeams 回傳使用者看得到的團隊的條件（同 DAB 的 visible_teams）。看得到所有團隊時回傳 nil。
+func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond, error) {
+	all, err := s.canViewAllUsers(ctx, u)
+	if err != nil || all {
+		return nil, err
+	}
+	return s.Visible(ctx, u, ViewTeam)
+}
+
+// CanChangeUser 回傳 actor 能不能修改 target 的資料（同 DAB 的 can_change_user）：
+// superuser 可以；不能修改 superuser；MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser；
+// 可以修改自己；否則 target 至少屬於一個組織，且 actor 對 target 所屬的每個組織都有 change_organization。
+func (s *Service) CanChangeUser(ctx context.Context, actor, target identity.User) (bool, error) {
+	switch {
+	case actor.IsSuperuser:
+		return true, nil
+	case target.IsSuperuser:
+		return false, nil
+	}
+	manage, err := s.settings.Bool(ctx, "MANAGE_ORGANIZATION_AUTH")
+	if err != nil || !manage {
+		return false, err
+	}
+	if actor.ID == target.ID {
+		return true, nil
+	}
+	global, err := s.HasGlobal(ctx, actor, ChangeOrganization)
+	if err != nil {
+		return false, err
+	}
+	return s.exists(ctx, func(arg argFunc) string {
+		orgs := accessibleIDsSQL(arg, target.ID, MemberOrganization)
+		if global {
+			return orgs
+		}
+		return "SELECT 1 WHERE EXISTS (" + orgs + ") AND NOT EXISTS (" + orgs +
+			" EXCEPT " + accessibleIDsSQL(arg, actor.ID, ChangeOrganization) + ")"
+	})
+}
+
+// CanAddUser 回傳使用者能不能建立使用者（同 DAB 的 AnsibleBaseUserPermissions）：superuser，
+// 或 MANAGE_ORGANIZATION_AUTH 為 true 且是任一組織的管理者（有 change_organization）。
+func (s *Service) CanAddUser(ctx context.Context, u identity.User) (bool, error) {
+	if u.IsSuperuser {
+		return true, nil
+	}
+	manage, err := s.settings.Bool(ctx, "MANAGE_ORGANIZATION_AUTH")
+	if err != nil || !manage {
+		return false, err
+	}
+	return s.HasAnywhere(ctx, u, ChangeOrganization)
+}

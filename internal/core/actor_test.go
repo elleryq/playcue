@@ -1,16 +1,16 @@
-package identity
+package core_test
 
 import (
 	"log/slog"
-	"maps"
 	"slices"
 	"testing"
 
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/store/storetest"
 )
 
-// actorConstraints 要與資料庫中 created_by_id／modified_by_id 指向 users 的外鍵完全一致：
+// core.ActorConstraints 要與資料庫中 created_by_id／modified_by_id 指向 users 的外鍵完全一致：
 // 新增有這兩個欄位的資料表時，這個測試提醒要把外鍵加入清單（或另外處理）。
 func TestActorConstraints(t *testing.T) {
 	ctx := t.Context()
@@ -46,8 +46,9 @@ func TestActorConstraints(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := slices.Sorted(maps.Keys(actorConstraints))
+	want := core.ActorConstraints()
+	slices.Sort(want)
 	if !slices.Equal(got, want) {
-		t.Errorf("actor foreign keys in database = %v, actorConstraints = %v", got, want)
+		t.Errorf("actor foreign keys in database = %v, ActorConstraints = %v", got, want)
 	}
 }

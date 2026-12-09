@@ -1,0 +1,250 @@
+package rbac
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store/db"
+)
+
+// UserAssignment 是使用者的角色指派。ContentType 與 ObjectID 為 nil 時是全域指派。
+type UserAssignment struct {
+	ID               int64     `db:"id"`
+	RoleDefinitionID int64     `db:"role_definition_id"`
+	UserID           int64     `db:"user_id"`
+	ContentType      *string   `db:"content_type"`
+	ObjectID         *int64    `db:"object_id"`
+	Created          time.Time `db:"created"`
+	CreatedByID      *int64    `db:"created_by_id"`
+}
+
+// TeamAssignment 是團隊的角色指派。團隊的成員繼承這些角色。
+type TeamAssignment struct {
+	ID               int64     `db:"id"`
+	RoleDefinitionID int64     `db:"role_definition_id"`
+	TeamID           int64     `db:"team_id"`
+	ContentType      *string   `db:"content_type"`
+	ObjectID         *int64    `db:"object_id"`
+	Created          time.Time `db:"created"`
+	CreatedByID      *int64    `db:"created_by_id"`
+}
+
+const (
+	userAssignmentColumns = "{t}.id, {t}.role_definition_id, {t}.user_id, {t}.content_type, {t}.object_id, {t}.created, {t}.created_by_id"
+	teamAssignmentColumns = "{t}.id, {t}.role_definition_id, {t}.team_id, {t}.content_type, {t}.object_id, {t}.created, {t}.created_by_id"
+)
+
+// ListUserAssignments 回傳符合查詢（以 UserAssignmentSchema 組成）的一頁指派。
+func (s *Service) ListUserAssignments(ctx context.Context, q *query.Query, limit, offset int) ([]UserAssignment, error) {
+	return list[UserAssignment](ctx, s.conn, UserAssignmentSchema, q, userAssignmentColumns, limit, offset)
+}
+
+// CountUserAssignments 回傳符合查詢的指派數。
+func (s *Service) CountUserAssignments(ctx context.Context, q *query.Query) (int64, error) {
+	return count(ctx, s.conn, UserAssignmentSchema, q)
+}
+
+// ListTeamAssignments 回傳符合查詢（以 TeamAssignmentSchema 組成）的一頁指派。
+func (s *Service) ListTeamAssignments(ctx context.Context, q *query.Query, limit, offset int) ([]TeamAssignment, error) {
+	return list[TeamAssignment](ctx, s.conn, TeamAssignmentSchema, q, teamAssignmentColumns, limit, offset)
+}
+
+// CountTeamAssignments 回傳符合查詢的指派數。
+func (s *Service) CountTeamAssignments(ctx context.Context, q *query.Query) (int64, error) {
+	return count(ctx, s.conn, TeamAssignmentSchema, q)
+}
+
+// AssignUser 把角色指派給使用者：objectID 是角色適用的資源類型的物件 id，全域角色為 nil。
+// 已經有相同的指派時回傳既有的指派。角色、使用者或物件不存在時回傳驗證錯誤。
+func (s *Service) AssignUser(ctx context.Context, actor *int64, roleDefinitionID, userID int64, objectID *int64) (UserAssignment, error) {
+	rd, obj, err := assignmentTarget(ctx, s.conn, roleDefinitionID, objectID)
+	if err != nil {
+		return UserAssignment{}, err
+	}
+	a, err := insertAssignment[UserAssignment](ctx, s.conn, "role_user_assignments", "user_id", userAssignmentColumns,
+		rd, userID, obj, actor, map[string]func() *core.ValidationError{
+			"role_user_assignments_user_id_fkey": func() *core.ValidationError { return core.FieldError("user", invalidPK(userID)) },
+		})
+	return a, err
+}
+
+// AssignTeam 把角色指派給團隊，規則同 AssignUser，另外依 AWX 的設定限制團隊可以擁有的角色
+// （ADR 0025）：不能是全域角色、團隊上的角色、含 member_organization 或 member_team 的組織角色。
+// 角色在交易中鎖住，檢查到建立指派之間不會被 UpdateRoleDefinition 修改。
+func (s *Service) AssignTeam(ctx context.Context, actor *int64, roleDefinitionID, teamID int64, objectID *int64) (TeamAssignment, error) {
+	var a TeamAssignment
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if _, err := q.ShareRoleDefinition(ctx, roleDefinitionID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return core.FieldError("role_definition", invalidPK(roleDefinitionID))
+			}
+			return err
+		}
+		rd, obj, err := assignmentTarget(ctx, tx, roleDefinitionID, objectID)
+		if err != nil {
+			return err
+		}
+		if err := validateTeamRole(&rd); err != nil {
+			return err
+		}
+		a, err = insertAssignment[TeamAssignment](ctx, tx, "role_team_assignments", "team_id", teamAssignmentColumns,
+			rd, teamID, obj, actor, map[string]func() *core.ValidationError{
+				"role_team_assignments_team_id_fkey": func() *core.ValidationError { return core.FieldError("team", invalidPK(teamID)) },
+			})
+		return err
+	})
+	return a, err
+}
+
+// UnassignUser 刪除使用者在物件上（objectID 為 nil 時是全域）的角色；沒有這個指派時回傳 core.ErrNotFound。
+func (s *Service) UnassignUser(ctx context.Context, roleDefinitionID, userID int64, objectID *int64) error {
+	rd, err := s.GetRoleDefinition(ctx, roleDefinitionID)
+	if err != nil {
+		return err
+	}
+	return affected(s.q.DeleteUserAssignmentOf(ctx, db.DeleteUserAssignmentOfParams{
+		UserID: userID, RoleDefinitionID: roleDefinitionID, ContentType: objectType(&rd, objectID), ObjectID: objectID,
+	}))
+}
+
+// UnassignTeam 刪除團隊在物件上（objectID 為 nil 時是全域）的角色；沒有這個指派時回傳 core.ErrNotFound。
+func (s *Service) UnassignTeam(ctx context.Context, roleDefinitionID, teamID int64, objectID *int64) error {
+	rd, err := s.GetRoleDefinition(ctx, roleDefinitionID)
+	if err != nil {
+		return err
+	}
+	return affected(s.q.DeleteTeamAssignmentOf(ctx, db.DeleteTeamAssignmentOfParams{
+		TeamID: teamID, RoleDefinitionID: roleDefinitionID, ContentType: objectType(&rd, objectID), ObjectID: objectID,
+	}))
+}
+
+// DeleteUserAssignment 以 id 刪除使用者的指派。不存在時回傳 core.ErrNotFound。
+func (s *Service) DeleteUserAssignment(ctx context.Context, id int64) error {
+	return affected(s.q.DeleteUserAssignment(ctx, id))
+}
+
+// DeleteTeamAssignment 以 id 刪除團隊的指派。不存在時回傳 core.ErrNotFound。
+func (s *Service) DeleteTeamAssignment(ctx context.Context, id int64) error {
+	return affected(s.q.DeleteTeamAssignment(ctx, id))
+}
+
+// objectType 回傳指派的 content_type：有物件時是角色的資源類型，全域時為 nil。
+func objectType(rd *RoleDefinition, objectID *int64) *string {
+	if objectID == nil {
+		return nil
+	}
+	return rd.ContentType
+}
+
+// assignmentTarget 讀取角色並檢查物件與角色的資源類型是否相符。訊息沿用 DAB。
+// 角色的資源類型來自資料庫，可能是較新版本的 migration 加入、這個版本不認得的類型，
+// 這時回傳驗證錯誤。
+func assignmentTarget(ctx context.Context, conn db.DBTX, roleDefinitionID int64, objectID *int64) (RoleDefinition, *Object, error) {
+	rd, err := get[RoleDefinition](ctx, conn, RoleDefinitionSchema, roleDefinitionColumns, roleDefinitionID)
+	if errors.Is(err, core.ErrNotFound) {
+		return rd, nil, core.FieldError("role_definition", invalidPK(roleDefinitionID))
+	}
+	if err != nil {
+		return rd, nil, err
+	}
+	switch {
+	case rd.ContentType != nil && !ValidContentType(*rd.ContentType):
+		return rd, nil, core.FieldError("role_definition", fmt.Sprintf("Object with model=%s does not exist.", *rd.ContentType))
+	case rd.ContentType == nil && objectID != nil:
+		return rd, nil, core.FieldError("object_id", "System role does not allow for object assignment")
+	case rd.ContentType != nil && objectID == nil:
+		return rd, nil, core.FieldError("object_id", "Object must be specified for this role assignment")
+	case objectID == nil:
+		return rd, nil, nil
+	}
+	return rd, &Object{Type: *rd.ContentType, ID: *objectID}, nil
+}
+
+// validateTeamRole 檢查團隊可以擁有這個角色（同 DAB 的 validate_team_assignment_enabled 與
+// validate_global_assignment，依 AWX 的設定）。同 DAB，組織角色只看 member_organization 與
+// member_team：團隊成員關係只由 member_team 決定，其他團隊 permission 不會讓團隊擁有其他團隊。
+func validateTeamRole(rd *RoleDefinition) error {
+	ve := &core.ValidationError{}
+	switch rd.contentType() {
+	case "":
+		// ANSIBLE_BASE_ALLOW_SINGLETON_TEAM_ROLES = False
+		ve.AddNonField("Global roles are not enabled for teams")
+	case TypeTeam:
+		// ANSIBLE_BASE_ALLOW_TEAM_PARENTS = False
+		ve.AddNonField("Assigning team permissions to other teams is not allowed")
+	case types[TypeTeam].parent:
+		// ANSIBLE_BASE_ALLOW_TEAM_ORG_MEMBER = False、ANSIBLE_BASE_ALLOW_TEAM_ORG_ADMIN = False
+		switch {
+		case rd.HasPermission(MemberOrganization):
+			ve.AddNonField("Assigning organization member permission to teams is not allowed")
+		case rd.HasPermission(MemberTeam):
+			ve.AddNonField("Assigning organization permissions that manage other teams is not allowed")
+		}
+	}
+	return ve.Err()
+}
+
+// insertAssignment 建立指派。物件以 FOR KEY SHARE 鎖住，避免同時被刪除而留下指派；
+// 物件不存在時不插入。相同的指派已經存在時回傳既有的指派。
+func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColumn, columns string,
+	rd RoleDefinition, actorID int64, obj *Object, createdBy *int64, errs map[string]func() *core.ValidationError,
+) (T, error) {
+	var zero T
+	var contentType *string
+	var objectID *int64
+	exists := "TRUE"
+	if obj != nil {
+		contentType, objectID = &obj.Type, &obj.ID
+		// table 來自 registry，不是使用者輸入。
+		exists = "EXISTS (SELECT 1 FROM " + types[obj.Type].table + " WHERE id = $4 FOR KEY SHARE)"
+	}
+	cols := expand(columns, table)
+	sql := "INSERT INTO " + table + " (role_definition_id, " + actorColumn + ", content_type, object_id, created_by_id) " +
+		"SELECT $1::bigint, $2::bigint, $3::text, $4::bigint, $5::bigint WHERE " + exists +
+		" ON CONFLICT DO NOTHING RETURNING " + cols
+	rows, err := conn.Query(ctx, sql, rd.ID, actorID, contentType, objectID, createdBy)
+	if err != nil {
+		return zero, err
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByName[T])
+	if err != nil {
+		// 讀取角色之後被刪除。
+		errs[table+"_role_definition_id_fkey"] = func() *core.ValidationError {
+			return core.FieldError("role_definition", invalidPK(rd.ID))
+		}
+		return zero, constraintError(err, errs)
+	}
+	if len(items) == 1 {
+		return items[0], nil
+	}
+
+	// 沒有插入：已經有相同的指派，或物件不存在。
+	sql = "SELECT " + cols + " FROM " + table + " WHERE role_definition_id = $1 AND " + actorColumn + " = $2 " +
+		"AND content_type IS NOT DISTINCT FROM $3::text AND object_id IS NOT DISTINCT FROM $4::bigint"
+	rows, err = conn.Query(ctx, sql, rd.ID, actorID, contentType, objectID)
+	if err != nil {
+		return zero, err
+	}
+	items, err = pgx.CollectRows(rows, pgx.RowToStructByName[T])
+	if err != nil {
+		return zero, err
+	}
+	switch {
+	case len(items) == 1:
+		return items[0], nil
+	case objectID != nil:
+		return zero, core.FieldError("object_id", invalidPK(*objectID))
+	}
+	// 全域指派衝突後又被同時刪除，極少見；回傳錯誤讓呼叫端重試。
+	return zero, errors.New("rbac: assignment was removed concurrently")
+}
+
+// expand 把欄位清單中的 {t} 換成 table（INSERT 的 RETURNING 不能使用別名）。
+func expand(columns, table string) string { return strings.ReplaceAll(columns, "{t}", table) }

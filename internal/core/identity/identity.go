@@ -21,9 +21,8 @@ import (
 // 三種情況不區分，避免透露帳號是否存在。
 var ErrInvalidCredentials = errors.New("invalid username or password")
 
-// ErrUnknownActor 表示寫入方法的 actor 不是存在的使用者，例如操作期間 actor 被刪除。
-// 這不是請求內容的錯誤，API 層應視為驗證失效處理，而不是 400。
-var ErrUnknownActor = errors.New("actor is not an existing user")
+// ErrUnknownActor 表示寫入方法的 actor 不是存在的使用者，與 core.ErrUnknownActor 相同。
+var ErrUnknownActor = core.ErrUnknownActor
 
 // Service 存取使用者、組織與團隊。可以同時在多個 goroutine 中使用。
 //
@@ -121,7 +120,7 @@ type constraintErrors map[string]func() *core.ValidationError
 // 違反轉成 ErrUnknownActor，其他錯誤原樣回傳。
 func constraintError(err error, errs constraintErrors) error {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		if pgErr.Code == "23503" && isActorConstraint(pgErr.ConstraintName) {
+		if pgErr.Code == "23503" && core.IsActorConstraint(pgErr.ConstraintName) {
 			return fmt.Errorf("%w (%s)", ErrUnknownActor, pgErr.ConstraintName)
 		}
 		switch pgErr.Code {
@@ -133,18 +132,3 @@ func constraintError(err error, errs constraintErrors) error {
 	}
 	return err
 }
-
-// actorConstraints 是 created_by_id／modified_by_id 指向 users 的外鍵名稱。
-// 名稱由 PostgreSQL 產生（migration 00003），不以字尾判斷，避免名稱被截短或
-// 名稱相似的其他外鍵造成誤判；TestActorConstraints 從資料庫核對這份清單。
-var actorConstraints = map[string]bool{
-	"users_created_by_id_fkey":          true,
-	"users_modified_by_id_fkey":         true,
-	"organizations_created_by_id_fkey":  true,
-	"organizations_modified_by_id_fkey": true,
-	"teams_created_by_id_fkey":          true,
-	"teams_modified_by_id_fkey":         true,
-}
-
-// isActorConstraint 回傳 constraint 是否為 created_by_id／modified_by_id 的外鍵。
-func isActorConstraint(name string) bool { return actorConstraints[name] }

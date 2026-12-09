@@ -1,0 +1,110 @@
+package rbac_test
+
+import (
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// 同時建立相同的指派時，結果是同一筆。
+func TestConcurrentAssign(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	o := e.org("o")
+	u := e.user("u", false)
+	member, auditor := e.role("Organization Member"), e.role("Platform Auditor")
+
+	for _, c := range []struct {
+		role int64
+		obj  *int64
+	}{{member.ID, &o.ID}, {auditor.ID, nil}} {
+		const n = 8
+		ids := make([]int64, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				a, err := e.rbac.AssignUser(ctx, nil, c.role, u.ID, c.obj)
+				ids[i], errs[i] = a.ID, err
+			})
+		}
+		wg.Wait()
+		for i := range n {
+			if errs[i] != nil || ids[i] != ids[0] {
+				t.Errorf("role %d: assign %d = %d, %v; want %d", c.role, i, ids[i], errs[i], ids[0])
+			}
+		}
+	}
+	if n, err := e.rbac.CountUserAssignments(ctx, query.New(rbac.UserAssignmentSchema)); err != nil || n != 2 {
+		t.Errorf("assignments = %d, %v; want 2", n, err)
+	}
+}
+
+// 指派與刪除物件同時進行時，不會留下指向已刪除物件的指派。
+func TestAssignWhileDeletingObject(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	u := e.user("u", false)
+	member := e.role("Organization Member")
+	for range 20 {
+		o := e.org("o")
+		var assignErr, deleteErr error
+		var wg sync.WaitGroup
+		wg.Go(func() { _, assignErr = e.rbac.AssignUser(ctx, nil, member.ID, u.ID, &o.ID) })
+		wg.Go(func() { deleteErr = e.ids.DeleteOrganization(ctx, o.ID) })
+		wg.Wait()
+		if deleteErr != nil {
+			t.Fatal(deleteErr)
+		}
+		if assignErr != nil {
+			wantValidation(t, assignErr, "object_id", `Invalid pk "`+itoa(o.ID)+`" - object does not exist.`)
+		}
+		var n int
+		if err := e.pool.QueryRow(ctx, "SELECT count(*) FROM role_user_assignments WHERE content_type = 'organization' AND object_id = $1", o.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("assignments on deleted organization %d = %d", o.ID, n)
+		}
+	}
+}
+
+// 指派給團隊與修改角色同時進行時，結果仍符合團隊的限制。
+func TestAssignTeamWhileUpdatingRole(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	org := rbac.TypeOrganization
+	o := e.org("o")
+	tm := e.team("t", o)
+	for i := range 20 {
+		rd, err := e.rbac.CreateRoleDefinition(ctx, nil, rbac.RoleDefinition{Name: "r" + itoa(int64(i)), ContentType: &org, Permissions: []string{"view_organization"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := rd
+		next.Permissions = []string{"view_organization", "member_organization"}
+		var wg sync.WaitGroup
+		wg.Go(func() { _, _ = e.rbac.AssignTeam(ctx, nil, rd.ID, tm.ID, &o.ID) })
+		wg.Go(func() { _, _ = e.rbac.UpdateRoleDefinition(ctx, nil, next) })
+		wg.Wait()
+
+		got, err := e.rbac.GetRoleDefinition(ctx, rd.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := query.New(rbac.TeamAssignmentSchema)
+		q.And(rbac.TeamAssignmentSchema.Eq("role_definition", rd.ID))
+		n, err := e.rbac.CountTeamAssignments(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 && got.HasPermission(rbac.MemberOrganization) {
+			t.Fatalf("role %s has member_organization and %d team assignments", got.Name, n)
+		}
+	}
+}

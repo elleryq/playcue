@@ -1,0 +1,325 @@
+package rbac_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// world 是權限計算的測試情境：
+//
+//	組織 A：團隊 A1、A2；組織 B：團隊 B1
+//	super      superuser
+//	auditor    Platform Auditor
+//	adminA     Organization Admin（A）
+//	memberA    Organization Member（A）
+//	inA1       Team Member（A1）
+//	adminA2    Team Admin（A2）
+//	inB1       Team Member（B1）；B1 有自訂角色 Org Viewer（view_organization）在 A 上
+//	adminB     Organization Admin（B），因此是 B1 的成員，也繼承 B1 的角色
+//	outsider   沒有任何角色
+type world struct {
+	*env
+	a, b                identity.Organization
+	a1, a2, b1          identity.Team
+	super, auditor      identity.User
+	adminA, memberA     identity.User
+	inA1, adminA2, inB1 identity.User
+	adminB, outsider    identity.User
+	orgViewerRoleDefID  int64
+}
+
+func newWorld(t *testing.T) *world {
+	e := newEnv(t)
+	w := &world{env: e}
+	w.a, w.b = e.org("A"), e.org("B")
+	w.a1, w.a2, w.b1 = e.team("A1", w.a), e.team("A2", w.a), e.team("B1", w.b)
+	w.super, w.auditor = e.user("super", true), e.user("auditor", false)
+	w.adminA, w.memberA = e.user("adminA", false), e.user("memberA", false)
+	w.inA1, w.adminA2, w.inB1 = e.user("inA1", false), e.user("adminA2", false), e.user("inB1", false)
+	w.adminB, w.outsider = e.user("adminB", false), e.user("outsider", false)
+
+	e.assignUser("Platform Auditor", w.auditor, nil)
+	e.assignUser("Organization Admin", w.adminA, &w.a.ID)
+	e.assignUser("Organization Member", w.memberA, &w.a.ID)
+	e.assignUser("Team Member", w.inA1, &w.a1.ID)
+	e.assignUser("Team Admin", w.adminA2, &w.a2.ID)
+	e.assignUser("Team Member", w.inB1, &w.b1.ID)
+	e.assignUser("Organization Admin", w.adminB, &w.b.ID)
+	org := rbac.TypeOrganization
+	viewer, err := e.rbac.CreateRoleDefinition(t.Context(), nil, rbac.RoleDefinition{
+		Name: "Org Viewer", ContentType: &org, Permissions: []string{rbac.ViewOrganization},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.assignTeam(viewer.ID, w.b1, &w.a.ID)
+	w.orgViewerRoleDefID = viewer.ID
+	return w
+}
+
+func (w *world) has(u identity.User, perm string, obj *rbac.Object) bool {
+	w.t.Helper()
+	ok, err := w.rbac.Has(w.t.Context(), u, perm, obj)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return ok
+}
+
+func org(o identity.Organization) *rbac.Object {
+	return &rbac.Object{Type: rbac.TypeOrganization, ID: o.ID}
+}
+func team(tm identity.Team) *rbac.Object { return &rbac.Object{Type: rbac.TypeTeam, ID: tm.ID} }
+
+func TestHas(t *testing.T) {
+	w := newWorld(t)
+	tests := []struct {
+		perm string
+		obj  *rbac.Object
+		yes  []identity.User
+	}{
+		// 組織 A：組織管理員、成員、auditor、透過團隊 B1 繼承 Org Viewer 的 inB1 與 adminB。
+		{rbac.ViewOrganization, org(w.a), []identity.User{w.super, w.auditor, w.adminA, w.memberA, w.inB1, w.adminB}},
+		{rbac.ChangeOrganization, org(w.a), []identity.User{w.super, w.adminA}},
+		{"delete_organization", org(w.b), []identity.User{w.super, w.adminB}},
+		{rbac.MemberOrganization, org(w.a), []identity.User{w.super, w.adminA, w.memberA}},
+		// 團隊 A1：組織的角色涵蓋組織下的團隊（Organization Member 含 view_team）。
+		{rbac.ViewTeam, team(w.a1), []identity.User{w.super, w.auditor, w.adminA, w.memberA, w.inA1}},
+		{"change_team", team(w.a1), []identity.User{w.super, w.adminA}},
+		{"change_team", team(w.a2), []identity.User{w.super, w.adminA, w.adminA2}},
+		{rbac.MemberTeam, team(w.b1), []identity.User{w.super, w.inB1, w.adminB}},
+		// add_team 檢查組織；add_organization 只看全域。
+		{"add_team", org(w.a), []identity.User{w.super, w.adminA}},
+		{"add_organization", nil, []identity.User{w.super}},
+	}
+	everyone := []identity.User{w.super, w.auditor, w.adminA, w.memberA, w.inA1, w.adminA2, w.inB1, w.adminB, w.outsider}
+	for _, tt := range tests {
+		for _, u := range everyone {
+			want := slices.ContainsFunc(tt.yes, func(y identity.User) bool { return y.ID == u.ID })
+			if got := w.has(u, tt.perm, tt.obj); got != want {
+				t.Errorf("Has(%s, %s, %v) = %t, want %t", u.Username, tt.perm, tt.obj, got, want)
+			}
+		}
+	}
+
+	ctx := t.Context()
+	if ok, err := w.rbac.HasGlobal(ctx, w.auditor, rbac.ViewTeam); err != nil || !ok {
+		t.Errorf("auditor HasGlobal(view_team) = %t, %v", ok, err)
+	}
+	if ok, _ := w.rbac.HasGlobal(ctx, w.adminA, rbac.ViewTeam); ok {
+		t.Error("org admin has global view_team")
+	}
+	for u, want := range map[*identity.User]bool{&w.adminA: true, &w.memberA: false, &w.super: true} {
+		if ok, err := w.rbac.HasAnywhere(ctx, *u, "add_team"); err != nil || ok != want {
+			t.Errorf("HasAnywhere(%s, add_team) = %t, %v", u.Username, ok, err)
+		}
+	}
+
+	// 團隊的角色被取消後，成員立即失去繼承的權限。
+	if err := w.rbac.UnassignTeam(ctx, w.orgViewerRoleDefID, w.b1.ID, &w.a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w.has(w.inB1, rbac.ViewOrganization, org(w.a)) {
+		t.Error("team member still has the team's role after unassign")
+	}
+}
+
+func (w *world) names(cond query.Cond, schema *query.Schema) []string {
+	w.t.Helper()
+	ctx := w.t.Context()
+	q := query.New(schema)
+	if cond != nil {
+		q.And(cond)
+	}
+	var names []string
+	switch schema {
+	case identity.OrganizationSchema:
+		items, err := w.ids.ListOrganizations(ctx, q, -1, 0)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		for _, o := range items {
+			names = append(names, o.Name)
+		}
+	case identity.TeamSchema:
+		items, err := w.ids.ListTeams(ctx, q, -1, 0)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		for _, tm := range items {
+			names = append(names, tm.Name)
+		}
+	case identity.UserSchema:
+		items, err := w.ids.ListUsers(ctx, q, -1, 0)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		for _, u := range items {
+			names = append(names, u.Username)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestVisible(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	visible := func(u identity.User, perm string, schema *query.Schema) []string {
+		t.Helper()
+		c, err := w.rbac.Visible(ctx, u, perm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w.names(c, schema)
+	}
+	tests := []struct {
+		u           identity.User
+		orgs, teams []string
+		noCondition bool
+	}{
+		{w.super, []string{"A", "B"}, []string{"A1", "A2", "B1"}, true},
+		{w.auditor, []string{"A", "B"}, []string{"A1", "A2", "B1"}, true},
+		{w.adminA, []string{"A"}, []string{"A1", "A2"}, false},
+		{w.memberA, []string{"A"}, []string{"A1", "A2"}, false},
+		{w.inA1, nil, []string{"A1"}, false},
+		{w.adminA2, nil, []string{"A2"}, false},
+		{w.inB1, []string{"A"}, []string{"B1"}, false},
+		{w.adminB, []string{"A", "B"}, []string{"B1"}, false},
+		{w.outsider, nil, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.u.Username, func(t *testing.T) {
+			if got := visible(tt.u, rbac.ViewOrganization, identity.OrganizationSchema); !slices.Equal(got, tt.orgs) {
+				t.Errorf("organizations = %v, want %v", got, tt.orgs)
+			}
+			if got := visible(tt.u, rbac.ViewTeam, identity.TeamSchema); !slices.Equal(got, tt.teams) {
+				t.Errorf("teams = %v, want %v", got, tt.teams)
+			}
+			c, err := w.rbac.Visible(ctx, tt.u, rbac.ViewTeam)
+			if err != nil || (c == nil) != tt.noCondition {
+				t.Errorf("Visible condition = %v, %v", c, err)
+			}
+		})
+	}
+}
+
+func TestVisibleUsersAndTeams(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	users := func(u identity.User) []string {
+		t.Helper()
+		c, err := w.rbac.VisibleUsers(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w.names(c, identity.UserSchema)
+	}
+	teams := func(u identity.User) []string {
+		t.Helper()
+		c, err := w.rbac.VisibleTeams(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w.names(c, identity.TeamSchema)
+	}
+	all := []string{"adminA", "adminA2", "adminB", "auditor", "inA1", "inB1", "memberA", "outsider", "super"}
+	allTeams := []string{"A1", "A2", "B1"}
+
+	// superuser、auditor 與組織管理員（ORG_ADMINS_CAN_SEE_ALL_USERS 預設 true）看得到所有使用者與團隊。
+	for _, u := range []identity.User{w.super, w.auditor, w.adminA, w.adminB} {
+		if got := users(u); !slices.Equal(got, all) {
+			t.Errorf("users visible to %s = %v", u.Username, got)
+		}
+		if got := teams(u); !slices.Equal(got, allTeams) {
+			t.Errorf("teams visible to %s = %v", u.Username, got)
+		}
+	}
+	// 組織成員：看得到的組織（A）的成員（adminA、memberA）、superuser 與自己。
+	if got := users(w.memberA); !slices.Equal(got, []string{"adminA", "memberA", "super"}) {
+		t.Errorf("users visible to memberA = %v", got)
+	}
+	// inB1 透過團隊看得到組織 A，所以看得到 A 的成員。
+	if got := users(w.inB1); !slices.Equal(got, []string{"adminA", "inB1", "memberA", "super"}) {
+		t.Errorf("users visible to inB1 = %v", got)
+	}
+	if got := users(w.outsider); !slices.Equal(got, []string{"outsider", "super"}) {
+		t.Errorf("users visible to outsider = %v", got)
+	}
+	if got := teams(w.memberA); !slices.Equal(got, []string{"A1", "A2"}) {
+		t.Errorf("teams visible to memberA = %v", got)
+	}
+
+	// ORG_ADMINS_CAN_SEE_ALL_USERS 為 false 時，組織管理員只看得到自己組織的成員與團隊。
+	w.setting("ORG_ADMINS_CAN_SEE_ALL_USERS", false)
+	if got := users(w.adminA); !slices.Equal(got, []string{"adminA", "memberA", "super"}) {
+		t.Errorf("users visible to adminA = %v", got)
+	}
+	if got := teams(w.adminA); !slices.Equal(got, []string{"A1", "A2"}) {
+		t.Errorf("teams visible to adminA = %v", got)
+	}
+	if got := users(w.auditor); !slices.Equal(got, all) {
+		t.Errorf("users visible to auditor = %v", got)
+	}
+}
+
+func TestCanChangeUser(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	can := func(actor, target identity.User) bool {
+		t.Helper()
+		ok, err := w.rbac.CanChangeUser(ctx, actor, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	tests := []struct {
+		actor, target identity.User
+		want          bool
+	}{
+		{w.super, w.memberA, true},
+		{w.super, w.super, true},
+		{w.adminA, w.super, false},    // 不能修改 superuser
+		{w.adminA, w.memberA, true},   // memberA 只屬於 A
+		{w.adminA, w.adminA, true},    // 自己
+		{w.adminA, w.outsider, false}, // 不屬於任何組織
+		{w.adminA, w.inA1, false},     // 團隊成員不是組織成員
+		{w.adminB, w.memberA, false},
+		{w.memberA, w.adminA, false},
+		{w.auditor, w.memberA, false}, // auditor 只有 view
+	}
+	for _, tt := range tests {
+		if got := can(tt.actor, tt.target); got != tt.want {
+			t.Errorf("CanChangeUser(%s, %s) = %t, want %t", tt.actor.Username, tt.target.Username, got, tt.want)
+		}
+	}
+	// 屬於多個組織時，要能管理每一個組織。
+	w.assignUser("Organization Member", w.memberA, &w.b.ID)
+	if can(w.adminA, w.memberA) {
+		t.Error("adminA can change a user who is also a member of B")
+	}
+	w.assignUser("Organization Admin", w.adminA, &w.b.ID)
+	if !can(w.adminA, w.memberA) {
+		t.Error("adminA cannot change a member of A and B after becoming admin of both")
+	}
+
+	// MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser 可以修改（包括自己）。
+	w.setting("MANAGE_ORGANIZATION_AUTH", false)
+	if can(w.adminA, w.memberA) || can(w.memberA, w.memberA) || !can(w.super, w.memberA) {
+		t.Error("MANAGE_ORGANIZATION_AUTH=false not honored")
+	}
+	if ok, _ := w.rbac.CanAddUser(ctx, w.adminA); ok {
+		t.Error("CanAddUser with MANAGE_ORGANIZATION_AUTH=false")
+	}
+	w.setting("MANAGE_ORGANIZATION_AUTH", true)
+	for u, want := range map[*identity.User]bool{&w.super: true, &w.adminA: true, &w.memberA: false, &w.auditor: false} {
+		if ok, err := w.rbac.CanAddUser(ctx, *u); err != nil || ok != want {
+			t.Errorf("CanAddUser(%s) = %t, %v", u.Username, ok, err)
+		}
+	}
+}
