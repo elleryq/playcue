@@ -65,6 +65,7 @@ func TestRegisterOptionsWithActions(t *testing.T) {
 			fields := map[string]render.FieldInfo{"id": id, "name": name, "password": password, "kind": kind, "tags": tags}
 			return render.Actions{"GET": fields, "POST": fields}, nil
 		},
+		OnError: func(http.ResponseWriter, *http.Request, error) {},
 	})
 
 	rec := httptest.NewRecorder()
@@ -128,6 +129,19 @@ func TestRegisterRejectsHeadAndOptionsHandlers(t *testing.T) {
 			Register(http.NewServeMux(), "/x/{$}", Endpoint{Handlers: map[string]http.HandlerFunc{m: noop}})
 		})
 	}
+}
+
+// Actions 的錯誤要由呼叫端以自己的 logger 處理（ADR 0018），沒有 OnError 是程式錯誤。
+func TestRegisterRequiresOnError(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("expected panic")
+		}
+	}()
+	Register(http.NewServeMux(), "/x/{$}", Endpoint{
+		Handlers: map[string]http.HandlerFunc{http.MethodGet: noop},
+		Actions:  func(*http.Request) (any, error) { return nil, nil },
+	})
 }
 
 func TestRegisterMethodNotAllowed(t *testing.T) {

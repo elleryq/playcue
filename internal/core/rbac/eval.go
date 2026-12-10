@@ -214,9 +214,11 @@ func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond
 
 // CanChangeUser 回傳 actor 能不能修改 target 的資料（修改、重設密碼、刪除）：
 // superuser 可以；不能修改 superuser；MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser；
-// 可以修改自己；否則 target 至少屬於一個組織，且 actor 的管理範圍涵蓋 target 所有的權限：
-// target 的每個有效指派（自己的與所屬團隊的）都在 actor 有 change permission 的物件上，
-// 有全域指派（例如 Platform Auditor）時只有 superuser 能修改。
+// 可以修改自己；否則 target 至少屬於一個組織，且 actor 的權限涵蓋 target 所有的權限：
+//
+//   - target 有全域指派（例如 Platform Auditor）時，只有 superuser 能修改。
+//   - target 的每個有效指派（自己的與所屬團隊的）所在的物件 o：actor 對 o 有 change_<type>，
+//     而且指派的角色中的每個 permission，actor 在 o 上（全域、o 本身或 o 的父物件）也都有。
 //
 // DAB 的 can_change_user 只檢查 target 所屬的組織，組織管理者能藉由重設密碼取得 target
 // 在組織以外的權限；這裡比 DAB 嚴格（ADR 0026）。
@@ -245,28 +247,27 @@ func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User
 	if actor.ID == target.ID && selfEdit {
 		return true, nil
 	}
-	globals := map[string]bool{}
-	for _, name := range typeOrder {
-		all, err := s.HasGlobal(ctx, actor, "change_"+name)
-		if err != nil {
-			return false, err
-		}
-		globals[name] = all
-	}
 	return s.exists(ctx, func(arg argFunc) string {
-		// covered 是 target 的指派 e 落在 actor 有 change permission 的物件上的條件。
-		// 全域指派（content_type 為 NULL）不在其中。
-		var covered []string
+		// holds 是 actor 在 e 的物件上擁有 need.permission 的條件：全域指派、在物件本身，
+		// 或在物件的父物件上。
+		var holds strings.Builder
+		holds.WriteString("a.content_type IS NULL OR (a.content_type = e.content_type AND a.object_id = e.object_id)")
 		for _, name := range typeOrder {
-			c := "e.content_type = " + quote(name)
-			if !globals[name] {
-				c += " AND e.object_id IN (" + accessibleIDsSQL(arg, actor.ID, "change_"+name) + ")"
+			if t := types[name]; t.parent != "" {
+				holds.WriteString(" OR (e.content_type = " + quote(t.name) + " AND a.content_type = " + quote(t.parent) +
+					" AND a.object_id = (SELECT x." + t.parentColumn + " FROM " + t.table + " x WHERE x.id = e.object_id))")
 			}
-			covered = append(covered, "("+c+")")
 		}
+		// need 是 e 要求 actor 擁有的 permission：角色中的每個 permission，加上 change_<type>。
+		// 全域指派的 content_type 為 NULL，由外層的條件拒絕。
 		return "SELECT 1 WHERE EXISTS (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")" +
 			" AND NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, target.ID) + ") e" +
-			" WHERE e.content_type IS NULL OR NOT (" + strings.Join(covered, " OR ") + "))"
+			" CROSS JOIN LATERAL (SELECT tp.permission FROM role_definition_permissions tp" +
+			" WHERE tp.role_definition_id = e.role_definition_id" +
+			" UNION SELECT 'change_' || e.content_type) need" +
+			" WHERE e.content_type IS NULL OR NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, actor.ID) + ") a" +
+			" JOIN role_definition_permissions ap ON ap.role_definition_id = a.role_definition_id" +
+			" AND ap.permission = need.permission WHERE " + holds.String() + "))"
 	})
 }
 

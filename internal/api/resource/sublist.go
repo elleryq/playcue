@@ -49,7 +49,7 @@ func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *Sub
 	if s.Associate != nil || s.Disassociate != nil || s.Create != nil {
 		m[http.MethodPost] = h.post
 	}
-	endpoint.Register(mux, prefix+s.Parent.Path+"/{key}/"+s.Path+"/{$}", endpoint.Endpoint{
+	e := endpoint.Endpoint{
 		Name:         s.Name,
 		Description:  s.Description,
 		Handlers:     m,
@@ -58,7 +58,11 @@ func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *Sub
 		Types:        []string{s.Child.Schema.Type},
 		SearchFields: s.Child.Schema.Search,
 		MaxPageSize:  a.MaxPageSize,
-	})
+	}
+	if a.SimpleMetadata {
+		e.Types, e.SearchFields, e.MaxPageSize = nil, nil, 0
+	}
+	endpoint.Register(mux, prefix+s.Parent.Path+"/{key}/"+s.Path+"/{$}", e)
 }
 
 type subHandlers[P, T any] struct {

@@ -68,6 +68,13 @@ func NewSessions(conn db.DBTX, secure bool) *Sessions {
 	return &Sessions{q: db.New(conn), secure: secure}
 }
 
+// WithTx 回傳在交易 tx 中執行的 Sessions，例如修改密碼與刪除 session 在同一個交易中。
+func (s *Sessions) WithTx(tx pgx.Tx) *Sessions {
+	c := *s
+	c.q = s.q.WithTx(tx)
+	return &c
+}
+
 // Age 回傳執行期設定 SESSION_COOKIE_AGE（閒置逾時）。
 func Age(ctx context.Context, s *settings.Store) (time.Duration, error) {
 	secs, err := s.Int(ctx, "SESSION_COOKIE_AGE")

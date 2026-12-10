@@ -42,6 +42,9 @@ func New(conn Conn, s *settings.Store) *Service {
 	return &Service{conn: conn, q: db.New(conn), settings: s}
 }
 
+// WithTx 回傳在交易 tx 中執行的 Service，例如在鎖住物件後重新檢查權限。
+func (s *Service) WithTx(tx pgx.Tx) *Service { return New(tx, s.settings) }
+
 // inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, q *db.Queries) error) error {
 	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error { return fn(tx, s.q.WithTx(tx)) })

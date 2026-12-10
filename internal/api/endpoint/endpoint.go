@@ -2,7 +2,6 @@ package endpoint
 
 import (
 	"fmt"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -30,7 +29,7 @@ type Endpoint struct {
 	// render.SimpleActions（DRF 的 SimpleMetadata）；回傳 nil 時不輸出。
 	// 沒有可描述的欄位（例如 ping）時為 nil。
 	Actions func(*http.Request) (any, error)
-	// OnError 寫出 Actions 回傳的錯誤；nil 時以 slog.Default() 記錄並回 500。
+	// OnError 寫出 Actions 回傳的錯誤；有 Actions 時必須設定（logger 由呼叫端提供，ADR 0018）。
 	OnError func(http.ResponseWriter, *http.Request, error)
 	// Types、SearchFields、MaxPageSize 是 AWX 加在 metadata 的資訊：
 	// 這個 endpoint 處理的物件 type、?search= 比對的欄位、列表的每頁筆數上限。
@@ -55,6 +54,9 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 		if _, ok := e.Handlers[m]; ok {
 			panic(fmt.Sprintf("endpoint %s: %s is provided by Register and must not be in handlers", pattern, m))
 		}
+	}
+	if e.Actions != nil && e.OnError == nil {
+		panic(fmt.Sprintf("endpoint %s: Actions without OnError", pattern))
 	}
 	allowed := allowedMethods(e.Handlers)
 	allow := strings.Join(allowed, ", ")
@@ -89,11 +91,7 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 		if e.Actions != nil {
 			a, err := e.Actions(r)
 			if err != nil {
-				if e.OnError != nil {
-					e.OnError(w, r, err)
-				} else {
-					render.ServerError(w, r, slog.Default(), err)
-				}
+				e.OnError(w, r, err)
 				return
 			}
 			md.Actions = a
