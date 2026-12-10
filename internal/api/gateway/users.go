@@ -244,7 +244,7 @@ func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identi
 
 // updateUser 修改使用者。權限先以讀取到的 cur 檢查（沒有權限時不必計算密碼雜湊），再於交易中
 // 鎖住使用者、以最新的內容重新檢查並寫入，避免檢查與寫入之間被修改（例如被升為 superuser
-// 或取得新的角色）。修改密碼時，同一個交易中刪除使用者其他的 session（ADR 0026）。
+// 或取得新的角色，ADR 0027）。修改密碼時，同一個交易中刪除使用者其他的 session（ADR 0026）。
 func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) (user, error) {
 	actor := currentUser(ctx)
 	if err := canChange(ctx, s.RBAC, actor, cur.User); err != nil {

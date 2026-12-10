@@ -221,7 +221,7 @@ func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond
 //     而且指派的角色中的每個 permission，actor 在 o 上（全域、o 本身或 o 的父物件）也都有。
 //
 // DAB 的 can_change_user 只檢查 target 所屬的組織，組織管理者能藉由重設密碼取得 target
-// 在組織以外的權限；這裡比 DAB 嚴格（ADR 0026）。
+// 在組織以外的權限；這裡比 DAB 嚴格（ADR 0026、0027）。
 func (s *Service) CanChangeUser(ctx context.Context, actor, target identity.User) (bool, error) {
 	return s.canChangeUser(ctx, actor, target, true)
 }
