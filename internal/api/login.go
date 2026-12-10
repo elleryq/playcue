@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/elleryq/playcue/internal/api/gateway"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -17,7 +18,8 @@ import (
 
 // loginPrefixes 是提供 login/、logout/ 的前綴：AWX 的 /api/，以及 awxkit 以
 // /api/controller/ 為 API base 時使用的路徑（ADR 0024）。
-var loginPrefixes = []string{"/api/", "/api/controller/"}
+// gateway API 的 login/、logout/ 也使用同一套處理（ADR 0026）。
+var loginPrefixes = []string{"/api/", "/api/controller/", gateway.Prefix}
 
 // defaultNext 是沒有（或不接受）next 時轉址的目的地，與 AWX 的 logout 相同。
 const defaultNext = "/api/"
@@ -38,6 +40,12 @@ type loginHandler struct {
 // login 以帳號密碼建立 session：POST 表單或 JSON 的 username、password、next。
 // 成功時設定 cookie、更新 last_login，並 302 轉址到 next。
 func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
+	// AAP 的 UI 登入前先 GET gateway 的 login/，要回 2xx（ADR 0026）。
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, gateway.Prefix) {
+		w.Header().Set("Allow", "GET, POST")
+		render.JSON(w, http.StatusOK, struct{}{})
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		render.MethodNotAllowed(w, r)

@@ -2,6 +2,7 @@ package endpoint
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -25,9 +26,12 @@ type Endpoint struct {
 	// Handlers 依 HTTP 方法提供 handler。有 GET 時也會處理 HEAD；
 	// OPTIONS 由 Register 自動提供。不可包含 HEAD 或 OPTIONS。
 	Handlers map[string]http.HandlerFunc
-	// Actions 回傳 OPTIONS metadata 中的 actions（方法 → 欄位資訊）。
+	// Actions 回傳 OPTIONS metadata 中的 actions：render.Actions（AWX）或
+	// render.SimpleActions（DRF 的 SimpleMetadata）；回傳 nil 時不輸出。
 	// 沒有可描述的欄位（例如 ping）時為 nil。
-	Actions func(*http.Request) render.Actions
+	Actions func(*http.Request) (any, error)
+	// OnError 寫出 Actions 回傳的錯誤；nil 時以 slog.Default() 記錄並回 500。
+	OnError func(http.ResponseWriter, *http.Request, error)
 	// Types、SearchFields、MaxPageSize 是 AWX 加在 metadata 的資訊：
 	// 這個 endpoint 處理的物件 type、?search= 比對的欄位、列表的每頁筆數上限。
 	Types        []string
@@ -83,7 +87,16 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 			MaxPageSize:  e.MaxPageSize,
 		}
 		if e.Actions != nil {
-			md.Actions = e.Actions(r)
+			a, err := e.Actions(r)
+			if err != nil {
+				if e.OnError != nil {
+					e.OnError(w, r, err)
+				} else {
+					render.ServerError(w, r, slog.Default(), err)
+				}
+				return
+			}
+			md.Actions = a
 		}
 		render.JSON(w, http.StatusOK, md)
 	}))

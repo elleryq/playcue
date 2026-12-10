@@ -61,9 +61,9 @@ func TestRegisterOptionsWithActions(t *testing.T) {
 		Name:        "Widgets",
 		Description: "List widgets.",
 		Handlers:    map[string]http.HandlerFunc{http.MethodGet: noop, http.MethodPost: noop},
-		Actions: func(*http.Request) render.Actions {
+		Actions: func(*http.Request) (any, error) {
 			fields := map[string]render.FieldInfo{"id": id, "name": name, "password": password, "kind": kind, "tags": tags}
-			return render.Actions{"GET": fields, "POST": fields}
+			return render.Actions{"GET": fields, "POST": fields}, nil
 		},
 	})
 

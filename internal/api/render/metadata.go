@@ -12,11 +12,12 @@ import (
 // AWX 另外依 view 加上 related_search_fields 與 object_roles，
 // 等有對應的功能（跨關聯搜尋、舊的角色 API）時再加入。
 type Metadata struct {
-	Name         string   `json:"name"`
-	Description  string   `json:"description"`
-	Renders      []string `json:"renders"`
-	Parses       []string `json:"parses"`
-	Actions      Actions  `json:"actions,omitempty"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Renders     []string `json:"renders"`
+	Parses      []string `json:"parses"`
+	// Actions 是 Actions（AWX）或 SimpleActions（DRF 的 SimpleMetadata）；nil 時不輸出。
+	Actions      any      `json:"actions,omitempty"`
 	Types        []string `json:"types,omitempty"`
 	SearchFields []string `json:"search_fields,omitempty"`
 	MaxPageSize  int      `json:"max_page_size,omitempty"`

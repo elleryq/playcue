@@ -17,6 +17,7 @@ import (
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
+	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
 )
@@ -85,12 +86,15 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", c.Listen, err)
 	}
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	handler := api.NewHandler(api.Options{
 		Version:  resolveVersion(),
 		Node:     node,
-		Settings: settings.NewStore(settings.NewDefaultRegistry(), pool, logger),
+		Settings: st,
 		Users:    identity.New(pool, password.Default(), logger),
+		RBAC:     rbac.New(pool, st),
 		Sessions: sessions,
+		DB:       pool,
 		Logger:   logger,
 	})
 	return serveHTTP(ctx, ln, handler, logger)

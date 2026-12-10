@@ -125,9 +125,9 @@ func newServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 	orgs := &resource.Resource[org]{
 		ListName: "Organization List", DetailName: "Organization Detail", Path: "organizations",
 		Schema: orgSchema,
-		Fields: map[string]render.FieldInfo{
-			"id":   {Type: "integer", Label: "ID", ReadOnly: true},
-			"name": {Type: "string", Label: "Name", Required: true, MaxLength: new(512)},
+		Fields: []render.Field{
+			{Name: "id", Info: render.FieldInfo{Type: "integer", Label: "ID", ReadOnly: true}},
+			{Name: "name", Info: render.FieldInfo{Type: "string", Label: "Name", Required: true, MaxLength: new(512)}},
 		},
 		List: func(ctx context.Context, q *query.Query, limit, offset int) ([]org, error) {
 			return store.List[org](ctx, pool, q, "{t}.id, {t}.name, {t}.description", limit, offset)

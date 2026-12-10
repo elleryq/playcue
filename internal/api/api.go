@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/elleryq/playcue/internal/api/controller"
+	"github.com/elleryq/playcue/internal/api/gateway"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/settings"
 )
 
@@ -19,8 +21,11 @@ type Options struct {
 	Node     string // 這個行程的節點名稱，回報在 X-API-Node 與 ping
 	Settings *settings.Store
 	Users    *identity.Service
+	RBAC     *rbac.Service
 	Sessions *auth.Sessions
-	Logger   *slog.Logger
+	// DB 開啟需要交易的寫入（例如同時修改使用者與密碼）。
+	DB     gateway.DB
+	Logger *slog.Logger
 }
 
 // NewHandler 建立 API 的 http.Handler。
@@ -32,7 +37,13 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	chain := auth.Chain{
 		// 先看 Authorization header，再看 session cookie（ADR 0024）。
 		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger},
-		&auth.SessionAuth{Sessions: o.Sessions, Users: o.Users, Settings: o.Settings, CSRF: csrf},
+		&auth.SessionAuth{
+			Sessions: o.Sessions, Users: o.Users, Settings: o.Settings, CSRF: csrf,
+			// 查詢剩餘時間不延長 session（ADR 0026）。
+			NoRefresh: func(r *http.Request) bool {
+				return r.URL.Path == gateway.SessionPath && r.Method != http.MethodPost
+			},
+		},
 	}
 
 	mux := http.NewServeMux()
@@ -40,6 +51,10 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)
 	}
+	g := &gateway.Server{
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Settings: o.Settings, Logger: o.Logger,
+	}
+	g.Register(mux)
 	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, logger: o.Logger}
 	for _, prefix := range loginPrefixes {
 		mux.HandleFunc(prefix+"login/{$}", l.login)

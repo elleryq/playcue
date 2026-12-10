@@ -140,6 +140,17 @@ func (s *Sessions) refresh(ctx context.Context, sess *Session) error {
 	return nil
 }
 
+// Extend 延長 session 的到期時間（不論剩餘時間），例如 gateway API 的 POST session/。
+// session 在這之間過期或被刪除時回傳 core.ErrNotFound。
+func (s *Sessions) Extend(ctx context.Context, sess *Session) error {
+	sess.stale = true
+	err := s.refresh(ctx, sess)
+	if errors.Is(err, errNoSession) {
+		return core.ErrNotFound
+	}
+	return err
+}
+
 // Delete 刪除 token 對應的 session；不存在時不視為錯誤。
 func (s *Sessions) Delete(ctx context.Context, token string) error {
 	if !validToken(token) {
@@ -152,6 +163,15 @@ func (s *Sessions) Delete(ctx context.Context, token string) error {
 // DeleteUser 刪除使用者所有的 session（例如修改密碼後），回傳刪除的數量。
 func (s *Sessions) DeleteUser(ctx context.Context, userID int64) (int64, error) {
 	return s.q.DeleteUserSessions(ctx, userID)
+}
+
+// DeleteOtherUser 刪除使用者除了 keep（目前請求的 session）以外所有的 session，回傳刪除的數量。
+// keep 為 nil 時刪除全部（同 DeleteUser）。用於修改密碼（ADR 0026）。
+func (s *Sessions) DeleteOtherUser(ctx context.Context, userID int64, keep *Session) (int64, error) {
+	if keep == nil {
+		return s.DeleteUser(ctx, userID)
+	}
+	return s.q.DeleteOtherUserSessions(ctx, db.DeleteOtherUserSessionsParams{UserID: userID, KeyHash: keyHash(keep.Token)})
 }
 
 // DeleteExpired 刪除已過期的 session，回傳刪除的數量。
@@ -218,6 +238,9 @@ type SessionAuth struct {
 	Users    *identity.Service
 	Settings *settings.Store
 	CSRF     *http.CrossOriginProtection
+	// NoRefresh 回傳 true 的請求不延長 session，例如查詢剩餘時間的 GET session/
+	// （客戶端定期輪詢，若延長就永遠不會閒置逾時，ADR 0026）。nil 表示一律延長。
+	NoRefresh func(*http.Request) bool
 }
 
 // Authenticate 實作 Authenticator。
@@ -248,6 +271,9 @@ func (a *SessionAuth) Authenticate(r *http.Request) (*Identity, error) {
 	// CSRF 在延長之前檢查：被拒絕的請求不延長 session。
 	if err := a.CSRF.Check(r); err != nil {
 		return nil, ErrCSRF
+	}
+	if a.NoRefresh != nil && a.NoRefresh(r) {
+		sess.stale = false
 	}
 	err = a.Sessions.refresh(ctx, sess)
 	if errors.Is(err, errNoSession) {

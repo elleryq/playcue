@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/query"
@@ -209,10 +212,26 @@ func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond
 	return s.Visible(ctx, u, ViewTeam)
 }
 
-// CanChangeUser 回傳 actor 能不能修改 target 的資料（同 DAB 的 can_change_user）：
+// CanChangeUser 回傳 actor 能不能修改 target 的資料（修改、重設密碼、刪除）：
 // superuser 可以；不能修改 superuser；MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser；
-// 可以修改自己；否則 target 至少屬於一個組織，且 actor 對 target 所屬的每個組織都有 change_organization。
+// 可以修改自己；否則 target 至少屬於一個組織，且 actor 的管理範圍涵蓋 target 所有的權限：
+// target 的每個有效指派（自己的與所屬團隊的）都在 actor 有 change permission 的物件上，
+// 有全域指派（例如 Platform Auditor）時只有 superuser 能修改。
+//
+// DAB 的 can_change_user 只檢查 target 所屬的組織，組織管理者能藉由重設密碼取得 target
+// 在組織以外的權限；這裡比 DAB 嚴格（ADR 0026）。
 func (s *Service) CanChangeUser(ctx context.Context, actor, target identity.User) (bool, error) {
+	return s.canChangeUser(ctx, actor, target, true)
+}
+
+// CanAdministerUser 同 CanChangeUser，但修改自己不算（DAB 的 can_change_user 以
+// can_self_edit=False 呼叫，ALLOW_USER_EMAIL_SELF_EDIT 等為預設的 false）：
+// 用於只有管理者能修改的欄位，例如 email 與 username。
+func (s *Service) CanAdministerUser(ctx context.Context, actor, target identity.User) (bool, error) {
+	return s.canChangeUser(ctx, actor, target, false)
+}
+
+func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User, selfEdit bool) (bool, error) {
 	switch {
 	case actor.IsSuperuser:
 		return true, nil
@@ -223,21 +242,56 @@ func (s *Service) CanChangeUser(ctx context.Context, actor, target identity.User
 	if err != nil || !manage {
 		return false, err
 	}
-	if actor.ID == target.ID {
+	if actor.ID == target.ID && selfEdit {
 		return true, nil
 	}
-	global, err := s.HasGlobal(ctx, actor, ChangeOrganization)
-	if err != nil {
-		return false, err
+	globals := map[string]bool{}
+	for _, name := range typeOrder {
+		all, err := s.HasGlobal(ctx, actor, "change_"+name)
+		if err != nil {
+			return false, err
+		}
+		globals[name] = all
 	}
 	return s.exists(ctx, func(arg argFunc) string {
-		orgs := accessibleIDsSQL(arg, target.ID, MemberOrganization)
-		if global {
-			return orgs
+		// covered 是 target 的指派 e 落在 actor 有 change permission 的物件上的條件。
+		// 全域指派（content_type 為 NULL）不在其中。
+		var covered []string
+		for _, name := range typeOrder {
+			c := "e.content_type = " + quote(name)
+			if !globals[name] {
+				c += " AND e.object_id IN (" + accessibleIDsSQL(arg, actor.ID, "change_"+name) + ")"
+			}
+			covered = append(covered, "("+c+")")
 		}
-		return "SELECT 1 WHERE EXISTS (" + orgs + ") AND NOT EXISTS (" + orgs +
-			" EXCEPT " + accessibleIDsSQL(arg, actor.ID, ChangeOrganization) + ")"
+		return "SELECT 1 WHERE EXISTS (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")" +
+			" AND NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, target.ID) + ") e" +
+			" WHERE e.content_type IS NULL OR NOT (" + strings.Join(covered, " OR ") + "))"
 	})
+}
+
+// PlatformAuditors 回傳 userIDs 中有 Platform Auditor（內建的全域角色）指派的使用者，
+// 給 API 的 is_platform_auditor 使用。團隊不能擁有全域角色（ADR 0025），只看使用者自己的指派。
+func (s *Service) PlatformAuditors(ctx context.Context, userIDs []int64) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.conn.Query(ctx, "SELECT DISTINCT a.user_id FROM role_user_assignments a "+
+		"JOIN role_definitions rd ON rd.id = a.role_definition_id "+
+		"WHERE a.content_type IS NULL AND rd.managed AND rd.name = $1 AND a.user_id = ANY ($2::bigint[])",
+		PlatformAuditor, userIDs)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out, nil
 }
 
 // CanAddUser 回傳使用者能不能建立使用者（同 DAB 的 AnsibleBaseUserPermissions）：superuser，

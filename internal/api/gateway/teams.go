@@ -1,0 +1,207 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/core"
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// team 是列表中的團隊、它的共同欄位與所屬組織的摘要。
+type team struct {
+	identity.Team
+	common
+	org *orgSummary
+}
+
+type orgSummary struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+type teamSummary struct {
+	ModifiedBy   *userSummary `json:"modified_by,omitempty"`
+	CreatedBy    *userSummary `json:"created_by,omitempty"`
+	Organization *orgSummary  `json:"organization,omitempty"`
+}
+
+type teamJSON struct {
+	ID            int64             `json:"id"`
+	URL           string            `json:"url"`
+	Related       map[string]string `json:"related"`
+	SummaryFields teamSummary       `json:"summary_fields"`
+	Created       time.Time         `json:"created"`
+	CreatedBy     *int64            `json:"created_by"`
+	Modified      time.Time         `json:"modified"`
+	ModifiedBy    *int64            `json:"modified_by"`
+	Name          string            `json:"name"`
+	Organization  int64             `json:"organization"`
+	Description   string            `json:"description"`
+}
+
+// msgNoObjectPermission 是 django-ansible-base 的 check_related_permissions 的訊息。
+const msgNoObjectPermission = "You do not have permission to use this object."
+
+func teamFields() []render.Field {
+	return append(commonFields(),
+		render.Field{Name: "name", Info: render.FieldInfo{
+			Type: "string", Required: true, Label: "Name", HelpText: "The name of this resource.", MaxLength: new(512),
+		}},
+		render.Field{Name: "organization", Info: render.FieldInfo{
+			Type: "field", Required: true, Label: "Organization", HelpText: "The organization of this team.",
+		}},
+		render.Field{Name: "description", Info: render.FieldInfo{
+			Type: "string", Label: "Description", HelpText: "The team description.",
+		}},
+	)
+}
+
+func (s *Server) teams() *resource.Resource[team] {
+	return &resource.Resource[team]{
+		ListName: "Team List", DetailName: "Team Detail", Path: "teams",
+		Schema:   identity.TeamSchema,
+		Fields:   teamFields(),
+		NamedURL: [][]string{{"name"}, {"organization__name"}},
+		List:     s.listTeams,
+		Count:    s.Users.CountTeams,
+		Visible: func(ctx context.Context) (query.Cond, error) {
+			return s.RBAC.VisibleTeams(ctx, currentUser(ctx))
+		},
+		ID:     func(t team) int64 { return t.ID },
+		Render: renderTeam,
+		Create: s.createTeam,
+		Update: s.updateTeam,
+		Delete: func(ctx context.Context, t team) error {
+			if err := s.require(ctx, rbac.DeleteTeam, rbac.TypeTeam, t.ID); err != nil {
+				return err
+			}
+			return s.Users.DeleteTeam(ctx, t.ID)
+		},
+		// 同 AnsibleBaseObjectPermissions.abstract_create_permission：在任一個組織上有 add_team。
+		CanCreate: func(ctx context.Context) (bool, error) {
+			return s.RBAC.HasAnywhere(ctx, currentUser(ctx), rbac.AddTeam)
+		},
+		CanUpdate: func(ctx context.Context, t team) (bool, error) {
+			return s.RBAC.Has(ctx, currentUser(ctx), rbac.ChangeTeam, &rbac.Object{Type: rbac.TypeTeam, ID: t.ID})
+		},
+	}
+}
+
+func (s *Server) listTeams(ctx context.Context, q *query.Query, limit, offset int) ([]team, error) {
+	items, err := s.Users.ListTeams(ctx, q, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	cs, err := s.withCommon(ctx, len(items), func(i int) (*int64, *int64) {
+		return items[i].CreatedByID, items[i].ModifiedByID
+	})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(items))
+	for i, t := range items {
+		ids[i] = t.OrganizationID
+	}
+	oq := query.New(identity.OrganizationSchema)
+	oq.And(idIn(ids))
+	orgs, err := s.Users.ListOrganizations(ctx, oq, -1, 0)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[int64]*orgSummary, len(orgs))
+	for _, o := range orgs {
+		names[o.ID] = &orgSummary{ID: o.ID, Name: o.Name}
+	}
+	out := make([]team, len(items))
+	for i := range items {
+		out[i] = team{items[i], cs[i], names[items[i].OrganizationID]}
+	}
+	return out, nil
+}
+
+func renderTeam(c *resource.Context, t team) any {
+	return teamJSON{
+		ID: t.ID, URL: c.URL("teams", t.ID),
+		Related: relatedLinks(c, t.CreatedByID, t.ModifiedByID, map[string]string{
+			"organization": c.URL("organizations", t.OrganizationID),
+		}),
+		SummaryFields: teamSummary{ModifiedBy: t.modifiedBy, CreatedBy: t.createdBy, Organization: t.org},
+		Created:       t.Created, CreatedBy: t.CreatedByID, Modified: t.Modified, ModifiedBy: t.ModifiedByID,
+		Name: t.Name, Organization: t.OrganizationID, Description: t.Description,
+	}
+}
+
+// teamInput 從請求內容取出團隊的欄位，沒有出現的欄位保留 t 原本的值。組織不存在時是驗證錯誤。
+func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity.Team) error {
+	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: 512}); ok {
+		t.Name = v
+	}
+	if id, ok := p.Ref("organization", resource.RefField{Required: true}); ok && id != nil {
+		_, err := s.Users.GetOrganization(ctx, *id)
+		switch {
+		case errors.Is(err, core.ErrNotFound):
+			p.RefNotFound("organization", *id)
+		case err != nil:
+			return err
+		default:
+			t.OrganizationID = *id
+		}
+	}
+	if v, ok := p.String("description", resource.StringField{AllowBlank: true}); ok {
+		t.Description = v
+	}
+	return p.Err()
+}
+
+// requireAddTeam 檢查使用者能在組織中建立團隊（django-ansible-base 的 check_related_permissions：
+// 父物件的欄位需要 add_team），沒有時回 403 與欄位的訊息。
+func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
+	ok, err := s.RBAC.Has(ctx, currentUser(ctx), rbac.AddTeam, &rbac.Object{Type: rbac.TypeOrganization, ID: orgID})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return &resource.PermissionError{Fields: map[string][]string{"organization": {msgNoObjectPermission}}}
+	}
+	return nil
+}
+
+func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, error) {
+	var t identity.Team
+	if err := s.teamInput(ctx, p, &t); err != nil {
+		return team{}, err
+	}
+	if err := s.requireAddTeam(ctx, t.OrganizationID); err != nil {
+		return team{}, err
+	}
+	created, err := s.Users.CreateTeam(ctx, actorID(ctx), t)
+	if err != nil {
+		return team{}, err
+	}
+	return reload(ctx, s.teams(), created.ID)
+}
+
+func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) (team, error) {
+	if err := s.require(ctx, rbac.ChangeTeam, rbac.TypeTeam, cur.ID); err != nil {
+		return team{}, err
+	}
+	t := cur.Team
+	if err := s.teamInput(ctx, p, &t); err != nil {
+		return team{}, err
+	}
+	if t.OrganizationID != cur.OrganizationID {
+		if err := s.requireAddTeam(ctx, t.OrganizationID); err != nil {
+			return team{}, err
+		}
+	}
+	if _, err := s.Users.UpdateTeam(ctx, actorID(ctx), t); err != nil {
+		return team{}, err
+	}
+	return reload(ctx, s.teams(), cur.ID)
+}

@@ -11,12 +11,20 @@ const (
 	TypeTeam         = "team"
 )
 
+// PlatformAuditor 是內建的全域角色，擁有所有物件的 view permission。
+const PlatformAuditor = "Platform Auditor"
+
 // Permission 的 codename 為 "<動作>_<資源類型>"，例如 view_team。
 const (
+	AddOrganization    = "add_organization"
 	ViewOrganization   = "view_organization"
 	ChangeOrganization = "change_organization"
+	DeleteOrganization = "delete_organization"
 	MemberOrganization = "member_organization"
+	AddTeam            = "add_team"
 	ViewTeam           = "view_team"
+	ChangeTeam         = "change_team"
+	DeleteTeam         = "delete_team"
 	MemberTeam         = "member_team"
 )
 
@@ -144,7 +152,7 @@ func ManagedRoles() []ManagedRole {
 	sortPerms(orgAdmin)
 	teamAdmin := AllowedPermissions(TypeTeam)[TypeTeam]
 	return []ManagedRole{
-		{"Platform Auditor", "Has view permissions to all objects", "", sorted(auditor)},
+		{PlatformAuditor, "Has view permissions to all objects", "", sorted(auditor)},
 		{
 			"Organization Admin", "Has all permissions to a single organization and all objects inside of it",
 			TypeOrganization, orgAdmin,

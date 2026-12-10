@@ -25,5 +25,9 @@ DELETE FROM sessions WHERE key_hash = @key_hash;
 -- name: DeleteUserSessions :execrows
 DELETE FROM sessions WHERE user_id = @user_id;
 
+-- name: DeleteOtherUserSessions :execrows
+-- 刪除使用者除了 key_hash 以外的 session（修改自己的密碼時保留目前的 session）。
+DELETE FROM sessions WHERE user_id = @user_id AND key_hash <> @key_hash;
+
 -- name: DeleteExpiredSessions :execrows
 DELETE FROM sessions WHERE expires <= now();
