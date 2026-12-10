@@ -299,6 +299,44 @@ func TestCanChangeUser(t *testing.T) {
 			t.Errorf("CanChangeUser(%s, %s) = %t, want %t", tt.actor.Username, tt.target.Username, got, tt.want)
 		}
 	}
+	// actor 的管理範圍要涵蓋 target 所有的權限（比 DAB 嚴格，ADR 0026）。
+	escalate := func(name string, assign func(u identity.User)) {
+		t.Helper()
+		u := w.user(name, false)
+		w.assignUser("Organization Member", u, &w.a.ID)
+		if !can(w.adminA, u) {
+			t.Fatalf("%s: adminA cannot change a plain member of A", name)
+		}
+		assign(u)
+		if can(w.adminA, u) {
+			t.Errorf("%s: adminA can change a user with permissions outside A", name)
+		}
+		if !can(w.super, u) {
+			t.Errorf("%s: superuser cannot change the user", name)
+		}
+	}
+	escalate("globalRole", func(u identity.User) { w.assignUser("Platform Auditor", u, nil) })
+	escalate("teamAdminB1", func(u identity.User) { w.assignUser("Team Admin", u, &w.b1.ID) })
+	escalate("viaTeamB1", func(u identity.User) { w.assignUser("Team Member", u, &w.b1.ID) })
+	// 團隊的角色也算：c 是 B1 的成員、B1 在 A 上有 Org Viewer；只管理 B1 不夠。
+	c := w.user("teamRoleOnA", false)
+	w.assignUser("Organization Member", c, &w.b.ID)
+	w.assignUser("Team Member", c, &w.b1.ID)
+	if can(w.adminB, c) {
+		t.Error("adminB can change a user whose team has a role on A")
+	}
+	// 管理範圍內的團隊角色不影響。
+	d := w.user("teamAdminA2", false)
+	w.assignUser("Organization Member", d, &w.a.ID)
+	w.assignUser("Team Admin", d, &w.a2.ID)
+	if !can(w.adminA, d) {
+		t.Error("adminA cannot change a member of A who is admin of A2")
+	}
+	// auditor 自己仍可以修改自己。
+	if !can(w.auditor, w.auditor) {
+		t.Error("auditor cannot change self")
+	}
+
 	// 屬於多個組織時，要能管理每一個組織。
 	w.assignUser("Organization Member", w.memberA, &w.b.ID)
 	if can(w.adminA, w.memberA) {

@@ -75,6 +75,12 @@
 - **物件的操作**：
   - 修改需要 `change_*`，刪除需要 `delete_*`。沒有權限但看得到時回 403，看不到時回 404（`AnsibleBaseObjectPermissions.has_object_permission`）。
   - 使用者的修改與刪除以 `CanChangeUser` 判斷；刪除自己時回 403 `You can't delete yourself`。
+- **修改使用者的範圍比 DAB 嚴格**：
+  - DAB 的 `can_change_user` 只要求組織管理者管理 target 所屬的每個組織，不看 target 的其他權限。組織管理者可以重設這種使用者的密碼並以他登入，取得 target 在組織以外的權限（例如 Platform Auditor 能看到所有物件，或其他組織的 Team Admin）。
+  - Playcue 的 `CanChangeUser` 另外要求 actor 的管理範圍涵蓋 target 所有的權限：
+    - target 有全域指派時，只有 superuser 能修改，比照 superuser。
+    - target 的每個有效指派（自己的與所屬團隊的）都要在 actor 有 `change_<type>` 的物件上。例如 target 是其他組織的團隊成員時，組織管理者不能修改。
+  - 這個限制套用在修改（含密碼）、刪除，以及 `email`、`username` 的檢查。修改自己不受影響。
 - **建立**：
   - 組織：全域的 `add_organization`。
   - 使用者：`CanAddUser`。
@@ -119,6 +125,7 @@
 ## 後果
 
 - 權限的語意與平台閘道相同，collection 與 UI 的預期（403／404 的區分、OPTIONS 的 actions）可以沿用。
+- 修改使用者的範圍比 DAB 嚴格，平台閘道上組織管理者做得到的部分操作（例如重設 Platform Auditor 或跨組織使用者的密碼）在 Playcue 會回 403，要由 superuser 處理。
 - 新增 gateway 的資源時，表示與權限都沿用這裡的做法；`related` 隨端點增加。
 - 無法以公開資料確認、可能與實際不同的部分，以 collection 的整合測試確認，有差異時再調整：
   - `summary_fields` 的完整內容。

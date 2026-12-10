@@ -444,6 +444,18 @@ func TestUsers(t *testing.T) {
 	want(t, e.do(&e.adminA, http.MethodPatch, v1+"users/"+id(carol.ID)+"/", map[string]any{"first_name": "C"}), http.StatusForbidden)
 	want(t, e.do(&e.adminA, http.MethodPatch, v1+"users/"+id(e.super.ID)+"/", map[string]any{"first_name": "S"}), http.StatusForbidden)
 
+	// 對方在組織以外有權限（全域角色）時，組織管理者不能修改、重設密碼或刪除（ADR 0026）。
+	dave := e.user("dave", false)
+	e.assign("Organization Member", dave, &e.orgA.ID)
+	e.assign("Platform Auditor", dave, nil)
+	dp := v1 + "users/" + id(dave.ID) + "/"
+	want(t, e.do(&e.adminA, http.MethodPatch, dp, map[string]any{"password": "stolen"}), http.StatusForbidden)
+	want(t, e.do(&e.adminA, http.MethodDelete, dp, nil), http.StatusForbidden)
+	if _, err := e.ids.Authenticate(t.Context(), "dave", "stolen"); err == nil {
+		t.Error("adminA reset the password of a platform auditor")
+	}
+	want(t, e.do(&e.super, http.MethodPatch, dp, map[string]any{"first_name": "D"}), http.StatusOK)
+
 	// 刪除：不能刪除自己。
 	m = want(t, e.do(&e.memberA, http.MethodDelete, me, nil), http.StatusForbidden)
 	if m["detail"] != "You can't delete yourself" {

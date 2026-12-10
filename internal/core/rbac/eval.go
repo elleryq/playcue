@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -211,9 +212,14 @@ func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond
 	return s.Visible(ctx, u, ViewTeam)
 }
 
-// CanChangeUser 回傳 actor 能不能修改 target 的資料（同 DAB 的 can_change_user）：
+// CanChangeUser 回傳 actor 能不能修改 target 的資料（修改、重設密碼、刪除）：
 // superuser 可以；不能修改 superuser；MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser；
-// 可以修改自己；否則 target 至少屬於一個組織，且 actor 對 target 所屬的每個組織都有 change_organization。
+// 可以修改自己；否則 target 至少屬於一個組織，且 actor 的管理範圍涵蓋 target 所有的權限：
+// target 的每個有效指派（自己的與所屬團隊的）都在 actor 有 change permission 的物件上，
+// 有全域指派（例如 Platform Auditor）時只有 superuser 能修改。
+//
+// DAB 的 can_change_user 只檢查 target 所屬的組織，組織管理者能藉由重設密碼取得 target
+// 在組織以外的權限；這裡比 DAB 嚴格（ADR 0026）。
 func (s *Service) CanChangeUser(ctx context.Context, actor, target identity.User) (bool, error) {
 	return s.canChangeUser(ctx, actor, target, true)
 }
@@ -239,17 +245,28 @@ func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User
 	if actor.ID == target.ID && selfEdit {
 		return true, nil
 	}
-	global, err := s.HasGlobal(ctx, actor, ChangeOrganization)
-	if err != nil {
-		return false, err
+	globals := map[string]bool{}
+	for _, name := range typeOrder {
+		all, err := s.HasGlobal(ctx, actor, "change_"+name)
+		if err != nil {
+			return false, err
+		}
+		globals[name] = all
 	}
 	return s.exists(ctx, func(arg argFunc) string {
-		orgs := accessibleIDsSQL(arg, target.ID, MemberOrganization)
-		if global {
-			return orgs
+		// covered 是 target 的指派 e 落在 actor 有 change permission 的物件上的條件。
+		// 全域指派（content_type 為 NULL）不在其中。
+		var covered []string
+		for _, name := range typeOrder {
+			c := "e.content_type = " + quote(name)
+			if !globals[name] {
+				c += " AND e.object_id IN (" + accessibleIDsSQL(arg, actor.ID, "change_"+name) + ")"
+			}
+			covered = append(covered, "("+c+")")
 		}
-		return "SELECT 1 WHERE EXISTS (" + orgs + ") AND NOT EXISTS (" + orgs +
-			" EXCEPT " + accessibleIDsSQL(arg, actor.ID, ChangeOrganization) + ")"
+		return "SELECT 1 WHERE EXISTS (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")" +
+			" AND NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, target.ID) + ") e" +
+			" WHERE e.content_type IS NULL OR NOT (" + strings.Join(covered, " OR ") + "))"
 	})
 }
 
