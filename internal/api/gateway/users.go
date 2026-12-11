@@ -161,9 +161,15 @@ func (c userChanges) apply(u identity.User) identity.User {
 	return u
 }
 
-// userInput 從請求內容取出使用者的欄位。
-// 非 superuser 把 is_superuser 設為 true 時回傳 ErrPermissionDenied（DAB 的 validate_is_superuser）。
-func userInput(ctx context.Context, p *resource.Payload) (userChanges, error) {
+// userInput 從請求內容取出使用者的欄位，並依 DRF serializer 的順序檢查欄位層級的權限
+// （checkFields）。target 為 nil 表示建立。
+//
+// DRF 依欄位順序驗證：欄位本身的錯誤（必填、長度、格式）先累積，欄位的 validate_<field> 丟出
+// PermissionDenied 時立即回 403，不論其他欄位是否有錯；欄位本身不合法時不會呼叫
+// validate_<field>，也就不會因為這個欄位回 403。帳號與 email 的格式在這裡以 identity 寫入時
+// 的規則先檢查，與其他欄位錯誤一起回傳。帳號的唯一性仍在寫入時才檢查：非管理者把帳號改成
+// 已存在的帳號時回 403，DRF 則是 400（UniqueValidator 屬於欄位驗證）。
+func userInput(ctx context.Context, rb *rbac.Service, actor identity.User, target *identity.User, p *resource.Payload) (userChanges, error) {
 	var c userChanges
 	str := func(name string, f resource.StringField) *string {
 		if v, ok := p.String(name, f); ok {
@@ -177,10 +183,29 @@ func userInput(ctx context.Context, p *resource.Payload) (userChanges, error) {
 	c.lastName = str("last_name", resource.StringField{AllowBlank: true, MaxLength: maxName})
 	c.password = str("password", resource.StringField{MaxLength: maxPassword, KeepWhitespace: true})
 	if v, ok := p.Bool("is_superuser", resource.BoolField{}); ok {
-		if v && !currentUser(ctx).IsSuperuser {
-			return c, resource.ErrPermissionDenied
-		}
 		c.isSuperuser = &v
+	}
+
+	var base identity.User
+	if target != nil {
+		base = *target
+	}
+	errs := identity.ValidateUser(c.apply(base))
+	valid := c // 只含本身合法的欄位，給 checkFields 使用
+	for name, v := range map[string]**string{
+		"username": &valid.username, "email": &valid.email,
+		"first_name": &valid.firstName, "last_name": &valid.lastName,
+	} {
+		if *v == nil || len(errs[name]) == 0 {
+			continue
+		}
+		for _, msg := range errs[name] {
+			p.AddError(name, msg)
+		}
+		*v = nil
+	}
+	if err := checkFields(ctx, rb, actor, target, valid); err != nil {
+		return c, err
 	}
 	return c, p.Err()
 }
@@ -198,7 +223,7 @@ func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, err
 	if err := canAdd(ctx, rb, actor, userChanges{}); err != nil {
 		return user{}, err
 	}
-	c, err := userInput(ctx, p)
+	c, err := userInput(ctx, rb, actor, nil, p)
 	if err != nil {
 		return user{}, err
 	}
@@ -228,16 +253,16 @@ func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, err
 	return reload(ctx, s.users(), created.ID)
 }
 
-// canAdd 檢查 actor 能不能建立 c 描述的使用者：CanAddUser，以及只有 superuser 能設定 is_superuser。
+// canAdd 檢查 actor 能不能建立 c 描述的使用者：CanAddUser，再檢查欄位（checkFields）。
 func canAdd(ctx context.Context, rb *rbac.Service, actor identity.User, c userChanges) error {
 	ok, err := rb.CanAddUser(ctx, actor)
 	if err != nil {
 		return err
 	}
-	if !ok || (c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser) {
+	if !ok {
 		return resource.ErrPermissionDenied
 	}
-	return nil
+	return checkFields(ctx, rb, actor, nil, c)
 }
 
 // canChange 檢查 actor 能不能修改 target；不能時回傳 ErrPermissionDenied。
@@ -252,37 +277,41 @@ func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.Use
 	return nil
 }
 
-// canApply 檢查 actor 能不能對 target 套用 c：只有 superuser 能設定 is_superuser、CanChangeUser，以及 DAB 的
-// UsernameAdminOnlyMixin、EmailAdminOnlyMixin（只有管理者能修改，不含修改自己）。
+// canApply 檢查 actor 能不能對 target 套用 c：CanChangeUser，再檢查欄位（checkFields）。
+// 交易中以鎖住後的 actor 與 target 再檢查一次，擋住 actor 在這段期間被取消 superuser 後
+// 把自己或別人升為 superuser 等變更。
 func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
-	// userInput 以驗證當下的 actor 檢查 is_superuser；交易中以鎖住後的 actor 再檢查一次，
-	// 擋住 actor 在這段期間被取消 superuser 後把自己或別人升為 superuser。
-	if c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser {
-		return resource.ErrPermissionDenied
-	}
 	if err := canChange(ctx, rb, actor, target); err != nil {
 		return err
 	}
-	return canSetAdminOnly(ctx, rb, actor, target, c)
+	return checkFields(ctx, rb, actor, &target, c)
 }
 
-// canSetAdminOnly 檢查 c 中只有管理者能修改的欄位（username、email）。
-func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
-	u := c.apply(target)
-	if u.Username == target.Username && u.Email == target.Email {
-		return nil
+// checkFields 依 serializer 的欄位順序（username、email、is_superuser）檢查只有特定使用者能
+// 設定的欄位，回傳第一個 403：
+//   - username、email：DAB 的 UsernameAdminOnlyMixin、EmailAdminOnlyMixin，只有管理者能修改
+//     （不含修改自己）；建立（target 為 nil）時不檢查。
+//   - is_superuser：DAB 的 validate_is_superuser，只有 superuser 能設為 true。
+func checkFields(ctx context.Context, rb *rbac.Service, actor identity.User, target *identity.User, c userChanges) error {
+	if target != nil {
+		u := c.apply(*target)
+		if u.Username != target.Username || u.Email != target.Email {
+			admin, err := rb.CanAdministerUser(ctx, actor, *target)
+			switch {
+			case err != nil:
+				return err
+			case admin:
+			case u.Username != target.Username:
+				return &resource.PermissionError{Detail: msgUsernameAdminOnly}
+			default:
+				return &resource.PermissionError{Detail: msgEmailAdminOnly}
+			}
+		}
 	}
-	admin, err := rb.CanAdministerUser(ctx, actor, target)
-	switch {
-	case err != nil:
-		return err
-	case admin:
-		return nil
-	case u.Username != target.Username:
-		return &resource.PermissionError{Detail: msgUsernameAdminOnly}
-	default:
-		return &resource.PermissionError{Detail: msgEmailAdminOnly}
+	if c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser {
+		return resource.ErrPermissionDenied
 	}
+	return nil
 }
 
 // lockUsers 在交易中鎖住 target 與 actor，回傳兩者最新的內容。
@@ -333,11 +362,8 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 	if err := canChange(ctx, rb, actor, cur.User); err != nil {
 		return user{}, err
 	}
-	c, err := userInput(ctx, p)
+	c, err := userInput(ctx, rb, actor, &cur.User, p)
 	if err != nil {
-		return user{}, err
-	}
-	if err := canSetAdminOnly(ctx, rb, actor, cur.User, c); err != nil {
 		return user{}, err
 	}
 	var hash identity.PasswordHash

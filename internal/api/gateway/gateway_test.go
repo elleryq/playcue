@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -491,6 +493,61 @@ func TestUsers(t *testing.T) {
 		t.Errorf("me = %v", m)
 	}
 	want(t, e.do(nil, http.MethodGet, v1+"me/", nil), http.StatusUnauthorized)
+}
+
+// TestUserFieldErrorOrder 對照 DRF 的 Serializer.to_internal_value：欄位依序驗證，欄位本身的錯誤
+// 先累積，validate_<field> 的 PermissionDenied 立即回 403（不論其他欄位是否有錯）；欄位本身
+// 不合法時不呼叫 validate_<field>。欄位順序為 username、email、…、is_superuser（#45）。
+func TestUserFieldErrorOrder(t *testing.T) {
+	e := newEnv(t)
+	long := strings.Repeat("x", 151)
+	self := v1 + "users/" + id(e.memberA.ID) + "/"
+	cases := []struct {
+		name   string
+		actor  *identity.User
+		method string
+		path   string
+		body   map[string]any
+		status int
+		detail string   // 403 的 detail；空字串表示不檢查
+		fields []string // 400 的欄位
+	}{
+		{"email 403 先於其他欄位的錯誤", &e.memberA, http.MethodPatch, self,
+			map[string]any{"email": "m2@example.com", "first_name": long}, http.StatusForbidden, "Email updates are restricted to administrators.", nil},
+		{"username 403 先於 is_superuser 403", &e.memberA, http.MethodPatch, self,
+			map[string]any{"is_superuser": true, "username": "m2"}, http.StatusForbidden, "Username updates are restricted to administrators.", nil},
+		{"username 格式錯誤時不檢查 username 的權限", &e.memberA, http.MethodPatch, self,
+			map[string]any{"username": "bad name!"}, http.StatusBadRequest, "", []string{"username"}},
+		{"email 格式錯誤時改由 is_superuser 回 403", &e.memberA, http.MethodPatch, self,
+			map[string]any{"email": "nope", "is_superuser": true}, http.StatusForbidden, "You do not have permission to perform this action.", nil},
+		{"is_superuser 403 先於其他欄位的錯誤", &e.memberA, http.MethodPatch, self,
+			map[string]any{"is_superuser": true, "last_name": long}, http.StatusForbidden, "", nil},
+		{"建立：is_superuser 403 先於格式錯誤", &e.adminA, http.MethodPost, v1 + "users/",
+			map[string]any{"username": "bad name!", "is_superuser": true}, http.StatusForbidden, "", nil},
+		{"格式錯誤與其他欄位錯誤一起回傳", &e.adminA, http.MethodPatch, self,
+			map[string]any{"email": "nope", "first_name": long}, http.StatusBadRequest, "", []string{"email", "first_name"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := want(t, e.do(tc.actor, tc.method, tc.path, tc.body), tc.status)
+			if tc.detail != "" && m["detail"] != tc.detail {
+				t.Errorf("detail = %v, want %q", m["detail"], tc.detail)
+			}
+			if tc.fields != nil {
+				got := slices.Sorted(maps.Keys(m))
+				if !slices.Equal(got, tc.fields) {
+					t.Errorf("fields = %v, want %v", m, tc.fields)
+				}
+			}
+		})
+	}
+	got, err := e.ids.GetUser(t.Context(), e.memberA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Username != "memberA" || got.Email != "" || got.FirstName != "" || got.LastName != "" || got.IsSuperuser {
+		t.Errorf("memberA changed: %+v", got)
+	}
 }
 
 // login 以 gateway 的 login/ 登入，回傳 Cookie header。
