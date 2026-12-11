@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -697,6 +698,68 @@ func TestUserWriteRechecksUnderLock(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// 驗證之後、取得鎖之前 actor 被取消 superuser：不能把自己（修改自己的路徑）或別人升為 superuser。
+func TestUserUpdateRechecksSuperuserUnderLock(t *testing.T) {
+	for _, self := range []bool{true, false} {
+		t.Run(fmt.Sprintf("self=%t", self), func(t *testing.T) {
+			e := newEnv(t)
+			ctx := t.Context()
+			s2 := e.user("super2", true)
+			e.assign("Organization Admin", s2, &e.orgA.ID)
+			target := e.memberA
+			if self {
+				target = s2
+			}
+			tx, err := e.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, "UPDATE users SET is_superuser = false WHERE id = $1", s2.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := e.async(&s2, http.MethodPatch, v1+"users/"+id(target.ID)+"/", map[string]any{"is_superuser": true})
+			e.waitForLockWaiters(1)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want(t, e.await(done), http.StatusForbidden)
+			if u, err := e.ids.GetUser(ctx, target.ID); err != nil || u.IsSuperuser {
+				t.Errorf("target = %+v, %v", u, err)
+			}
+		})
+	}
+}
+
+// actor 在等鎖時被刪除（例如兩個管理者互相刪除）：視為驗證失效回 401，不是 500。
+func TestUserWriteActorDeletedUnderLock(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	admin2 := e.user("admin2", false)
+	e.assign("Organization Admin", admin2, &e.orgA.ID)
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "DELETE FROM users WHERE id = $1", admin2.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := e.async(&admin2, http.MethodDelete, v1+"users/"+id(e.memberA.ID)+"/", nil)
+	e.waitForLockWaiters(1)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.await(done)
+	want(t, rec, http.StatusUnauthorized)
+	if rec.Header().Get("WWW-Authenticate") == "" {
+		t.Error("no WWW-Authenticate")
+	}
+	if _, err := e.ids.GetUser(ctx, e.memberA.ID); err != nil {
+		t.Errorf("memberA deleted by a deleted actor: %v", err)
 	}
 }
 

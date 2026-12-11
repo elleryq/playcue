@@ -7,7 +7,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 )
@@ -117,6 +119,9 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		render.ValidationErrors(w, a.NonFieldErrorsKey, cve.Fields, cve.NonField)
 	case errors.Is(err, ErrNotFound), errors.Is(err, core.ErrNotFound):
 		render.ObjectNotFound(w, r)
+	case errors.Is(err, core.ErrUnknownActor):
+		// 操作期間 actor 被刪除（例如兩個管理者互相刪除）：視為驗證失效，不是伺服器錯誤。
+		endpoint.WriteAuthError(w, r, auth.ErrInvalidCredentials)
 	case errors.Is(err, ErrPermissionDenied):
 		render.Forbidden(w, "")
 	case isPermission(err):

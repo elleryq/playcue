@@ -87,7 +87,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
-    - 回傳 `*ValidationError`（或 `*core.ValidationError`）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
+    - 回傳 `*ValidationError`（或 `*core.ValidationError`）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，帶 `WWW-Authenticate`）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`、AWX 的 OPTIONS metadata）、`GatewayAPI`（每頁 50、`non_field_errors`、DRF 的 `SimpleMetadata`：`actions` 只有有權限的 POST／PUT，欄位依 `Fields` 的順序）。
     - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息）。
   - `render/`：DRF 相容的 JSON 回應與錯誤（`{"detail": ...}`），以及 OPTIONS 的 `Metadata`／`Actions`／`FieldInfo`。endpoint 填寫完整的 `FieldInfo`，輸出時由 `Actions.MarshalJSON` 依方法套用 AWX 的後處理（GET 不輸出 required 等、POST/PUT 省略唯讀欄位）。

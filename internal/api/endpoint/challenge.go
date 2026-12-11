@@ -32,8 +32,8 @@ func challengeFrom(ctx context.Context) Challenge {
 	return DefaultChallenge
 }
 
-// writeAuthError 回應驗證錯誤：401 帶 WWW-Authenticate，detail 加上 Hint。
-func writeAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
+// WriteAuthError 回應驗證錯誤：401 帶 WWW-Authenticate（依路徑前綴，WithChallenge），detail 加上 Hint。
+func WriteAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
 	detail := e.Detail
 	if e.Status == http.StatusUnauthorized {
 		c := challengeFrom(r.Context())

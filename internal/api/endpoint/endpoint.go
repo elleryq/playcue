@@ -66,9 +66,9 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 			st := auth.FromContext(r.Context())
 			switch {
 			case st.Err != nil:
-				writeAuthError(w, r, st.Err)
+				WriteAuthError(w, r, st.Err)
 			case st.Identity == nil && !e.Anonymous:
-				writeAuthError(w, r, auth.ErrNotAuthenticated)
+				WriteAuthError(w, r, auth.ErrNotAuthenticated)
 			default:
 				h(w, r)
 			}

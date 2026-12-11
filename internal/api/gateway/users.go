@@ -216,9 +216,14 @@ func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.Use
 	return nil
 }
 
-// canApply 檢查 actor 能不能對 target 套用 c：CanChangeUser，以及 DAB 的
+// canApply 檢查 actor 能不能對 target 套用 c：只有 superuser 能設定 is_superuser、CanChangeUser，以及 DAB 的
 // UsernameAdminOnlyMixin、EmailAdminOnlyMixin（只有管理者能修改，不含修改自己）。
 func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
+	// userInput 以驗證當下的 actor 檢查 is_superuser；交易中以鎖住後的 actor 再檢查一次，
+	// 擋住 actor 在這段期間被取消 superuser 後把自己或別人升為 superuser。
+	if c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser {
+		return resource.ErrPermissionDenied
+	}
 	if err := canChange(ctx, rb, actor, target); err != nil {
 		return err
 	}
