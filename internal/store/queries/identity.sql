@@ -18,6 +18,11 @@ RETURNING id, username, email, first_name, last_name, is_superuser, last_login, 
 -- （外鍵的 KEY SHARE）。固定順序避免兩個交易以相反的順序互相等待。
 SELECT id FROM users WHERE id = ANY (@ids::bigint[]) ORDER BY id FOR UPDATE;
 
+-- name: ShareLockUser :one
+-- 在交易中以 FOR SHARE 鎖住使用者，直到交易結束：擋住對他的修改與刪除，但不擋其他交易以他為
+-- created_by／modified_by（外鍵的 KEY SHARE 相容），給以 actor 身分建立物件前重新檢查權限使用。
+SELECT id FROM users WHERE id = @id FOR SHARE;
+
 -- name: SetUserPassword :execrows
 UPDATE users SET password = @password, modified = now(), modified_by_id = @actor_id WHERE id = @id;
 

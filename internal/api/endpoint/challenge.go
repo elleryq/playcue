@@ -32,8 +32,8 @@ func challengeFrom(ctx context.Context) Challenge {
 	return DefaultChallenge
 }
 
-// WriteAuthError 回應驗證錯誤：401 帶 WWW-Authenticate（依路徑前綴，WithChallenge），detail 加上 Hint。
-func WriteAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
+// writeAuthError 回應驗證錯誤：401 帶 WWW-Authenticate（依路徑前綴，WithChallenge），detail 加上 Hint。
+func writeAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
 	detail := e.Detail
 	if e.Status == http.StatusUnauthorized {
 		c := challengeFrom(r.Context())
@@ -41,4 +41,15 @@ func WriteAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
 		detail += c.Hint
 	}
 	render.JSON(w, e.Status, render.Detail{Detail: detail})
+}
+
+// WriteActorGone 回應操作期間目前的使用者被刪除（core.ErrUnknownActor）：視為驗證失效，回 401。
+// detail 與這個使用者下一個請求會得到的相同：以 session 驗證時 session 隨使用者刪除，
+// 回「沒有提供憑證」；Basic 等帶帳號密碼的驗證回「帳號或密碼錯誤」。
+func WriteActorGone(w http.ResponseWriter, r *http.Request) {
+	e := auth.ErrInvalidCredentials
+	if id := auth.FromContext(r.Context()).Identity; id != nil && id.Session != nil {
+		e = auth.ErrNotAuthenticated
+	}
+	writeAuthError(w, r, e)
 }

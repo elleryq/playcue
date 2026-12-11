@@ -253,6 +253,19 @@ func (q *Queries) SetUserPassword(ctx context.Context, arg SetUserPasswordParams
 	return result.RowsAffected(), nil
 }
 
+const shareLockUser = `-- name: ShareLockUser :one
+SELECT id FROM users WHERE id = $1 FOR SHARE
+`
+
+// 在交易中以 FOR SHARE 鎖住使用者，直到交易結束：擋住對他的修改與刪除，但不擋其他交易以他為
+// created_by／modified_by（外鍵的 KEY SHARE 相容），給以 actor 身分建立物件前重新檢查權限使用。
+func (q *Queries) ShareLockUser(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, shareLockUser, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const updateOrganization = `-- name: UpdateOrganization :one
 UPDATE organizations
 SET name = $1, description = $2, max_hosts = $3, modified = now(), modified_by_id = $4

@@ -61,13 +61,25 @@ func (s *Service) CreateUser(ctx context.Context, actor *int64, u User, pw strin
 	if err := validateUser(&u); err != nil {
 		return User{}, err
 	}
-	hash, err := s.hash(ctx, pw)
+	h, err := s.HashPassword(ctx, pw)
 	if err != nil {
 		return User{}, err
 	}
+	return s.CreateUserWithHash(ctx, actor, u, h)
+}
+
+// CreateUserWithHash 同 CreateUser，密碼是 HashPassword 先算好的雜湊，給在交易中建立使用者時
+// 使用（雜湊在交易外計算）。h 是零值時回傳 ErrNoPasswordHash。
+func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash) (User, error) {
+	if err := validateUser(&u); err != nil {
+		return User{}, err
+	}
+	if !h.ok {
+		return User{}, ErrNoPasswordHash
+	}
 	row, err := s.q.CreateUser(ctx, db.CreateUserParams{
 		Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
-		Password: hash, IsSuperuser: u.IsSuperuser, ActorID: actor,
+		Password: h.hash, IsSuperuser: u.IsSuperuser, ActorID: actor,
 	})
 	if err != nil {
 		return User{}, constraintError(err, userConstraints)
@@ -144,6 +156,16 @@ func (s *Service) LockUser(ctx context.Context, id int64, also ...int64) (User, 
 	}
 	if !slices.Contains(ids, id) {
 		return User{}, core.ErrNotFound
+	}
+	return s.GetUser(ctx, id)
+}
+
+// ShareLockUser 在交易中（以 WithTx 取得的 Service）以 FOR SHARE 鎖住使用者並回傳最新的內容，
+// 直到交易結束；不存在時回傳 core.ErrNotFound。鎖住期間其他交易不能修改或刪除這個使用者，
+// 但可以以他為 created_by／modified_by。給以 actor 身分建立物件前重新檢查 actor 的權限使用。
+func (s *Service) ShareLockUser(ctx context.Context, id int64) (User, error) {
+	if _, err := s.q.ShareLockUser(ctx, id); err != nil {
+		return User{}, notFound(err)
 	}
 	return s.GetUser(ctx, id)
 }

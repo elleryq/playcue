@@ -185,23 +185,59 @@ func userInput(ctx context.Context, p *resource.Payload) (userChanges, error) {
 	return c, p.Err()
 }
 
+// createUser 建立使用者。與 updateUser 相同，先以驗證當下的 actor 檢查（沒有權限時不必計算密碼
+// 雜湊），再於交易中以 FOR SHARE 鎖住 actor、以最新的內容重新檢查 CanAddUser 與 is_superuser
+// 後寫入：擋住 actor 在這段期間被取消 superuser 後仍建立 superuser。FOR SHARE 與寫入
+// created_by 時外鍵的 KEY SHARE 相容。
 func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, error) {
-	ok, err := s.RBAC.CanAddUser(ctx, currentUser(ctx))
+	actor := currentUser(ctx)
+	rb, err := s.RBAC.PinSettings(ctx)
 	if err != nil {
 		return user{}, err
 	}
-	if !ok {
-		return user{}, resource.ErrPermissionDenied
+	if err := canAdd(ctx, rb, actor, userChanges{}); err != nil {
+		return user{}, err
 	}
 	c, err := userInput(ctx, p)
 	if err != nil {
 		return user{}, err
 	}
-	created, err := s.Users.CreateUser(ctx, actorID(ctx), c.apply(identity.User{}), deref(c.password))
+	hash, err := s.Users.HashPassword(ctx, deref(c.password))
+	if err != nil {
+		return user{}, err
+	}
+	var created identity.User
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		ids := s.Users.WithTx(tx)
+		actor, err := ids.ShareLockUser(ctx, actor.ID)
+		if errors.Is(err, core.ErrNotFound) {
+			return identity.ErrUnknownActor
+		}
+		if err != nil {
+			return err
+		}
+		if err := canAdd(ctx, rb.WithTx(tx), actor, c); err != nil {
+			return err
+		}
+		created, err = ids.CreateUserWithHash(ctx, actorID(ctx), c.apply(identity.User{}), hash)
+		return err
+	})
 	if err != nil {
 		return user{}, err
 	}
 	return reload(ctx, s.users(), created.ID)
+}
+
+// canAdd 檢查 actor 能不能建立 c 描述的使用者：CanAddUser，以及只有 superuser 能設定 is_superuser。
+func canAdd(ctx context.Context, rb *rbac.Service, actor identity.User, c userChanges) error {
+	ok, err := rb.CanAddUser(ctx, actor)
+	if err != nil {
+		return err
+	}
+	if !ok || (c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser) {
+		return resource.ErrPermissionDenied
+	}
+	return nil
 }
 
 // canChange 檢查 actor 能不能修改 target；不能時回傳 ErrPermissionDenied。
@@ -258,7 +294,11 @@ func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identi
 // actor 已被刪除時回傳 identity.ErrUnknownActor。
 func lockUsers(ctx context.Context, ids *identity.Service, targetID int64, actor identity.User) (target, fresh identity.User, err error) {
 	if actor.ID == targetID {
+		// 修改自己時 target 就是 actor：被刪除時與其他「actor 被刪除」的情況相同處理。
 		target, err = ids.LockUser(ctx, targetID)
+		if errors.Is(err, core.ErrNotFound) {
+			err = identity.ErrUnknownActor
+		}
 		return target, target, err
 	}
 	if target, err = ids.LockUser(ctx, targetID, actor.ID); err != nil {

@@ -579,7 +579,7 @@ func TestUserUpdateRollback(t *testing.T) {
 	want(t, e.do(nil, http.MethodGet, v1+"me/", nil, cookie), http.StatusOK)
 }
 
-// waitForLockWaiters 等到有 n 個連線在等 FOR UPDATE 的鎖（identity.LockUser）。
+// waitForLockWaiters 等到有 n 個連線在等 FOR UPDATE／FOR SHARE 的鎖（identity.LockUser、ShareLockUser）。
 func (e *env) waitForLockWaiters(n int) {
 	e.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -587,7 +587,7 @@ func (e *env) waitForLockWaiters(n int) {
 		var got int
 		err := e.pool.QueryRow(e.t.Context(), `SELECT count(*) FROM pg_stat_activity
 			WHERE datname = current_database() AND pid <> pg_backend_pid()
-			AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`).Scan(&got)
+			AND wait_event_type = 'Lock' AND query ~ 'FOR (UPDATE|SHARE)'`).Scan(&got)
 		if err != nil {
 			e.t.Fatal(err)
 		}
@@ -621,9 +621,9 @@ func (e *env) lockUsers(ids ...int64) (release func()) {
 }
 
 // async 在背景送出請求。
-func (e *env) async(u *identity.User, method, path string, body any) <-chan *httptest.ResponseRecorder {
+func (e *env) async(u *identity.User, method, path string, body any, headers ...string) <-chan *httptest.ResponseRecorder {
 	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- e.do(u, method, path, body) }()
+	go func() { done <- e.do(u, method, path, body, headers...) }()
 	return done
 }
 
@@ -735,32 +735,85 @@ func TestUserUpdateRechecksSuperuserUnderLock(t *testing.T) {
 }
 
 // actor 在等鎖時被刪除（例如兩個管理者互相刪除）：視為驗證失效回 401，不是 500。
+// WWW-Authenticate 是 gateway 的 challenge，detail 與下一個請求相同：Basic 為帳號或密碼錯誤，
+// session（隨使用者刪除）為沒有提供憑證。
 func TestUserWriteActorDeletedUnderLock(t *testing.T) {
+	tests := []struct {
+		name    string
+		session bool
+		method  string
+		path    func(e *env) string
+		body    any
+		detail  string
+	}{
+		{"delete", false, http.MethodDelete, func(e *env) string { return v1 + "users/" + id(e.memberA.ID) + "/" }, nil, "Invalid username/password."},
+		{"create", false, http.MethodPost, func(*env) string { return v1 + "users/" }, map[string]any{"username": "x"}, "Invalid username/password."},
+		{"update by session", true, http.MethodPatch, func(e *env) string { return v1 + "users/" + id(e.memberA.ID) + "/" }, map[string]any{"first_name": "X"}, "Authentication credentials were not provided."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			ctx := t.Context()
+			admin2 := e.user("admin2", false)
+			e.assign("Organization Admin", admin2, &e.orgA.ID)
+			u, headers := &admin2, []string(nil)
+			if tt.session {
+				u, headers = nil, []string{e.login(admin2)}
+			}
+			tx, err := e.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, "DELETE FROM users WHERE id = $1", admin2.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := e.async(u, tt.method, tt.path(e), tt.body, headers...)
+			e.waitForLockWaiters(1)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			rec := e.await(done)
+			m := want(t, rec, http.StatusUnauthorized)
+			if rec.Header().Get("WWW-Authenticate") != "Session" || m["detail"] != tt.detail {
+				t.Errorf("WWW-Authenticate = %q, detail = %v", rec.Header().Get("WWW-Authenticate"), m["detail"])
+			}
+			if _, err := e.ids.GetUser(ctx, e.memberA.ID); err != nil {
+				t.Errorf("memberA: %v", err)
+			}
+			var n int
+			if err := e.pool.QueryRow(ctx, "SELECT count(*) FROM users WHERE username = 'x'").Scan(&n); err != nil || n != 0 {
+				t.Errorf("user x created by a deleted actor: %d, %v", n, err)
+			}
+		})
+	}
+}
+
+// 建立使用者時在交易中鎖住 actor 重新檢查：驗證之後被取消 superuser 的組織管理者，
+// 仍可以建立一般使用者，但不能建立 superuser。
+func TestUserCreateRechecksSuperuserUnderLock(t *testing.T) {
 	e := newEnv(t)
 	ctx := t.Context()
-	admin2 := e.user("admin2", false)
-	e.assign("Organization Admin", admin2, &e.orgA.ID)
+	s2 := e.user("super2", true)
+	e.assign("Organization Admin", s2, &e.orgA.ID)
 	tx, err := e.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "DELETE FROM users WHERE id = $1", admin2.ID); err != nil {
+	if _, err := tx.Exec(ctx, "UPDATE users SET is_superuser = false WHERE id = $1", s2.ID); err != nil {
 		t.Fatal(err)
 	}
-	done := e.async(&admin2, http.MethodDelete, v1+"users/"+id(e.memberA.ID)+"/", nil)
+	done := e.async(&s2, http.MethodPost, v1+"users/", map[string]any{"username": "x", "password": "p", "is_superuser": true})
 	e.waitForLockWaiters(1)
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	rec := e.await(done)
-	want(t, rec, http.StatusUnauthorized)
-	if rec.Header().Get("WWW-Authenticate") == "" {
-		t.Error("no WWW-Authenticate")
+	want(t, e.await(done), http.StatusForbidden)
+	if _, err := e.ids.Authenticate(ctx, "x", "p"); err == nil {
+		t.Error("a demoted superuser created a superuser")
 	}
-	if _, err := e.ids.GetUser(ctx, e.memberA.ID); err != nil {
-		t.Errorf("memberA deleted by a deleted actor: %v", err)
-	}
+	want(t, e.do(&s2, http.MethodPost, v1+"users/", map[string]any{"username": "y"}), http.StatusCreated)
 }
 
 // 交易中不向連線池要連線：連線池只有 2 條、2 個請求都在交易中等同一個使用者的鎖時，
