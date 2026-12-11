@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -9,6 +10,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -242,14 +244,26 @@ func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identi
 	}
 }
 
-// lockTarget 在交易中鎖住 target 並回傳最新的內容。寫入 modified_by 的 actor 依 id 的順序一起
-// 鎖住，避免兩個使用者互相修改時 deadlock（identity.LockUser）。
-func lockTarget(ctx context.Context, ids *identity.Service, targetID int64) (identity.User, error) {
-	var also []int64
-	if a := actorID(ctx); a != nil && *a != targetID {
-		also = append(also, *a)
+// lockUsers 在交易中鎖住 target 與 actor，回傳兩者最新的內容。
+//
+// 依 id 的順序一起鎖住（identity.LockUser）：寫入 modified_by 時外鍵檢查要對 actor 取 KEY SHARE，
+// 只鎖 target 時兩個使用者互相修改會 deadlock。actor 也以鎖住後的內容重新檢查權限，擋住請求
+// 驗證之後 actor 被取消 superuser 等變更。鎖住期間 actor 自己的其他寫入（例如 RecordLogin、
+// 以 actor 建立物件時 created_by 的 KEY SHARE）要等待，交易很短，可以接受。
+// actor 已被刪除時回傳 identity.ErrUnknownActor。
+func lockUsers(ctx context.Context, ids *identity.Service, targetID int64, actor identity.User) (target, fresh identity.User, err error) {
+	if actor.ID == targetID {
+		target, err = ids.LockUser(ctx, targetID)
+		return target, target, err
 	}
-	return ids.LockUser(ctx, targetID, also...)
+	if target, err = ids.LockUser(ctx, targetID, actor.ID); err != nil {
+		return
+	}
+	fresh, err = ids.GetUser(ctx, actor.ID)
+	if errors.Is(err, core.ErrNotFound) {
+		err = identity.ErrUnknownActor
+	}
+	return target, fresh, err
 }
 
 // updateUser 修改使用者。權限先以讀取到的 cur 檢查（沒有權限時不必計算密碼雜湊），再於交易中
@@ -258,11 +272,13 @@ func lockTarget(ctx context.Context, ids *identity.Service, targetID int64) (ide
 //
 // 權限計算的設定在交易外讀好（rbac.PinSettings），交易中不再向連線池要連線。
 //
-// 鎖只擋住對 target（與 actor）這兩列的修改與新增指派給他們的角色。以下的變更不會被擋下，
+// 鎖只擋住對 target 與 actor 這兩列的修改與新增指派給他們的角色。以下的變更不會被擋下，
 // 在檢查與寫入之間發生時以檢查時的權限為準（時間窗很小，ADR 0027 的後果另外列出團隊的指派）：
 //   - target 所屬團隊的角色指派（role_team_assignments）。
-//   - 以 UpdateRoleDefinition 替 target 持有的角色加上 permission。
+//   - 以 UpdateRoleDefinition 替 target 或 actor 持有的角色修改 permission。
 //   - actor 自己的指派被撤銷。
+//   - 權限計算的設定（MANAGE_ORGANIZATION_AUTH 等）被修改：以交易前讀到的值為準，
+//     等鎖的時間沒有上限，時間窗可能比其他項目長。
 func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) (user, error) {
 	actor := currentUser(ctx)
 	rb, err := s.RBAC.PinSettings(ctx)
@@ -288,7 +304,7 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 	}
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
-		target, err := lockTarget(ctx, ids, cur.ID)
+		target, actor, err := lockUsers(ctx, ids, cur.ID, actor)
 		if err != nil {
 			return err
 		}
@@ -323,7 +339,7 @@ func (s *Server) logoutOtherSessions(ctx context.Context, sessions *auth.Session
 	return err
 }
 
-// deleteUser 刪除使用者，與 updateUser 相同，在交易中鎖住使用者後重新檢查權限。
+// deleteUser 刪除使用者，與 updateUser 相同，在交易中鎖住 target 與 actor 後重新檢查權限。
 func (s *Server) deleteUser(ctx context.Context, u user) error {
 	actor := currentUser(ctx)
 	if actor.ID == u.ID {
@@ -338,7 +354,7 @@ func (s *Server) deleteUser(ctx context.Context, u user) error {
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
-		target, err := ids.LockUser(ctx, u.ID)
+		target, actor, err := lockUsers(ctx, ids, u.ID, actor)
 		if err != nil {
 			return err
 		}

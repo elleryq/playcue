@@ -626,41 +626,77 @@ func (e *env) async(u *identity.User, method, path string, body any) <-chan *htt
 	return done
 }
 
-// 修改、刪除使用者時在交易中鎖住使用者並重新檢查權限：檢查之後、寫入之前對方被升為
-// superuser，組織管理者的請求要被拒絕，也不能把對方降回一般使用者。
+// await 等待 async 的結果；請求卡住時很快失敗，不等到 go test 的逾時。
+func (e *env) await(done <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	e.t.Helper()
+	select {
+	case rec := <-done:
+		return rec
+	case <-time.After(10 * time.Second):
+		e.t.Fatal("request did not finish")
+		return nil
+	}
+}
+
+// 修改、刪除使用者時在交易中鎖住 target 與 actor，以最新的內容重新檢查權限。預先檢查通過之後、
+// 取得鎖之前發生以下變更時，請求要被拒絕：
+//   - target 被升為 superuser（組織管理者不能修改，也不能把他降回一般使用者）。
+//   - actor 被取消 superuser（不能再以 superuser 的權限修改）。
 func TestUserWriteRechecksUnderLock(t *testing.T) {
-	for _, tt := range []struct {
-		method string
-		body   any
-	}{
-		{http.MethodPatch, map[string]any{"password": "stolen"}},
-		{http.MethodDelete, nil},
-	} {
-		t.Run(tt.method, func(t *testing.T) {
-			e := newEnv(t)
-			ctx := t.Context()
-			tx, err := e.pool.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = tx.Rollback(ctx) }()
-			if _, err := tx.Exec(ctx, "UPDATE users SET is_superuser = true WHERE id = $1", e.memberA.ID); err != nil {
-				t.Fatal(err)
-			}
-			done := e.async(&e.adminA, tt.method, v1+"users/"+id(e.memberA.ID)+"/", tt.body)
-			e.waitForLockWaiters(1)
-			if err := tx.Commit(ctx); err != nil {
-				t.Fatal(err)
-			}
-			want(t, <-done, http.StatusForbidden)
-			u, err := e.ids.GetUser(ctx, e.memberA.ID)
-			if err != nil || !u.IsSuperuser {
-				t.Errorf("user = %+v, %v", u, err)
-			}
-			if _, err := e.ids.Authenticate(ctx, "memberA", "stolen"); err == nil {
-				t.Error("password changed after the user became a superuser")
-			}
-		})
+	type change struct {
+		name  string
+		actor func(e *env) identity.User
+		sql   string
+		user  func(e *env, actor identity.User) int64
+	}
+	changes := []change{
+		{
+			name:  "target promoted",
+			actor: func(e *env) identity.User { return e.adminA },
+			sql:   "UPDATE users SET is_superuser = true WHERE id = $1",
+			user:  func(e *env, _ identity.User) int64 { return e.memberA.ID },
+		},
+		{
+			name:  "actor demoted",
+			actor: func(e *env) identity.User { return e.user("super2", true) },
+			sql:   "UPDATE users SET is_superuser = false WHERE id = $1",
+			user:  func(_ *env, actor identity.User) int64 { return actor.ID },
+		},
+	}
+	for _, ch := range changes {
+		for _, m := range []struct {
+			method string
+			body   any
+		}{
+			{http.MethodPatch, map[string]any{"password": "stolen"}},
+			{http.MethodDelete, nil},
+		} {
+			t.Run(ch.name+"/"+m.method, func(t *testing.T) {
+				e := newEnv(t)
+				ctx := t.Context()
+				actor := ch.actor(e)
+				tx, err := e.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				if _, err := tx.Exec(ctx, ch.sql, ch.user(e, actor)); err != nil {
+					t.Fatal(err)
+				}
+				done := e.async(&actor, m.method, v1+"users/"+id(e.memberA.ID)+"/", m.body)
+				e.waitForLockWaiters(1)
+				if err := tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				want(t, e.await(done), http.StatusForbidden)
+				if _, err := e.ids.GetUser(ctx, e.memberA.ID); err != nil {
+					t.Errorf("memberA: %v", err)
+				}
+				if _, err := e.ids.Authenticate(ctx, "memberA", "stolen"); err == nil {
+					t.Error("password changed after the permission was lost")
+				}
+			})
+		}
 	}
 }
 
@@ -669,15 +705,12 @@ func TestUserWriteRechecksUnderLock(t *testing.T) {
 func TestUserUpdateDoesNotNeedPoolInTx(t *testing.T) {
 	e := newEnv(t)
 	ctx := t.Context()
-	// storetest 回傳 URL 或 keyword/value 格式的連線字串。
-	sep := " "
-	if strings.Contains(e.url, "://") {
-		sep = "?"
-		if strings.Contains(e.url, "?") {
-			sep = "&"
-		}
+	cfg, err := pgxpool.ParseConfig(e.url)
+	if err != nil {
+		t.Fatal(err)
 	}
-	small, err := store.Open(ctx, e.url+sep+"pool_max_conns=2")
+	cfg.MaxConns = 2
+	small, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,14 +723,8 @@ func TestUserUpdateDoesNotNeedPoolInTx(t *testing.T) {
 	b := e.async(&e.adminA, http.MethodPatch, path, map[string]any{"first_name": "B"})
 	e.waitForLockWaiters(2)
 	release()
-	for _, done := range []<-chan *httptest.ResponseRecorder{a, b} {
-		select {
-		case rec := <-done:
-			want(t, rec, http.StatusOK)
-		case <-time.After(10 * time.Second):
-			t.Fatal("request is stuck waiting for a pool connection inside the transaction")
-		}
-	}
+	want(t, e.await(a), http.StatusOK)
+	want(t, e.await(b), http.StatusOK)
 }
 
 // 兩個管理者同時互相修改：寫入 modified_by 時外鍵檢查要鎖住 actor，target 與 actor 依 id 的
@@ -711,6 +738,6 @@ func TestMutualUserUpdateNoDeadlock(t *testing.T) {
 	b := e.async(&admin2, http.MethodPatch, v1+"users/"+id(e.adminA.ID)+"/", map[string]any{"first_name": "B"})
 	e.waitForLockWaiters(2)
 	release()
-	want(t, <-a, http.StatusOK)
-	want(t, <-b, http.StatusOK)
+	want(t, e.await(a), http.StatusOK)
+	want(t, e.await(b), http.StatusOK)
 }

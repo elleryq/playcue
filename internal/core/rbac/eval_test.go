@@ -472,3 +472,35 @@ func TestWithTxRequiresPinnedSettings(t *testing.T) {
 		t.Errorf("CanChangeUser in tx = %t, %v", ok, err)
 	}
 }
+
+// 所有讀設定的公開方法，在 pinned 的 Service 上都不會因為設定沒有讀好而失敗：
+// 新增讀取的設定時要加進 policySettings。以非 superuser 呼叫，才會走到讀設定的路徑。
+func TestPinnedSettingsCoverAllReads(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	pinned, err := w.rbac.PinSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rb := pinned.WithTx(tx)
+	checks := map[string]func() error{
+		"CanChangeUser": func() error { _, err := rb.CanChangeUser(ctx, w.adminA, w.memberA); return err },
+		"CanAdministerUser": func() error {
+			_, err := rb.CanAdministerUser(ctx, w.adminA, w.memberA)
+			return err
+		},
+		"CanAddUser":   func() error { _, err := rb.CanAddUser(ctx, w.adminA); return err },
+		"VisibleUsers": func() error { _, err := rb.VisibleUsers(ctx, w.memberA); return err },
+		"VisibleTeams": func() error { _, err := rb.VisibleTeams(ctx, w.memberA); return err },
+	}
+	for name, check := range checks {
+		if err := check(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

@@ -48,6 +48,7 @@ func New(conn Conn, s *settings.Store) *Service {
 }
 
 // PinSettings 回傳先讀好權限計算所需設定的 Service，之後不再讀取設定，給 WithTx 使用。
+// 只給單一請求使用，不要保存：之後修改的設定不會反映在回傳的 Service 中。
 func (s *Service) PinSettings(ctx context.Context) (*Service, error) {
 	pinned := map[string]bool{}
 	for _, key := range policySettings {
@@ -82,7 +83,9 @@ func (s *Service) setting(ctx context.Context, key string) (bool, error) {
 	if s.pinned != nil {
 		v, ok := s.pinned[key]
 		if !ok {
-			panic("rbac: setting " + key + " is not in policySettings")
+			// 程式錯誤（新增讀取的設定沒有加進 policySettings）；回傳錯誤讓 API 回 500，
+			// 不在請求中 panic。TestPinnedSettingsCoverAllReads 檢查所有讀設定的方法。
+			return false, fmt.Errorf("rbac: setting %s is not in policySettings", key)
 		}
 		return v, nil
 	}
