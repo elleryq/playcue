@@ -52,16 +52,9 @@ sqlc:
 
 test:
   stage: test
-  tags: [k8s]
   services:
     - name: postgres:17
       alias: postgres
-      # 映像檔原本以 root 啟動，再以 gosu 切換成 postgres。Ubuntu 26.04（kernel 7.0）的
-      # AppArmor 不允許 containerd 的容器內執行緒互相送訊號，gosu（Go）切換身分時會卡住，
-      # postgres 不會啟動（#51）。改以單執行緒的 setpriv 先切換身分，docker-entrypoint.sh
-      # 以 postgres 執行時不會再呼叫 gosu。
-      entrypoint: ["setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "docker-entrypoint.sh"]
-      command: ["postgres"]
   variables:
     POSTGRES_DB: playcue_test
     POSTGRES_USER: playcue
@@ -77,7 +70,7 @@ test:
         [ "$i" = 60 ] && { echo "postgres 在 120 秒內沒有開啟 5432 port" >&2; exit 1; }
         sleep 2
       done
-    - go test -race $(go list ./... | grep -v executortest)
+    - make test
 
 # 與實際的 ansible-runner worker 做相容測試（internal/runner 與 executortest，見 ADR 0006）。
 # 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
