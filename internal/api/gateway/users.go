@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -9,6 +10,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -183,23 +185,59 @@ func userInput(ctx context.Context, p *resource.Payload) (userChanges, error) {
 	return c, p.Err()
 }
 
+// createUser 建立使用者。與 updateUser 相同，先以驗證當下的 actor 檢查（沒有權限時不必計算密碼
+// 雜湊），再於交易中以 FOR SHARE 鎖住 actor、以最新的內容重新檢查 CanAddUser 與 is_superuser
+// 後寫入：擋住 actor 在這段期間被取消 superuser 後仍建立 superuser。FOR SHARE 與寫入
+// created_by 時外鍵的 KEY SHARE 相容。
 func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, error) {
-	ok, err := s.RBAC.CanAddUser(ctx, currentUser(ctx))
+	actor := currentUser(ctx)
+	rb, err := s.RBAC.PinSettings(ctx)
 	if err != nil {
 		return user{}, err
 	}
-	if !ok {
-		return user{}, resource.ErrPermissionDenied
+	if err := canAdd(ctx, rb, actor, userChanges{}); err != nil {
+		return user{}, err
 	}
 	c, err := userInput(ctx, p)
 	if err != nil {
 		return user{}, err
 	}
-	created, err := s.Users.CreateUser(ctx, actorID(ctx), c.apply(identity.User{}), deref(c.password))
+	hash, err := s.Users.HashPassword(ctx, deref(c.password))
+	if err != nil {
+		return user{}, err
+	}
+	var created identity.User
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		ids := s.Users.WithTx(tx)
+		actor, err := ids.ShareLockUser(ctx, actor.ID)
+		if errors.Is(err, core.ErrNotFound) {
+			return identity.ErrUnknownActor
+		}
+		if err != nil {
+			return err
+		}
+		if err := canAdd(ctx, rb.WithTx(tx), actor, c); err != nil {
+			return err
+		}
+		created, err = ids.CreateUserWithHash(ctx, actorID(ctx), c.apply(identity.User{}), hash)
+		return err
+	})
 	if err != nil {
 		return user{}, err
 	}
 	return reload(ctx, s.users(), created.ID)
+}
+
+// canAdd 檢查 actor 能不能建立 c 描述的使用者：CanAddUser，以及只有 superuser 能設定 is_superuser。
+func canAdd(ctx context.Context, rb *rbac.Service, actor identity.User, c userChanges) error {
+	ok, err := rb.CanAddUser(ctx, actor)
+	if err != nil {
+		return err
+	}
+	if !ok || (c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser) {
+		return resource.ErrPermissionDenied
+	}
+	return nil
 }
 
 // canChange 檢查 actor 能不能修改 target；不能時回傳 ErrPermissionDenied。
@@ -214,9 +252,14 @@ func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.Use
 	return nil
 }
 
-// canApply 檢查 actor 能不能對 target 套用 c：CanChangeUser，以及 DAB 的
+// canApply 檢查 actor 能不能對 target 套用 c：只有 superuser 能設定 is_superuser、CanChangeUser，以及 DAB 的
 // UsernameAdminOnlyMixin、EmailAdminOnlyMixin（只有管理者能修改，不含修改自己）。
 func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
+	// userInput 以驗證當下的 actor 檢查 is_superuser；交易中以鎖住後的 actor 再檢查一次，
+	// 擋住 actor 在這段期間被取消 superuser 後把自己或別人升為 superuser。
+	if c.isSuperuser != nil && *c.isSuperuser && !actor.IsSuperuser {
+		return resource.ErrPermissionDenied
+	}
 	if err := canChange(ctx, rb, actor, target); err != nil {
 		return err
 	}
@@ -242,19 +285,59 @@ func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identi
 	}
 }
 
+// lockUsers 在交易中鎖住 target 與 actor，回傳兩者最新的內容。
+//
+// 依 id 的順序一起鎖住（identity.LockUser）：寫入 modified_by 時外鍵檢查要對 actor 取 KEY SHARE，
+// 只鎖 target 時兩個使用者互相修改會 deadlock。actor 也以鎖住後的內容重新檢查權限，擋住請求
+// 驗證之後 actor 被取消 superuser 等變更。鎖住期間 actor 自己的其他寫入（例如 RecordLogin、
+// 以 actor 建立物件時 created_by 的 KEY SHARE）要等待，交易很短，可以接受。
+// actor 已被刪除時回傳 identity.ErrUnknownActor。
+func lockUsers(ctx context.Context, ids *identity.Service, targetID int64, actor identity.User) (target, fresh identity.User, err error) {
+	if actor.ID == targetID {
+		// 修改自己時 target 就是 actor：被刪除時與其他「actor 被刪除」的情況相同處理。
+		target, err = ids.LockUser(ctx, targetID)
+		if errors.Is(err, core.ErrNotFound) {
+			err = identity.ErrUnknownActor
+		}
+		return target, target, err
+	}
+	if target, err = ids.LockUser(ctx, targetID, actor.ID); err != nil {
+		return
+	}
+	fresh, err = ids.GetUser(ctx, actor.ID)
+	if errors.Is(err, core.ErrNotFound) {
+		err = identity.ErrUnknownActor
+	}
+	return target, fresh, err
+}
+
 // updateUser 修改使用者。權限先以讀取到的 cur 檢查（沒有權限時不必計算密碼雜湊），再於交易中
 // 鎖住使用者、以最新的內容重新檢查並寫入，避免檢查與寫入之間被修改（例如被升為 superuser
 // 或取得新的角色，ADR 0027）。修改密碼時，同一個交易中刪除使用者其他的 session（ADR 0026）。
+//
+// 權限計算的設定在交易外讀好（rbac.PinSettings），交易中不再向連線池要連線。
+//
+// 鎖只擋住對 target 與 actor 這兩列的修改與新增指派給他們的角色。以下的變更不會被擋下，
+// 在檢查與寫入之間發生時以檢查時的權限為準（時間窗很小，ADR 0027 的後果另外列出團隊的指派）：
+//   - target 所屬團隊的角色指派（role_team_assignments）。
+//   - 以 UpdateRoleDefinition 替 target 或 actor 持有的角色修改 permission。
+//   - actor 自己的指派被撤銷。
+//   - 權限計算的設定（MANAGE_ORGANIZATION_AUTH 等）被修改：以交易前讀到的值為準，
+//     等鎖的時間沒有上限，時間窗可能比其他項目長。
 func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) (user, error) {
 	actor := currentUser(ctx)
-	if err := canChange(ctx, s.RBAC, actor, cur.User); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return user{}, err
+	}
+	if err := canChange(ctx, rb, actor, cur.User); err != nil {
 		return user{}, err
 	}
 	c, err := userInput(ctx, p)
 	if err != nil {
 		return user{}, err
 	}
-	if err := canSetAdminOnly(ctx, s.RBAC, actor, cur.User, c); err != nil {
+	if err := canSetAdminOnly(ctx, rb, actor, cur.User, c); err != nil {
 		return user{}, err
 	}
 	var hash identity.PasswordHash
@@ -266,11 +349,11 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 	}
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
-		target, err := ids.LockUser(ctx, cur.ID)
+		target, actor, err := lockUsers(ctx, ids, cur.ID, actor)
 		if err != nil {
 			return err
 		}
-		if err := canApply(ctx, s.RBAC.WithTx(tx), actor, target, c); err != nil {
+		if err := canApply(ctx, rb.WithTx(tx), actor, target, c); err != nil {
 			return err
 		}
 		if _, err := ids.UpdateUser(ctx, actorID(ctx), c.apply(target)); err != nil {
@@ -301,22 +384,26 @@ func (s *Server) logoutOtherSessions(ctx context.Context, sessions *auth.Session
 	return err
 }
 
-// deleteUser 刪除使用者，與 updateUser 相同，在交易中鎖住使用者後重新檢查權限。
+// deleteUser 刪除使用者，與 updateUser 相同，在交易中鎖住 target 與 actor 後重新檢查權限。
 func (s *Server) deleteUser(ctx context.Context, u user) error {
 	actor := currentUser(ctx)
 	if actor.ID == u.ID {
 		return &resource.PermissionError{Detail: msgCannotDeleteSelf}
 	}
-	if err := canChange(ctx, s.RBAC, actor, u.User); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if err := canChange(ctx, rb, actor, u.User); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
-		target, err := ids.LockUser(ctx, u.ID)
+		target, actor, err := lockUsers(ctx, ids, u.ID, actor)
 		if err != nil {
 			return err
 		}
-		if err := canChange(ctx, s.RBAC.WithTx(tx), actor, target); err != nil {
+		if err := canChange(ctx, rb.WithTx(tx), actor, target); err != nil {
 			return err
 		}
 		return ids.DeleteUser(ctx, target.ID)

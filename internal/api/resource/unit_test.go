@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elleryq/playcue/internal/api/endpoint"
+	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 )
@@ -322,5 +324,43 @@ func TestWriteCoreErrors(t *testing.T) {
 		if w.Code != tt.status || strings.TrimSpace(w.Body.String()) != tt.wantBody {
 			t.Errorf("writeError(%v) = %d %s, want %d %s", tt.err, w.Code, w.Body, tt.status, tt.wantBody)
 		}
+	}
+}
+
+// 操作期間 actor 被刪除（core.ErrUnknownActor，包含資料庫外鍵違反包裝的錯誤）：視為驗證失效回 401，
+// WWW-Authenticate 依 API 的 challenge，detail 依驗證方式與下一個請求相同。
+func TestWriteUnknownActor(t *testing.T) {
+	a := GatewayAPI(slog.New(slog.DiscardHandler))
+	err := fmt.Errorf("%w (users_created_by_id_fkey)", core.ErrUnknownActor)
+	gateway := endpoint.Challenge{Header: "Session"}
+	tests := []struct {
+		name      string
+		session   bool
+		challenge *endpoint.Challenge
+		header    string
+		detail    string
+	}{
+		{"basic", false, &gateway, "Session", "Invalid username/password."},
+		{"session", true, &gateway, "Session", "Authentication credentials were not provided."},
+		{"default challenge", false, nil, endpoint.DefaultChallenge.Header, "Invalid username/password."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := &auth.Identity{Method: auth.MethodBasic}
+			if tt.session {
+				id = &auth.Identity{Method: auth.MethodSession, Session: &auth.Session{}}
+			}
+			ctx := auth.NewContext(t.Context(), auth.State{Identity: id})
+			if tt.challenge != nil {
+				ctx = endpoint.WithChallenge(ctx, *tt.challenge)
+			}
+			w := httptest.NewRecorder()
+			a.writeError(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/gateway/v1/teams/", nil), err)
+			var body struct{ Detail string }
+			_ = json.Unmarshal(w.Body.Bytes(), &body)
+			if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != tt.header || body.Detail != tt.detail {
+				t.Errorf("= %d %q %s, want 401 %q %q", w.Code, w.Header().Get("WWW-Authenticate"), w.Body, tt.header, tt.detail)
+			}
+		})
 	}
 }
