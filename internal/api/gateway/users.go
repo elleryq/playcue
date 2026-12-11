@@ -10,6 +10,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
 )
 
@@ -134,32 +135,52 @@ func renderUser(c *resource.Context, u user) any {
 	}
 }
 
-// userInput 從請求內容取出使用者的欄位，沒有出現的欄位保留 u 原本的值。回傳新的密碼（沒有時為 nil）。
+// userChanges 是請求內容中出現的使用者欄位；nil 表示沒有出現，保留原本的值。
+type userChanges struct {
+	username, email, firstName, lastName *string
+	isSuperuser                          *bool
+	password                             *string
+}
+
+// apply 回傳套用變更後的 u。
+func (c userChanges) apply(u identity.User) identity.User {
+	set := func(dst *string, v *string) {
+		if v != nil {
+			*dst = *v
+		}
+	}
+	set(&u.Username, c.username)
+	set(&u.Email, c.email)
+	set(&u.FirstName, c.firstName)
+	set(&u.LastName, c.lastName)
+	if c.isSuperuser != nil {
+		u.IsSuperuser = *c.isSuperuser
+	}
+	return u
+}
+
+// userInput 從請求內容取出使用者的欄位。
 // 非 superuser 把 is_superuser 設為 true 時回傳 ErrPermissionDenied（DAB 的 validate_is_superuser）。
-func userInput(ctx context.Context, p *resource.Payload, u *identity.User) (*string, error) {
-	if v, ok := p.String("username", resource.StringField{Required: true, MaxLength: maxUsername}); ok {
-		u.Username = v
+func userInput(ctx context.Context, p *resource.Payload) (userChanges, error) {
+	var c userChanges
+	str := func(name string, f resource.StringField) *string {
+		if v, ok := p.String(name, f); ok {
+			return &v
+		}
+		return nil
 	}
-	if v, ok := p.String("email", resource.StringField{AllowBlank: true, MaxLength: maxEmail}); ok {
-		u.Email = v
-	}
-	if v, ok := p.String("first_name", resource.StringField{AllowBlank: true, MaxLength: maxName}); ok {
-		u.FirstName = v
-	}
-	if v, ok := p.String("last_name", resource.StringField{AllowBlank: true, MaxLength: maxName}); ok {
-		u.LastName = v
-	}
-	var pw *string
-	if v, ok := p.String("password", resource.StringField{MaxLength: maxPassword, KeepWhitespace: true}); ok {
-		pw = &v
-	}
+	c.username = str("username", resource.StringField{Required: true, MaxLength: maxUsername})
+	c.email = str("email", resource.StringField{AllowBlank: true, MaxLength: maxEmail})
+	c.firstName = str("first_name", resource.StringField{AllowBlank: true, MaxLength: maxName})
+	c.lastName = str("last_name", resource.StringField{AllowBlank: true, MaxLength: maxName})
+	c.password = str("password", resource.StringField{MaxLength: maxPassword, KeepWhitespace: true})
 	if v, ok := p.Bool("is_superuser", resource.BoolField{}); ok {
 		if v && !currentUser(ctx).IsSuperuser {
-			return nil, resource.ErrPermissionDenied
+			return c, resource.ErrPermissionDenied
 		}
-		u.IsSuperuser = v
+		c.isSuperuser = &v
 	}
-	return pw, p.Err()
+	return c, p.Err()
 }
 
 func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, error) {
@@ -170,90 +191,136 @@ func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, err
 	if !ok {
 		return user{}, resource.ErrPermissionDenied
 	}
-	var u identity.User
-	pw, err := userInput(ctx, p, &u)
+	c, err := userInput(ctx, p)
 	if err != nil {
 		return user{}, err
 	}
-	created, err := s.Users.CreateUser(ctx, actorID(ctx), u, deref(pw))
+	created, err := s.Users.CreateUser(ctx, actorID(ctx), c.apply(identity.User{}), deref(c.password))
 	if err != nil {
 		return user{}, err
 	}
 	return reload(ctx, s.users(), created.ID)
 }
 
-func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) (user, error) {
-	actor := currentUser(ctx)
-	ok, err := s.RBAC.CanChangeUser(ctx, actor, cur.User)
-	if err != nil {
-		return user{}, err
-	}
-	if !ok {
-		return user{}, resource.ErrPermissionDenied
-	}
-	u := cur.User
-	pw, err := userInput(ctx, p, &u)
-	if err != nil {
-		return user{}, err
-	}
-	// DAB 的 UsernameAdminOnlyMixin、EmailAdminOnlyMixin：只有管理者能修改（不含修改自己）。
-	if u.Username != cur.Username || u.Email != cur.Email {
-		admin, err := s.RBAC.CanAdministerUser(ctx, actor, cur.User)
-		if err != nil {
-			return user{}, err
-		}
-		switch {
-		case admin:
-		case u.Username != cur.Username:
-			return user{}, &resource.PermissionError{Detail: msgUsernameAdminOnly}
-		default:
-			return user{}, &resource.PermissionError{Detail: msgEmailAdminOnly}
-		}
-	}
-	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		ids := s.Users.WithTx(tx)
-		if _, err := ids.UpdateUser(ctx, actorID(ctx), u); err != nil {
-			return err
-		}
-		if pw != nil {
-			return ids.SetPassword(ctx, actorID(ctx), u.ID, *pw)
-		}
-		return nil
-	})
-	if err != nil {
-		return user{}, err
-	}
-	if pw != nil {
-		s.logoutOtherSessions(ctx, u.ID)
-	}
-	return reload(ctx, s.users(), cur.ID)
-}
-
-// logoutOtherSessions 在修改密碼後刪除使用者的 session；修改自己的密碼時保留目前的 session
-// （ADR 0026）。失敗只記錄：密碼已經修改，不因此回錯誤。
-func (s *Server) logoutOtherSessions(ctx context.Context, userID int64) {
-	var keep *auth.Session
-	if id := auth.FromContext(ctx).Identity; id != nil && id.User.ID == userID {
-		keep = id.Session
-	}
-	if _, err := s.Sessions.DeleteOtherUser(ctx, userID, keep); err != nil {
-		s.Logger.ErrorContext(ctx, "delete sessions after password change", "user_id", userID, "error", err)
-	}
-}
-
-func (s *Server) deleteUser(ctx context.Context, u user) error {
-	actor := currentUser(ctx)
-	if actor.ID == u.ID {
-		return &resource.PermissionError{Detail: msgCannotDeleteSelf}
-	}
-	ok, err := s.RBAC.CanChangeUser(ctx, actor, u.User)
+// canChange 檢查 actor 能不能修改 target；不能時回傳 ErrPermissionDenied。
+func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
+	ok, err := rb.CanChangeUser(ctx, actor, target)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return resource.ErrPermissionDenied
 	}
-	return s.Users.DeleteUser(ctx, u.ID)
+	return nil
+}
+
+// canApply 檢查 actor 能不能對 target 套用 c：CanChangeUser，以及 DAB 的
+// UsernameAdminOnlyMixin、EmailAdminOnlyMixin（只有管理者能修改，不含修改自己）。
+func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
+	if err := canChange(ctx, rb, actor, target); err != nil {
+		return err
+	}
+	return canSetAdminOnly(ctx, rb, actor, target, c)
+}
+
+// canSetAdminOnly 檢查 c 中只有管理者能修改的欄位（username、email）。
+func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
+	u := c.apply(target)
+	if u.Username == target.Username && u.Email == target.Email {
+		return nil
+	}
+	admin, err := rb.CanAdministerUser(ctx, actor, target)
+	switch {
+	case err != nil:
+		return err
+	case admin:
+		return nil
+	case u.Username != target.Username:
+		return &resource.PermissionError{Detail: msgUsernameAdminOnly}
+	default:
+		return &resource.PermissionError{Detail: msgEmailAdminOnly}
+	}
+}
+
+// updateUser 修改使用者。權限先以讀取到的 cur 檢查（沒有權限時不必計算密碼雜湊），再於交易中
+// 鎖住使用者、以最新的內容重新檢查並寫入，避免檢查與寫入之間被修改（例如被升為 superuser
+// 或取得新的角色，ADR 0027）。修改密碼時，同一個交易中刪除使用者其他的 session（ADR 0026）。
+func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) (user, error) {
+	actor := currentUser(ctx)
+	if err := canChange(ctx, s.RBAC, actor, cur.User); err != nil {
+		return user{}, err
+	}
+	c, err := userInput(ctx, p)
+	if err != nil {
+		return user{}, err
+	}
+	if err := canSetAdminOnly(ctx, s.RBAC, actor, cur.User, c); err != nil {
+		return user{}, err
+	}
+	var hash identity.PasswordHash
+	if c.password != nil {
+		// argon2 在交易外計算，不在等待 semaphore 時占住連線與資料列的鎖。
+		if hash, err = s.Users.HashPassword(ctx, *c.password); err != nil {
+			return user{}, err
+		}
+	}
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		ids := s.Users.WithTx(tx)
+		target, err := ids.LockUser(ctx, cur.ID)
+		if err != nil {
+			return err
+		}
+		if err := canApply(ctx, s.RBAC.WithTx(tx), actor, target, c); err != nil {
+			return err
+		}
+		if _, err := ids.UpdateUser(ctx, actorID(ctx), c.apply(target)); err != nil {
+			return err
+		}
+		if c.password == nil {
+			return nil
+		}
+		if err := ids.SetPasswordHash(ctx, actorID(ctx), target.ID, hash); err != nil {
+			return err
+		}
+		return s.logoutOtherSessions(ctx, s.Sessions.WithTx(tx), target.ID)
+	})
+	if err != nil {
+		return user{}, err
+	}
+	return reload(ctx, s.users(), cur.ID)
+}
+
+// logoutOtherSessions 在修改密碼後刪除使用者的 session；修改自己的密碼時保留目前的 session
+// （ADR 0026）。
+func (s *Server) logoutOtherSessions(ctx context.Context, sessions *auth.Sessions, userID int64) error {
+	var keep *auth.Session
+	if id := auth.FromContext(ctx).Identity; id != nil && id.User.ID == userID {
+		keep = id.Session
+	}
+	_, err := sessions.DeleteOtherUser(ctx, userID, keep)
+	return err
+}
+
+// deleteUser 刪除使用者，與 updateUser 相同，在交易中鎖住使用者後重新檢查權限。
+func (s *Server) deleteUser(ctx context.Context, u user) error {
+	actor := currentUser(ctx)
+	if actor.ID == u.ID {
+		return &resource.PermissionError{Detail: msgCannotDeleteSelf}
+	}
+	if err := canChange(ctx, s.RBAC, actor, u.User); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		ids := s.Users.WithTx(tx)
+		target, err := ids.LockUser(ctx, u.ID)
+		if err != nil {
+			return err
+		}
+		if err := canChange(ctx, s.RBAC.WithTx(tx), actor, target); err != nil {
+			return err
+		}
+		return ids.DeleteUser(ctx, target.ID)
+	})
 }
 
 func deref(s *string) string {

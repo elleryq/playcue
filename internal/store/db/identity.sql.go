@@ -190,6 +190,18 @@ func (q *Queries) GetUserPassword(ctx context.Context, username string) (GetUser
 	return i, err
 }
 
+const lockUser = `-- name: LockUser :one
+SELECT id FROM users WHERE id = $1 FOR UPDATE
+`
+
+// 在交易中鎖住使用者，直到交易結束；也會擋住新增指向這個使用者的角色指派（外鍵的 KEY SHARE）。
+func (q *Queries) LockUser(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockUser, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const rehashUserPassword = `-- name: RehashUserPassword :execrows
 UPDATE users SET password = $1 WHERE id = $2 AND password = $3
 `

@@ -92,12 +92,37 @@ func (s *Service) UpdateUser(ctx context.Context, actor *int64, u User) (User, e
 
 // SetPassword 設定使用者的本地密碼；pw 為空字串時移除本地密碼，之後不能以本地密碼登入。
 func (s *Service) SetPassword(ctx context.Context, actor *int64, id int64, pw string) error {
-	hash, err := s.hash(ctx, pw)
+	h, err := s.HashPassword(ctx, pw)
 	if err != nil {
 		return err
 	}
-	n, err := s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: hash, ActorID: actor})
+	return s.SetPasswordHash(ctx, actor, id, h)
+}
+
+// PasswordHash 是 HashPassword 算好的密碼雜湊，只能交給 SetPasswordHash。
+type PasswordHash struct{ hash *string }
+
+// HashPassword 計算密碼的雜湊；pw 為空字串表示沒有本地密碼。雜湊會等待記憶體的 semaphore
+// 並花費數十毫秒，在交易中修改密碼時先在交易外算好，避免占住連線與資料列的鎖。
+func (s *Service) HashPassword(ctx context.Context, pw string) (PasswordHash, error) {
+	h, err := s.hash(ctx, pw)
+	return PasswordHash{h}, err
+}
+
+// SetPasswordHash 以 HashPassword 的結果設定使用者的本地密碼。
+func (s *Service) SetPasswordHash(ctx context.Context, actor *int64, id int64, h PasswordHash) error {
+	n, err := s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: h.hash, ActorID: actor})
 	return affected(n, constraintError(err, nil))
+}
+
+// LockUser 在交易中（以 WithTx 取得的 Service）鎖住使用者並回傳最新的內容，直到交易結束；
+// 不存在時回傳 core.ErrNotFound。鎖住期間，其他交易對這個使用者的修改、刪除與新增角色指派
+// 都要等待，給先檢查權限再寫入的操作使用。
+func (s *Service) LockUser(ctx context.Context, id int64) (User, error) {
+	if _, err := s.q.LockUser(ctx, id); err != nil {
+		return User{}, notFound(err)
+	}
+	return s.GetUser(ctx, id)
 }
 
 // DeleteUser 刪除使用者。不存在時回傳 core.ErrNotFound。

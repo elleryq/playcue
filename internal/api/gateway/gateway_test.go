@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -302,6 +303,12 @@ func TestOptions(t *testing.T) {
 	if m["actions"] != nil {
 		t.Errorf("member detail actions = %v", m["actions"])
 	}
+	// 子列表也是 DRF 的 SimpleMetadata，沒有 AWX 的 types 等欄位（ADR 0026）。
+	rec = e.do(&e.super, http.MethodOptions, v1+"organizations/"+id(e.orgA.ID)+"/teams/", nil)
+	want(t, rec, http.StatusOK)
+	if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"name", "description", "renders", "parses"}) {
+		t.Errorf("sublist metadata keys = %v", got)
+	}
 	// 團隊：在任一個組織有 add_team 就列出 POST。
 	m = want(t, e.do(&e.adminA, http.MethodOptions, v1+"teams/", nil), http.StatusOK)
 	if m["actions"].(map[string]any)["POST"] == nil {
@@ -514,6 +521,14 @@ func TestSession(t *testing.T) {
 	// 其他驗證方式沒有 session。
 	want(t, e.do(&e.memberA, http.MethodGet, v1+"session/", nil), http.StatusNotFound)
 
+	// 管理者修改他人的密碼：對方所有的 session 都刪除。
+	erin := e.user("erin", false)
+	e.assign("Organization Member", erin, &e.orgA.ID)
+	s1, s2 := e.login(erin), e.login(erin)
+	want(t, e.do(&e.adminA, http.MethodPatch, v1+"users/"+id(erin.ID)+"/", map[string]any{"password": "new"}), http.StatusOK)
+	want(t, e.do(nil, http.MethodGet, v1+"me/", nil, s1), http.StatusUnauthorized)
+	want(t, e.do(nil, http.MethodGet, v1+"me/", nil, s2), http.StatusUnauthorized)
+
 	// 修改密碼：自己的 session 保留，其他的刪除。
 	other := e.login(e.memberA)
 	want(t, e.do(nil, http.MethodPatch, v1+"users/"+id(e.memberA.ID)+"/", map[string]any{"password": "new"}, cookie), http.StatusOK)
@@ -526,4 +541,70 @@ func TestSession(t *testing.T) {
 		t.Fatalf("logout = %d", rec.Code)
 	}
 	want(t, e.do(nil, http.MethodGet, v1+"me/", nil, cookie), http.StatusUnauthorized)
+}
+
+// 修改密碼與刪除 session 在同一個交易中：刪除 session 失敗時整個 rollback，回 500。
+func TestUserUpdateRollback(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	cookie := e.login(e.memberA)
+	if _, err := e.pool.Exec(ctx, `CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+		CREATE TRIGGER fail BEFORE DELETE ON sessions FOR EACH ROW EXECUTE FUNCTION fail()`); err != nil {
+		t.Fatal(err)
+	}
+	path := v1 + "users/" + id(e.memberA.ID) + "/"
+	want(t, e.do(&e.adminA, http.MethodPatch, path, map[string]any{"first_name": "X", "password": "new"}), http.StatusInternalServerError)
+	if _, err := e.ids.Authenticate(ctx, "memberA", pw); err != nil {
+		t.Errorf("password changed despite rollback: %v", err)
+	}
+	if u, err := e.ids.GetUser(ctx, e.memberA.ID); err != nil || u.FirstName != "" {
+		t.Errorf("user = %+v, %v", u, err)
+	}
+	want(t, e.do(nil, http.MethodGet, v1+"me/", nil, cookie), http.StatusOK)
+}
+
+// 修改使用者時在交易中鎖住使用者並重新檢查權限：檢查之後、寫入之前對方被升為 superuser，
+// 組織管理者的修改要被拒絕，也不能把對方降回一般使用者。
+func TestUserUpdateRechecksUnderLock(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "UPDATE users SET is_superuser = true WHERE id = $1", e.memberA.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- e.do(&e.adminA, http.MethodPatch, v1+"users/"+id(e.memberA.ID)+"/", map[string]any{"password": "stolen"})
+	}()
+	// 等請求在 LockUser 等待資料列的鎖。
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := e.pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("request did not wait for the row lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want(t, <-done, http.StatusForbidden)
+	u, err := e.ids.GetUser(ctx, e.memberA.ID)
+	if err != nil || !u.IsSuperuser {
+		t.Errorf("user = %+v, %v", u, err)
+	}
+	if _, err := e.ids.Authenticate(ctx, "memberA", "stolen"); err == nil {
+		t.Error("password changed after the user became a superuser")
+	}
 }

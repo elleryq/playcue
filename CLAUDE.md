@@ -77,9 +77,10 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `gateway/`：gateway API（`/api/gateway/v1/`）的身分端點（ADR 0026）：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`organizations/<id>/teams/`、`me/`、`session/`；`login/`、`logout/` 與 `/api/login/` 共用 `api` 套件的處理（gateway 的 GET `login/` 回 200 `{}`）。
     - 表示依 DAB 的 `CommonModelSerializer`（`id`、`url`、`related`、`summary_fields`、`created`、`created_by`、`modified`、`modified_by` 在前），`related` 只列已提供的端點。
     - 權限依 DAB 的 `AnsibleBaseObjectPermissions`：看不到 404、看得到但沒權限 403；檢查寫在各資源的 `Create`／`Update`／`Delete`，OPTIONS 的 `actions` 由 `CanCreate`／`CanUpdate` 決定。
-    - GET `session/` 不延長 session（`auth.SessionAuth.NoRefresh`），POST 延長；修改密碼時刪除該使用者其他的 session。
+    - GET `session/` 不延長 session（`auth.SessionAuth.NoRefresh`），POST 延長。
+    - 修改、刪除使用者時，先以讀取到的內容檢查權限，再於交易中以 `identity.LockUser` 鎖住使用者、以 `rbac.WithTx` 重新檢查後寫入；密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）。
   - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。
-  - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。
+  - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。有 `Actions` 時必須設定 `OnError`（以呼叫端的 logger 處理錯誤），否則 `Register` 會 panic。
     - 預設需要驗證：沒有憑證回 401，驗證先於方法的檢查（沒有憑證時不支援的方法也是 401）。只有 `Anonymous: true` 的 endpoint（API 根路徑、ping）允許匿名；憑證錯誤或 CSRF 失敗時，匿名的 endpoint 也回 401／403。
     - 測試直接呼叫 mux 時，要以 `auth.NewContext` 放入已驗證的 `auth.State`，否則都是 401。
   - `resource/`：資源端點的共用 HTTP 層（ADR 0022）。`resource.Register` 依 `Resource[T]` 掛上列表（`<path>/`）與詳細頁（`<path>/<id 或 named URL>/`），`RegisterSubList` 掛上關聯子端點（GET 列出；POST `{"id": N}` associate、加 `"disassociate": true` 為 disassociate、沒有 id 時在父物件下建立）。
@@ -103,7 +104,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 組織與團隊的成員關係不在 identity，由 RBAC 的角色指派表示。
   - `rbac/`：RBAC 核心（ADR 0009、0025），沿用 django-ansible-base 的模型、依 AWX 的設定。資源類型、permission 與父資源定義在 `registry.go`（不是資料表），內建角色由 migration 建立，`TestManagedRoles` 核對 `ManagedRoles()` 與資料庫。
     - role definition 與使用者／團隊的指派（`AssignUser`／`AssignTeam` 依角色的資源類型取物件 id，重複指派回傳既有的指派）。指派以 `content_type`＋`object_id` 參照物件，沒有外鍵：每個 RBAC 物件的資料表都要有呼叫 `rbac_delete_object_assignments` 的 trigger。
-    - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAdministerUser`（不含修改自己）／`CanAddUser`（DAB 的政策，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`；`CanChangeUser` 比 DAB 嚴格，actor 要涵蓋 target 所有的指派，見 ADR 0026）、`PlatformAuditors`。superuser 一律通過。
+    - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAdministerUser`（不含修改自己）／`CanAddUser`（DAB 的政策，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`；`CanChangeUser` 比 DAB 嚴格，actor 要涵蓋 target 所有的權限：每個指派的物件上的 `change_<type>` 與角色中的每個 permission，見 ADR 0026、0027）、`PlatformAuditors`。superuser 一律通過。
     - 新增 RBAC 資源時：在 `registry.go` 註冊、資料表加上 trigger、以 migration 更新內建角色。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。

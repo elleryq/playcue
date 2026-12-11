@@ -40,3 +40,4 @@
 | [0024](0024-authenticator-chain-session-csrf.md) | 驗證器鏈、PostgreSQL session 與以 Fetch Metadata 防 CSRF | 已採用 |
 | [0025](0025-rbac-evaluation-in-sql.md) | RBAC：沿用 django-ansible-base 的角色模型，權限在查詢時以 SQL 計算 | 已採用 |
 | [0026](0026-gateway-identity-endpoints.md) | gateway API 的身分端點：沿用 django-ansible-base 的表示與權限檢查 | 已採用 |
+| [0027](0027-change-user-permission-coverage.md) | 修改使用者：actor 要擁有 target 的每個 permission | 已採用 |

@@ -337,6 +337,31 @@ func TestCanChangeUser(t *testing.T) {
 		t.Error("auditor cannot change self")
 	}
 
+	// 自訂角色：只能修改權限不超過自己的使用者。Org Editor 有 change_organization，但沒有
+	// delete_organization 與團隊的權限：不能修改 Organization Admin，也不能修改有 view_team 的
+	// Organization Member，只能修改權限在 Org Editor 之內的使用者。
+	o := rbac.TypeOrganization
+	for name, perms := range map[string][]string{
+		"Org Editor": {rbac.ViewOrganization, rbac.ChangeOrganization, rbac.MemberOrganization},
+		"Org Basic":  {rbac.ViewOrganization, rbac.MemberOrganization},
+	} {
+		if _, err := w.rbac.CreateRoleDefinition(ctx, nil, rbac.RoleDefinition{Name: name, ContentType: &o, Permissions: perms}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	editor, basic := w.user("editor", false), w.user("basic", false)
+	w.assignUser("Org Editor", editor, &w.a.ID)
+	w.assignUser("Org Basic", basic, &w.a.ID)
+	if !can(editor, basic) {
+		t.Error("Org Editor cannot change a user whose permissions it holds")
+	}
+	if can(editor, w.adminA) || can(editor, w.memberA) {
+		t.Error("Org Editor can change a user with permissions it does not hold")
+	}
+	if !can(w.adminA, editor) {
+		t.Error("Organization Admin cannot change an Org Editor")
+	}
+
 	// 屬於多個組織時，要能管理每一個組織。
 	w.assignUser("Organization Member", w.memberA, &w.b.ID)
 	if can(w.adminA, w.memberA) {
