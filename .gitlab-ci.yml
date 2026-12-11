@@ -1,16 +1,115 @@
-# 暫時的診斷設定（#51），不合併。
-diag-k8s-postgres:
+# lint、test、build。工具與規則見 docs/design/adr/0019-lint-golangci-lint.md。
+# 有這個檔案後，GitLab 不會再套用 Auto DevOps。
+
+default:
   image: golang:1.26
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .cache/go-mod/
+
+variables:
+  # GitLab 只能 cache 專案目錄內的檔案。以 . 開頭的目錄不在 ./... 內，
+  # 因此不會被 vet、lint、test 掃到。
+  GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
+  GOFLAGS: -mod=readonly
+
+stages:
+  - test
+  - build
+
+lint:
+  stage: test
+  image: golangci/golangci-lint:v2.15.0 # 與 Makefile 的 GOLANGCI_LINT_VERSION 一致
+  variables:
+    GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.cache/golangci-lint
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: golangci-lint
+      paths:
+        - .cache/golangci-lint/
+  script:
+    - golangci-lint run
+
+sqlc:
+  stage: test
+  variables:
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+  # sqlc 的相依套件不在 go.sum 中，使用獨立的 cache，不與其他 job 互相覆蓋。
+  cache:
+    key: sqlc-v1.31.1 # 與 Makefile 的 SQLC_VERSION 一致
+    paths:
+      - .cache/go-mod/
+      - .cache/go-build/
+  script:
+    - make sqlc-check
+
+test:
+  stage: test
   tags: [k8s]
   services:
     - name: postgres:17
       alias: postgres
+      # 映像檔原本以 root 啟動，再以 gosu 切換成 postgres。Ubuntu 26.04（kernel 7.0）的
+      # AppArmor 不允許 containerd 的容器內執行緒互相送訊號，gosu（Go）切換身分時會卡住，
+      # postgres 不會啟動（#51）。改以單執行緒的 setpriv 先切換身分，docker-entrypoint.sh
+      # 以 postgres 執行時不會再呼叫 gosu。
+      entrypoint: ["setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "docker-entrypoint.sh"]
+      command: ["postgres"]
   variables:
     POSTGRES_DB: playcue_test
     POSTGRES_USER: playcue
     POSTGRES_PASSWORD: playcue
+    # 需要資料庫的測試讀取這個變數，未設定時略過。
+    PLAYCUE_TEST_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue_test?sslmode=disable
   script:
-    - getent hosts postgres || true
-    - for i in $(seq 1 90); do if (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null; then echo "postgres up after ${i}x2s"; break; fi; sleep 2; done
-    - sleep 240
-    - (exec 3<>/dev/tcp/postgres/5432) && echo "still up after 4m" || echo "down after 4m"
+    # docker executor 會等 service 的 port 開啟，Kubernetes executor 不一定會等，因此自己等。
+    # postgres 初始化期間不開 TCP，port 開啟時已可連線。
+    - |
+      for i in $(seq 60); do
+        (exec 3<>/dev/tcp/postgres/5432) 2>/dev/null && break
+        [ "$i" = 60 ] && { echo "postgres 在 120 秒內沒有開啟 5432 port" >&2; exit 1; }
+        sleep 2
+      done
+    - go test -race $(go list ./... | grep -v executortest)
+
+# 與實際的 ansible-runner worker 做相容測試（internal/runner 與 executortest，見 ADR 0006）。
+# 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
+runner-compat:
+  stage: test
+  variables:
+    ANSIBLE_RUNNER_VERSION: "2.4.3"
+    ANSIBLE_CORE_VERSION: "2.18.17"
+    PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+    PLAYCUE_TEST_RUNNER_WORKER: $CI_PROJECT_DIR/.venv/bin/ansible-runner worker
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: runner-compat-pip
+      paths:
+        - .cache/pip/
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
+    - python3 -m venv .venv
+    - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
+    - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
+    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/...
+
+build:
+  stage: build
+  script:
+    - make build
+    - ./bin/playcue version
+  artifacts:
+    paths:
+      - bin/playcue
+    expire_in: 1 week
