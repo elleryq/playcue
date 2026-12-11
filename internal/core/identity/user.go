@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -100,17 +101,31 @@ func (s *Service) SetPassword(ctx context.Context, actor *int64, id int64, pw st
 }
 
 // PasswordHash 是 HashPassword 算好的密碼雜湊，只能交給 SetPasswordHash。
-type PasswordHash struct{ hash *string }
+// 零值不是有效的雜湊（不代表「沒有本地密碼」）。
+type PasswordHash struct {
+	hash *string
+	ok   bool
+}
+
+// ErrNoPasswordHash 表示傳給 SetPasswordHash 的是 PasswordHash 的零值，是程式錯誤。
+var ErrNoPasswordHash = errors.New("identity: PasswordHash is not from HashPassword")
 
 // HashPassword 計算密碼的雜湊；pw 為空字串表示沒有本地密碼。雜湊會等待記憶體的 semaphore
 // 並花費數十毫秒，在交易中修改密碼時先在交易外算好，避免占住連線與資料列的鎖。
 func (s *Service) HashPassword(ctx context.Context, pw string) (PasswordHash, error) {
 	h, err := s.hash(ctx, pw)
-	return PasswordHash{h}, err
+	if err != nil {
+		return PasswordHash{}, err
+	}
+	return PasswordHash{hash: h, ok: true}, nil
 }
 
-// SetPasswordHash 以 HashPassword 的結果設定使用者的本地密碼。
+// SetPasswordHash 以 HashPassword 的結果設定使用者的本地密碼。h 是零值時回傳
+// ErrNoPasswordHash，不會清除密碼。
 func (s *Service) SetPasswordHash(ctx context.Context, actor *int64, id int64, h PasswordHash) error {
+	if !h.ok {
+		return ErrNoPasswordHash
+	}
 	n, err := s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: h.hash, ActorID: actor})
 	return affected(n, constraintError(err, nil))
 }
@@ -118,9 +133,17 @@ func (s *Service) SetPasswordHash(ctx context.Context, actor *int64, id int64, h
 // LockUser 在交易中（以 WithTx 取得的 Service）鎖住使用者並回傳最新的內容，直到交易結束；
 // 不存在時回傳 core.ErrNotFound。鎖住期間，其他交易對這個使用者的修改、刪除與新增角色指派
 // 都要等待，給先檢查權限再寫入的操作使用。
-func (s *Service) LockUser(ctx context.Context, id int64) (User, error) {
-	if _, err := s.q.LockUser(ctx, id); err != nil {
-		return User{}, notFound(err)
+//
+// also 是同時要鎖住的其他使用者，例如寫入 modified_by 的 actor：寫入時外鍵檢查要對 actor
+// 取 KEY SHARE，與 FOR UPDATE 互斥；兩個使用者同時互相修改時，各自先鎖住對方、再等自己那一列
+// 會 deadlock。所以一律依 id 的順序一次鎖住。also 中不存在的使用者略過。
+func (s *Service) LockUser(ctx context.Context, id int64, also ...int64) (User, error) {
+	ids, err := s.q.LockUsers(ctx, append([]int64{id}, also...))
+	if err != nil {
+		return User{}, err
+	}
+	if !slices.Contains(ids, id) {
+		return User{}, core.ErrNotFound
 	}
 	return s.GetUser(ctx, id)
 }

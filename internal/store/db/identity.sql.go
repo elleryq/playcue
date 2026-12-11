@@ -190,16 +190,30 @@ func (q *Queries) GetUserPassword(ctx context.Context, username string) (GetUser
 	return i, err
 }
 
-const lockUser = `-- name: LockUser :one
-SELECT id FROM users WHERE id = $1 FOR UPDATE
+const lockUsers = `-- name: LockUsers :many
+SELECT id FROM users WHERE id = ANY ($1::bigint[]) ORDER BY id FOR UPDATE
 `
 
-// 在交易中鎖住使用者，直到交易結束；也會擋住新增指向這個使用者的角色指派（外鍵的 KEY SHARE）。
-func (q *Queries) LockUser(ctx context.Context, id int64) (int64, error) {
-	row := q.db.QueryRow(ctx, lockUser, id)
-	var id_2 int64
-	err := row.Scan(&id_2)
-	return id_2, err
+// 在交易中依 id 的順序鎖住使用者，直到交易結束；也會擋住新增指向這些使用者的角色指派
+// （外鍵的 KEY SHARE）。固定順序避免兩個交易以相反的順序互相等待。
+func (q *Queries) LockUsers(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockUsers, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const rehashUserPassword = `-- name: RehashUserPassword :execrows

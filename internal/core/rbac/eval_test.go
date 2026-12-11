@@ -362,6 +362,24 @@ func TestCanChangeUser(t *testing.T) {
 		t.Error("Organization Admin cannot change an Org Editor")
 	}
 
+	// 經由父物件取得的 permission：組織層級的角色要包含 target 在團隊上的每個 permission。
+	// 自訂角色不能含團隊的 permission，直接在資料庫建立。
+	teamMember := w.user("teamMember", false)
+	w.assignUser("Org Basic", teamMember, &w.a.ID)
+	w.assignUser("Team Member", teamMember, &w.a1.ID)
+	base := []string{rbac.ViewOrganization, rbac.ChangeOrganization, rbac.MemberOrganization, rbac.ChangeTeam, rbac.ViewTeam}
+	w.rawRole("Org Team Editor", &o, base...)
+	w.rawRole("Org Team Manager", &o, append(base, rbac.MemberTeam)...)
+	teamEditor, teamManager := w.user("teamEditor", false), w.user("teamManager", false)
+	w.assignUser("Org Team Editor", teamEditor, &w.a.ID)
+	w.assignUser("Org Team Manager", teamManager, &w.a.ID)
+	if can(teamEditor, teamMember) {
+		t.Error("a role without member_team on the parent can change a Team Member")
+	}
+	if !can(teamManager, teamMember) {
+		t.Error("a role with every team permission on the parent cannot change a Team Member")
+	}
+
 	// 屬於多個組織時，要能管理每一個組織。
 	w.assignUser("Organization Member", w.memberA, &w.b.ID)
 	if can(w.adminA, w.memberA) {
@@ -424,5 +442,33 @@ func TestPlatformAuditors(t *testing.T) {
 	}
 	if got, err := w.rbac.PlatformAuditors(t.Context(), nil); err != nil || len(got) != 0 {
 		t.Errorf("empty = %v, %v", got, err)
+	}
+}
+
+// WithTx 要先以 PinSettings 讀好設定：交易中不再以連線池讀取設定。
+func TestWithTxRequiresPinnedSettings(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("WithTx without PinSettings did not panic")
+			}
+		}()
+		w.rbac.WithTx(tx)
+	}()
+	pinned, err := w.rbac.PinSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 讀好設定之後修改設定，不影響已讀好的 Service。
+	w.setting("MANAGE_ORGANIZATION_AUTH", false)
+	if ok, err := pinned.WithTx(tx).CanChangeUser(ctx, w.adminA, w.memberA); err != nil || !ok {
+		t.Errorf("CanChangeUser in tx = %t, %v", ok, err)
 	}
 }

@@ -28,7 +28,12 @@ type Service struct {
 	conn     Conn
 	q        *db.Queries
 	settings *settings.Store
+	// pinned 是 PinSettings 讀好的設定；nil 時每次從 settings 讀取。
+	pinned map[string]bool
 }
+
+// policySettings 是權限計算讀取的執行期設定。
+var policySettings = []string{"ORG_ADMINS_CAN_SEE_ALL_USERS", "MANAGE_ORGANIZATION_AUTH"}
 
 // Conn 是 Service 使用的連線：*pgxpool.Pool 或 pgx.Tx（在交易中時以 savepoint 處理需要交易的操作）。
 type Conn interface {
@@ -42,8 +47,47 @@ func New(conn Conn, s *settings.Store) *Service {
 	return &Service{conn: conn, q: db.New(conn), settings: s}
 }
 
+// PinSettings 回傳先讀好權限計算所需設定的 Service，之後不再讀取設定，給 WithTx 使用。
+func (s *Service) PinSettings(ctx context.Context) (*Service, error) {
+	pinned := map[string]bool{}
+	for _, key := range policySettings {
+		v, err := s.settings.Bool(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		pinned[key] = v
+	}
+	c := *s
+	c.pinned = pinned
+	return &c, nil
+}
+
 // WithTx 回傳在交易 tx 中執行的 Service，例如在鎖住物件後重新檢查權限。
-func (s *Service) WithTx(tx pgx.Tx) *Service { return New(tx, s.settings) }
+//
+// settings.Store 以連線池讀取設定；交易占著一條連線（可能還鎖著資料列）時再向連線池要連線，
+// 同時進入交易的請求多到用完連線池時會互相等待而卡住。所以 s 必須先以 PinSettings
+// 在交易外讀好設定，否則 panic。
+func (s *Service) WithTx(tx pgx.Tx) *Service {
+	if s.pinned == nil {
+		panic("rbac: WithTx without PinSettings")
+	}
+	c := *s
+	c.conn = tx
+	c.q = s.q.WithTx(tx)
+	return &c
+}
+
+// setting 回傳權限計算所需的設定。
+func (s *Service) setting(ctx context.Context, key string) (bool, error) {
+	if s.pinned != nil {
+		v, ok := s.pinned[key]
+		if !ok {
+			panic("rbac: setting " + key + " is not in policySettings")
+		}
+		return v, nil
+	}
+	return s.settings.Bool(ctx, key)
+}
 
 // inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, q *db.Queries) error) error {

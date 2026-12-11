@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -39,6 +40,7 @@ const pw = "s3cret"
 type env struct {
 	t                                         *testing.T
 	h                                         http.Handler
+	url                                       string
 	pool                                      *pgxpool.Pool
 	ids                                       *identity.Service
 	rbac                                      *rbac.Service
@@ -49,22 +51,19 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	ctx := t.Context()
-	pool, err := store.Open(ctx, storetest.NewDatabase(t))
+	url := storetest.NewDatabase(t)
+	pool, err := store.Open(ctx, url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	logger := slog.New(slog.DiscardHandler)
-	if err := store.Migrate(ctx, pool, logger); err != nil {
+	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}
-	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
-	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
-	e := &env{t: t, pool: pool, ids: identity.New(pool, password.New(fast, 0), logger), rbac: rbac.New(pool, st)}
-	e.h = api.NewHandler(api.Options{
-		Version: "1", Node: "n", Settings: st, Users: e.ids, RBAC: e.rbac,
-		Sessions: auth.NewSessions(pool, true), DB: pool, Logger: logger,
-	})
+	e := &env{t: t, url: url, pool: pool}
+	e.h = e.handler(pool)
+	e.ids = newIdentity(pool)
+	e.rbac = rbac.New(pool, settings.NewStore(settings.NewDefaultRegistry(), pool, slog.New(slog.DiscardHandler)))
 	e.orgA, e.orgB = e.org("A"), e.org("B")
 	e.super = e.user("super", true)
 	e.auditor = e.user("auditor", false)
@@ -75,6 +74,21 @@ func newEnv(t *testing.T) *env {
 	e.assign("Organization Admin", e.adminA, &e.orgA.ID)
 	e.assign("Organization Member", e.memberA, &e.orgA.ID)
 	return e
+}
+
+func newIdentity(pool *pgxpool.Pool) *identity.Service {
+	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
+	return identity.New(pool, password.New(fast, 0), slog.New(slog.DiscardHandler))
+}
+
+// handler 以 pool 組成 API handler。
+func (e *env) handler(pool *pgxpool.Pool) http.Handler {
+	logger := slog.New(slog.DiscardHandler)
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
+	return api.NewHandler(api.Options{
+		Version: "1", Node: "n", Settings: st, Users: newIdentity(pool), RBAC: rbac.New(pool, st),
+		Sessions: auth.NewSessions(pool, true), DB: pool, Logger: logger,
+	})
 }
 
 func (e *env) user(name string, superuser bool) identity.User {
@@ -564,47 +578,139 @@ func TestUserUpdateRollback(t *testing.T) {
 	want(t, e.do(nil, http.MethodGet, v1+"me/", nil, cookie), http.StatusOK)
 }
 
-// 修改使用者時在交易中鎖住使用者並重新檢查權限：檢查之後、寫入之前對方被升為 superuser，
-// 組織管理者的修改要被拒絕，也不能把對方降回一般使用者。
-func TestUserUpdateRechecksUnderLock(t *testing.T) {
-	e := newEnv(t)
-	ctx := t.Context()
-	tx, err := e.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "UPDATE users SET is_superuser = true WHERE id = $1", e.memberA.ID); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		done <- e.do(&e.adminA, http.MethodPatch, v1+"users/"+id(e.memberA.ID)+"/", map[string]any{"password": "stolen"})
-	}()
-	// 等請求在 LockUser 等待資料列的鎖。
+// waitForLockWaiters 等到有 n 個連線在等 FOR UPDATE 的鎖（identity.LockUser）。
+func (e *env) waitForLockWaiters(n int) {
+	e.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		var n int
-		if err := e.pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&n); err != nil {
-			t.Fatal(err)
+		var got int
+		err := e.pool.QueryRow(e.t.Context(), `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid()
+			AND wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'`).Scan(&got)
+		if err != nil {
+			e.t.Fatal(err)
 		}
-		if n > 0 {
-			break
+		if got >= n {
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("request did not wait for the row lock")
+			e.t.Fatalf("%d requests waiting for the row lock, want %d", got, n)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := tx.Commit(ctx); err != nil {
+}
+
+// lockUsers 在另一個交易中鎖住使用者，回傳放開鎖的函式。
+func (e *env) lockUsers(ids ...int64) (release func()) {
+	e.t.Helper()
+	ctx := e.t.Context()
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM users WHERE id = ANY ($1) FOR UPDATE", ids); err != nil {
+		e.t.Fatal(err)
+	}
+	return func() {
+		if err := tx.Commit(ctx); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// async 在背景送出請求。
+func (e *env) async(u *identity.User, method, path string, body any) <-chan *httptest.ResponseRecorder {
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- e.do(u, method, path, body) }()
+	return done
+}
+
+// 修改、刪除使用者時在交易中鎖住使用者並重新檢查權限：檢查之後、寫入之前對方被升為
+// superuser，組織管理者的請求要被拒絕，也不能把對方降回一般使用者。
+func TestUserWriteRechecksUnderLock(t *testing.T) {
+	for _, tt := range []struct {
+		method string
+		body   any
+	}{
+		{http.MethodPatch, map[string]any{"password": "stolen"}},
+		{http.MethodDelete, nil},
+	} {
+		t.Run(tt.method, func(t *testing.T) {
+			e := newEnv(t)
+			ctx := t.Context()
+			tx, err := e.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, "UPDATE users SET is_superuser = true WHERE id = $1", e.memberA.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := e.async(&e.adminA, tt.method, v1+"users/"+id(e.memberA.ID)+"/", tt.body)
+			e.waitForLockWaiters(1)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want(t, <-done, http.StatusForbidden)
+			u, err := e.ids.GetUser(ctx, e.memberA.ID)
+			if err != nil || !u.IsSuperuser {
+				t.Errorf("user = %+v, %v", u, err)
+			}
+			if _, err := e.ids.Authenticate(ctx, "memberA", "stolen"); err == nil {
+				t.Error("password changed after the user became a superuser")
+			}
+		})
+	}
+}
+
+// 交易中不向連線池要連線：連線池只有 2 條、2 個請求都在交易中等同一個使用者的鎖時，
+// 拿到鎖的請求要能完成，不會因為等不到連線而卡住。
+func TestUserUpdateDoesNotNeedPoolInTx(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	// storetest 回傳 URL 或 keyword/value 格式的連線字串。
+	sep := " "
+	if strings.Contains(e.url, "://") {
+		sep = "?"
+		if strings.Contains(e.url, "?") {
+			sep = "&"
+		}
+	}
+	small, err := store.Open(ctx, e.url+sep+"pool_max_conns=2")
+	if err != nil {
 		t.Fatal(err)
 	}
-	want(t, <-done, http.StatusForbidden)
-	u, err := e.ids.GetUser(ctx, e.memberA.ID)
-	if err != nil || !u.IsSuperuser {
-		t.Errorf("user = %+v, %v", u, err)
+	t.Cleanup(small.Close)
+	e.h = e.handler(small)
+
+	release := e.lockUsers(e.memberA.ID)
+	path := v1 + "users/" + id(e.memberA.ID) + "/"
+	a := e.async(&e.adminA, http.MethodPatch, path, map[string]any{"first_name": "A"})
+	b := e.async(&e.adminA, http.MethodPatch, path, map[string]any{"first_name": "B"})
+	e.waitForLockWaiters(2)
+	release()
+	for _, done := range []<-chan *httptest.ResponseRecorder{a, b} {
+		select {
+		case rec := <-done:
+			want(t, rec, http.StatusOK)
+		case <-time.After(10 * time.Second):
+			t.Fatal("request is stuck waiting for a pool connection inside the transaction")
+		}
 	}
-	if _, err := e.ids.Authenticate(ctx, "memberA", "stolen"); err == nil {
-		t.Error("password changed after the user became a superuser")
-	}
+}
+
+// 兩個管理者同時互相修改：寫入 modified_by 時外鍵檢查要鎖住 actor，target 與 actor 依 id 的
+// 順序一起鎖住，不會 deadlock（否則其中一個請求在 deadlock_timeout 後回 500）。
+func TestMutualUserUpdateNoDeadlock(t *testing.T) {
+	e := newEnv(t)
+	admin2 := e.user("admin2", false)
+	e.assign("Organization Admin", admin2, &e.orgA.ID)
+	release := e.lockUsers(e.adminA.ID, admin2.ID)
+	a := e.async(&e.adminA, http.MethodPatch, v1+"users/"+id(admin2.ID)+"/", map[string]any{"first_name": "A"})
+	b := e.async(&admin2, http.MethodPatch, v1+"users/"+id(e.adminA.ID)+"/", map[string]any{"first_name": "B"})
+	e.waitForLockWaiters(2)
+	release()
+	want(t, <-a, http.StatusOK)
+	want(t, <-b, http.StatusOK)
 }

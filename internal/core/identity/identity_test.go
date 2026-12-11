@@ -293,6 +293,14 @@ func TestAuthenticate(t *testing.T) {
 	if _, err := s.Authenticate(ctx, "alice", "new"); err != nil {
 		t.Errorf("Authenticate with new password: %v", err)
 	}
+
+	// PasswordHash 的零值不是「沒有本地密碼」：回傳錯誤，不清除密碼。
+	if err := s.SetPasswordHash(ctx, nil, alice.ID, identity.PasswordHash{}); !errors.Is(err, identity.ErrNoPasswordHash) {
+		t.Errorf("SetPasswordHash(zero) err = %v", err)
+	}
+	if _, err := s.Authenticate(ctx, "alice", "new"); err != nil {
+		t.Errorf("password cleared by zero PasswordHash: %v", err)
+	}
 	if err := s.SetPassword(ctx, nil, 999, "x"); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("SetPassword(missing) err = %v", err)
 	}

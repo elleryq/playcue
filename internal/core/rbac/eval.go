@@ -180,7 +180,7 @@ func (s *Service) canViewAllUsers(ctx context.Context, u identity.User) (bool, e
 	if ok, err := s.hasGlobalRole(ctx, u); err != nil || ok {
 		return ok, err
 	}
-	orgAdminsSeeAll, err := s.settings.Bool(ctx, "ORG_ADMINS_CAN_SEE_ALL_USERS")
+	orgAdminsSeeAll, err := s.setting(ctx, "ORG_ADMINS_CAN_SEE_ALL_USERS")
 	if err != nil || !orgAdminsSeeAll {
 		return false, err
 	}
@@ -240,7 +240,7 @@ func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User
 	case target.IsSuperuser:
 		return false, nil
 	}
-	manage, err := s.settings.Bool(ctx, "MANAGE_ORGANIZATION_AUTH")
+	manage, err := s.setting(ctx, "MANAGE_ORGANIZATION_AUTH")
 	if err != nil || !manage {
 		return false, err
 	}
@@ -301,7 +301,7 @@ func (s *Service) CanAddUser(ctx context.Context, u identity.User) (bool, error)
 	if u.IsSuperuser {
 		return true, nil
 	}
-	manage, err := s.settings.Bool(ctx, "MANAGE_ORGANIZATION_AUTH")
+	manage, err := s.setting(ctx, "MANAGE_ORGANIZATION_AUTH")
 	if err != nil || !manage {
 		return false, err
 	}

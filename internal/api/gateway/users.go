@@ -242,19 +242,41 @@ func canSetAdminOnly(ctx context.Context, rb *rbac.Service, actor, target identi
 	}
 }
 
+// lockTarget 在交易中鎖住 target 並回傳最新的內容。寫入 modified_by 的 actor 依 id 的順序一起
+// 鎖住，避免兩個使用者互相修改時 deadlock（identity.LockUser）。
+func lockTarget(ctx context.Context, ids *identity.Service, targetID int64) (identity.User, error) {
+	var also []int64
+	if a := actorID(ctx); a != nil && *a != targetID {
+		also = append(also, *a)
+	}
+	return ids.LockUser(ctx, targetID, also...)
+}
+
 // updateUser 修改使用者。權限先以讀取到的 cur 檢查（沒有權限時不必計算密碼雜湊），再於交易中
 // 鎖住使用者、以最新的內容重新檢查並寫入，避免檢查與寫入之間被修改（例如被升為 superuser
 // 或取得新的角色，ADR 0027）。修改密碼時，同一個交易中刪除使用者其他的 session（ADR 0026）。
+//
+// 權限計算的設定在交易外讀好（rbac.PinSettings），交易中不再向連線池要連線。
+//
+// 鎖只擋住對 target（與 actor）這兩列的修改與新增指派給他們的角色。以下的變更不會被擋下，
+// 在檢查與寫入之間發生時以檢查時的權限為準（時間窗很小，ADR 0027 的後果另外列出團隊的指派）：
+//   - target 所屬團隊的角色指派（role_team_assignments）。
+//   - 以 UpdateRoleDefinition 替 target 持有的角色加上 permission。
+//   - actor 自己的指派被撤銷。
 func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) (user, error) {
 	actor := currentUser(ctx)
-	if err := canChange(ctx, s.RBAC, actor, cur.User); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return user{}, err
+	}
+	if err := canChange(ctx, rb, actor, cur.User); err != nil {
 		return user{}, err
 	}
 	c, err := userInput(ctx, p)
 	if err != nil {
 		return user{}, err
 	}
-	if err := canSetAdminOnly(ctx, s.RBAC, actor, cur.User, c); err != nil {
+	if err := canSetAdminOnly(ctx, rb, actor, cur.User, c); err != nil {
 		return user{}, err
 	}
 	var hash identity.PasswordHash
@@ -266,11 +288,11 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 	}
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
-		target, err := ids.LockUser(ctx, cur.ID)
+		target, err := lockTarget(ctx, ids, cur.ID)
 		if err != nil {
 			return err
 		}
-		if err := canApply(ctx, s.RBAC.WithTx(tx), actor, target, c); err != nil {
+		if err := canApply(ctx, rb.WithTx(tx), actor, target, c); err != nil {
 			return err
 		}
 		if _, err := ids.UpdateUser(ctx, actorID(ctx), c.apply(target)); err != nil {
@@ -307,7 +329,11 @@ func (s *Server) deleteUser(ctx context.Context, u user) error {
 	if actor.ID == u.ID {
 		return &resource.PermissionError{Detail: msgCannotDeleteSelf}
 	}
-	if err := canChange(ctx, s.RBAC, actor, u.User); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if err := canChange(ctx, rb, actor, u.User); err != nil {
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
@@ -316,7 +342,7 @@ func (s *Server) deleteUser(ctx context.Context, u user) error {
 		if err != nil {
 			return err
 		}
-		if err := canChange(ctx, s.RBAC.WithTx(tx), actor, target); err != nil {
+		if err := canChange(ctx, rb.WithTx(tx), actor, target); err != nil {
 			return err
 		}
 		return ids.DeleteUser(ctx, target.ID)
