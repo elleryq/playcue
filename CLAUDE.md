@@ -77,7 +77,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `gateway/`：gateway API（`/api/gateway/v1/`）的身分端點（ADR 0026）：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`organizations/<id>/teams/`、`me/`、`session/`；`login/`、`logout/` 與 `/api/login/` 共用 `api` 套件的處理（gateway 的 GET `login/` 回 200 `{}`）。
     - 表示依 DAB 的 `CommonModelSerializer`（`id`、`url`、`related`、`summary_fields`、`created`、`created_by`、`modified`、`modified_by` 在前），`related` 只列已提供的端點。
     - 權限依 DAB 的 `AnsibleBaseObjectPermissions`：看不到 404、看得到但沒權限 403；檢查寫在各資源的 `Create`／`Update`／`Delete`，OPTIONS 的 `actions` 由 `CanCreate`／`CanUpdate` 決定。
-    - 使用者欄位的權限（username、email 只有管理者能改、is_superuser 只有 superuser 能設）依 DRF `to_internal_value` 的順序：欄位本身的錯誤先累積，依欄位順序第一個沒有權限的欄位立即回 403（不論其他欄位是否有錯），欄位本身不合法時不檢查它的權限；格式以 `identity.ValidateUser` 先檢查（`checkFields`）。
+    - 使用者欄位的權限（username、email 只有管理者能改、is_superuser 只有 superuser 能設）依 DRF `to_internal_value` 的順序：欄位本身的錯誤先累積，依欄位順序第一個沒有權限的欄位立即回 403（不論其他欄位是否有錯），欄位本身不合法時不檢查它的權限。格式先以 `identity.ValidateUser` 檢查，錯誤與其他欄位錯誤一起累積；權限由 `checkFields` 依欄位順序檢查。
     - GET `session/` 不延長 session（`auth.SessionAuth.NoRefresh`），POST 延長。
     - 建立使用者時，先以驗證當下的 actor 檢查，雜湊在交易外算好，再於交易中以 `identity.ShareLockUser`（`FOR SHARE`）鎖住 actor、重新檢查 `CanAddUser` 與 `is_superuser` 後以 `CreateUserWithHash` 寫入。
     - 修改、刪除使用者時，先以讀取到的內容檢查權限，再於交易中以 `identity.LockUser` 依 id 的順序鎖住 target 與 actor（避免互相修改時 deadlock），以鎖住後重新讀取的 target 與 actor、`rbac.WithTx` 重新檢查後寫入；`rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic，rbac 新增讀取的設定要加進 `policySettings`；密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）。

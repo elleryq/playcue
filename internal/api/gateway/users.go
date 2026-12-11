@@ -192,17 +192,20 @@ func userInput(ctx context.Context, rb *rbac.Service, actor identity.User, targe
 	}
 	errs := identity.ValidateUser(c.apply(base))
 	valid := c // 只含本身合法的欄位，給 checkFields 使用
-	for name, v := range map[string]**string{
-		"username": &valid.username, "email": &valid.email,
-		"first_name": &valid.firstName, "last_name": &valid.lastName,
+	for _, f := range []struct {
+		name  string
+		value **string
+	}{
+		{"username", &valid.username}, {"email", &valid.email},
+		{"first_name", &valid.firstName}, {"last_name", &valid.lastName},
 	} {
-		if *v == nil || len(errs[name]) == 0 {
+		if *f.value == nil || len(errs[f.name]) == 0 {
 			continue
 		}
-		for _, msg := range errs[name] {
-			p.AddError(name, msg)
+		for _, msg := range errs[f.name] {
+			p.AddError(f.name, msg)
 		}
-		*v = nil
+		*f.value = nil
 	}
 	if err := checkFields(ctx, rb, actor, target, valid); err != nil {
 		return c, err
