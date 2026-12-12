@@ -110,20 +110,33 @@ func (s *Service) CreateRoleDefinition(ctx context.Context, actor *int64, rd Rol
 // 否則修改角色就能繞過 AssignTeam 的檢查；DAB 沒有這項檢查（ADR 0025）。
 // 不存在時回傳 core.ErrNotFound；內建角色回傳 ErrManagedRole。
 func (s *Service) UpdateRoleDefinition(ctx context.Context, actor *int64, rd RoleDefinition) (RoleDefinition, error) {
+	return s.ModifyRoleDefinition(ctx, actor, rd.ID, func(cur *RoleDefinition) error {
+		cur.Name, cur.Description, cur.Permissions = rd.Name, rd.Description, rd.Permissions
+		return nil
+	})
+}
+
+// ModifyRoleDefinition 同 UpdateRoleDefinition，但以 change 修改鎖住後讀到的內容：只修改部分欄位時，
+// 不會以舊的內容蓋掉同時進行的修改。change 回傳錯誤時不寫入，原樣回傳。
+func (s *Service) ModifyRoleDefinition(ctx context.Context, actor *int64, id int64, change func(rd *RoleDefinition) error) (RoleDefinition, error) {
 	var out RoleDefinition
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		// 鎖住角色，與 AssignTeam 互斥。
-		if _, err := q.LockRoleDefinition(ctx, rd.ID); err != nil {
+		if _, err := q.LockRoleDefinition(ctx, id); err != nil {
 			return notFound(err)
 		}
-		cur, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, rd.ID)
+		cur, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, id)
 		if err != nil {
 			return err
 		}
 		if cur.Managed {
 			return ErrManagedRole
 		}
-		rd.ContentType = cur.ContentType
+		rd := cur
+		if err := change(&rd); err != nil {
+			return err
+		}
+		rd.ID, rd.ContentType = cur.ID, cur.ContentType
 		perms, err := validateRoleDefinition(&rd)
 		if err != nil {
 			return err
@@ -149,6 +162,17 @@ func (s *Service) UpdateRoleDefinition(ctx context.Context, actor *int64, rd Rol
 		return nil
 	})
 	return out, err
+}
+
+// LockUserRoles 在刪除使用者的交易中，鎖住他有的與他指派過的角色，直到交易結束（ADR 0030）。
+// 必須已經鎖住這個使用者，所以之後不會再有新的指派。
+//
+// 刪除角色與刪除使用者都會修改指派（cascade 與 created_by_id 的 SET NULL），但順序不同，同時進行會
+// deadlock。先鎖住角色時，刪除角色的交易在修改任何指派之前就會等待，反之亦然。FOR KEY SHARE 不擋
+// 指派與其他使用者的刪除。
+func (s *Service) LockUserRoles(ctx context.Context, userID int64) error {
+	_, err := s.q.ShareRoleDefinitionsOfUser(ctx, userID)
+	return err
 }
 
 // DeleteRoleDefinition 刪除自訂角色，它的指派一併刪除。不存在時回傳 core.ErrNotFound；

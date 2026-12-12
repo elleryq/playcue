@@ -201,6 +201,35 @@ func (q *Queries) ShareRoleDefinition(ctx context.Context, id int64) (int64, err
 	return id_2, err
 }
 
+const shareRoleDefinitionsOfUser = `-- name: ShareRoleDefinitionsOfUser :many
+SELECT id FROM role_definitions WHERE id IN (
+    SELECT role_definition_id FROM role_user_assignments WHERE user_id = $1 OR created_by_id = $1
+    UNION
+    SELECT role_definition_id FROM role_team_assignments WHERE created_by_id = $1
+) ORDER BY id FOR KEY SHARE
+`
+
+// 刪除使用者前鎖住他有的與他指派過的角色，見 rbac.LockUserRoles。
+func (q *Queries) ShareRoleDefinitionsOfUser(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, shareRoleDefinitionsOfUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateRoleDefinition = `-- name: UpdateRoleDefinition :one
 WITH rd AS (
     UPDATE role_definitions

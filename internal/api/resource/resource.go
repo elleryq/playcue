@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
@@ -34,6 +35,9 @@ type Resource[T any] struct {
 	// 列表、詳細頁、named URL、子端點的父物件與子物件、associate 的對象都會套用，
 	// List／Count 本身不需要再處理。nil 表示沒有限制。
 	Visible func(ctx context.Context) (query.Cond, error)
+	// CheckQuery 在解析之前檢查列表（含子端點）的查詢參數，給不支援但不能忽略的參數使用；
+	// nil 表示不檢查。
+	CheckQuery func(v url.Values) error
 	// ID 回傳物件的 id。
 	ID func(T) int64
 	// Render 把物件轉成 API 的表示（欄位順序以 struct 定義）。
@@ -249,7 +253,13 @@ func (res *Resource[T]) page(ctx context.Context, c *Context, q *query.Query, li
 
 // parse 解析列表的查詢參數，並套用可見範圍。
 func (res *Resource[T]) parse(r *http.Request) (*query.Query, error) {
-	q, err := query.Parse(res.Schema, r.URL.Query())
+	v := r.URL.Query()
+	if res.CheckQuery != nil {
+		if err := res.CheckQuery(v); err != nil {
+			return nil, err
+		}
+	}
+	q, err := query.Parse(res.Schema, v)
 	if err != nil {
 		return nil, err
 	}

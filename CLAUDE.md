@@ -86,6 +86,11 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - `rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic；rbac 新增讀取的設定要加進 `policySettings`。
     - 指派與撤銷角色（`SetGrant`）與修改使用者使用相同的鎖；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
     - 密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）。`UserChanges.IsAuditor`（controller 的 `is_system_auditor`）在同一個交易中以 `rbac.SetPlatformAuditor` 寫入。
+    - `SetTeamGrant` 是指派與撤銷團隊的角色。`WithActor` 在交易中以 `FOR SHARE` 鎖住 actor 並重新檢查後執行寫入；寫入 role definition 一律經過它（先鎖使用者、再鎖角色，ADR 0030）。`DeleteUser` 刪除前以 `rbac.LockUserRoles` 鎖住相關的角色，避免與刪除角色 deadlock。
+  - `rbacapi/`：RBAC 的端點（ADR 0030），兩套 API 共用：`role_definitions/`（含 `user_assignments/`、`team_assignments/`）、`role_user_assignments/`、`role_team_assignments/`。表示依 DAB 的 serializer（controller API 也沒有 `type`），只有 `ObjectDescription` 等少數差異。
+    - 指派的列表拒絕 `*_ansible_id` 與 `assignment` 篩選（400，`Resource.CheckQuery`）：忽略它們會讓 collection 刪除別人的指派。撤銷團隊的指派另外允許對團隊有 `change_team` 的人（`rbac.CanUnassignTeam`）。
+    - 資源類型與 permission 以 slug 表示（`shared.team`、`shared.view_team`），由 `rbac` 的 `ContentTypeSlug`／`PermissionSlugs`／`Parse*Slug` 轉換。
+    - `role_user_access/`、`role_team_access/` 與 gateway 的成員子端點在 #72。
   - `apitest/`：API 測試共用的環境（`apitest.New`：實際資料庫、API handler、superuser／Platform Auditor／組織 A 的管理者與成員／沒有角色的使用者）與輔助函式，只給測試使用。
   - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。身分端點見 ADR 0028：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`me/`、成員子端點（以內建角色的直接指派計算：`rbac.DirectUsers`／`DirectObjects`）、`organizations/<id>/teams/`（GET 與建立）。
     - `organizations/<id>/users/`、`admins/` 與 `teams/<id>/users/`（`members.go` 的 `memberList`，ADR 0029）可以 associate、disassociate，以及建立使用者並指派；`users/<id>/organizations/`、`admin_of_organizations/`、`teams/` 唯讀，同 AWX。
@@ -102,7 +107,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
     - 回傳 `*ValidationError`（或 `*core.ValidationError`）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，`endpoint.WriteActorGone`：帶 `WWW-Authenticate`，detail 依驗證方式與下一個請求相同）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`、AWX 的 OPTIONS metadata）、`GatewayAPI`（每頁 50、`non_field_errors`、DRF 的 `SimpleMetadata`：`actions` 只有有權限的 POST／PUT，欄位依 `Fields` 的順序）。
-    - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息），`*BadRequestError` 為 400 的 `{"detail": ...}`（DRF 的 `ParseError`）。
+    - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息），`*BadRequestError` 為 400 的 `{"detail": ...}`（DRF 的 `ParseError`），`*MessagesError` 為 400 的訊息陣列（DRF 以字串建立的 `ValidationError`）。
     - OPTIONS 的 `POST`／`PUT` 在兩種格式都依 `CanCreate`／`CanUpdate` 決定是否列出（DRF 的 `SimpleMetadata` 與 AWX 的 `determine_actions`）。
   - `render/`：DRF 相容的 JSON 回應與錯誤（`{"detail": ...}`），以及 OPTIONS 的 `Metadata`／`Actions`／`FieldInfo`。endpoint 填寫完整的 `FieldInfo`，輸出時由 `Actions.MarshalJSON` 依方法套用 AWX 的後處理（GET 不輸出 required 等、POST/PUT 省略唯讀欄位）。
   - `/api/` 下沒有對應的路徑時回 JSON 的 404（`The requested resource could not be found.`），與 AWX 相同。
@@ -120,7 +125,8 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - role definition 與使用者／團隊的指派（`AssignUser`／`AssignTeam` 依角色的資源類型取物件 id，重複指派回傳既有的指派）。指派以 `content_type`＋`object_id` 參照物件，沒有外鍵：每個 RBAC 物件的資料表都要有呼叫 `rbac_delete_object_assignments` 的 trigger。
     - `DirectUsers`／`DirectObjects` 是列表的條件：在物件上有內建角色（`OrganizationMember` 等常數）的直接使用者指派，給 controller 的成員子端點。`SetPlatformAuditor` 新增或刪除 Platform Auditor 的全域指派。
     - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAdministerUser`（不含修改自己）／`CanAddUser`／`CanManageTeams`（DAB 的政策，`CanManageTeams` 依 AWX，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`；`CanChangeUser` 比 DAB 嚴格，actor 要涵蓋 target 所有的權限：每個指派的物件上的 `change_<type>` 與角色中的每個 permission，見 ADR 0026、0027）、`CanManageAssignment`／`CanAssignUser`（誰可以指派角色：actor 要有物件的 `change_<type>` 與角色中的每個 permission，指派含 `member_organization` 的角色時另外要涵蓋對象的權限，ADR 0029）、`PlatformAuditors`。superuser 一律通過。
-    - 新增 RBAC 資源時：在 `registry.go` 註冊、資料表加上 trigger、以 migration 更新內建角色。
+    - `VisibleAssignments` 是角色指派的可見範圍（看得到物件就看得到指派）；`ModifyRoleDefinition` 以鎖住後的內容修改角色。
+    - 新增 RBAC 資源時：在 `registry.go` 註冊（含 slug 的前綴）、在 `rbacapi` 的 `objectPaths` 加上 URL 名稱、資料表加上 trigger、以 migration 更新內建角色。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
@@ -140,7 +146,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`runner/`、`executor/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/` 與 `api/identityapi/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`runner/`、`executor/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/` 與 `api/rbacapi/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

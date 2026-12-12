@@ -90,7 +90,8 @@ type mePage struct {
 }
 
 // rootPaths 是根路徑列出的端點（key 依字母排序）。
-var rootPaths = []string{"login", "logout", "me", "organizations", "session", "teams", "users"}
+var rootPaths = []string{"login", "logout", "me", "organizations", "role_definitions", "role_team_assignments",
+	"role_user_assignments", "session", "teams", "users"}
 
 // registerRoot 掛上 /api/gateway/v1/：匿名，回已提供的端點。
 func (s *Server) registerRoot(mux *http.ServeMux) {

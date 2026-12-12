@@ -41,7 +41,9 @@ func TestRoot(t *testing.T) {
 	for _, prefix := range []string{v2, "/api/controller/v2/"} {
 		rec := e.Do(nil, http.MethodGet, prefix, nil)
 		m := want(t, rec, http.StatusOK)
-		if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"ping", "me", "organizations", "users", "teams"}) {
+		if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{
+			"ping", "me", "organizations", "users", "teams", "role_definitions", "role_user_assignments", "role_team_assignments",
+		}) {
 			t.Errorf("%s keys = %v", prefix, got)
 		}
 		if m["users"] != prefix+"users/" {

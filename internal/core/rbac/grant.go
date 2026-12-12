@@ -34,6 +34,17 @@ func (s *Service) CanManageAssignment(ctx context.Context, actor identity.User, 
 	})
 }
 
+// CanUnassignTeam 回傳 actor 能不能撤銷團隊 teamID 在物件上的角色 rd：CanManageAssignment，或對團隊有
+// change_team（DAB 的 check_can_remove_assignment，ADR 0030）。其他組織的管理者指派角色給團隊之後，
+// 團隊的成員可能因此不能由原本的管理者修改（ADR 0027），所以管理團隊的人要能撤銷。
+func (s *Service) CanUnassignTeam(ctx context.Context, actor identity.User, teamID int64, rd RoleDefinition, objectID *int64) (bool, error) {
+	ok, err := s.CanManageAssignment(ctx, actor, rd, objectID)
+	if err != nil || ok {
+		return ok, err
+	}
+	return s.Has(ctx, actor, ChangeTeam, &Object{Type: TypeTeam, ID: teamID})
+}
+
 // CanAssignUser 回傳 actor 能不能把角色 rd 指派給 target：CanManageAssignment，而且 rd 含有
 // member_organization 時要能管理 target（ADR 0029）。成為組織的成員會影響誰能修改這個使用者，所以
 // target 不能是 superuser，actor 也要涵蓋他所有的權限；target 可以不屬於任何組織（AWX 的

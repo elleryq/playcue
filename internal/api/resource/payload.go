@@ -302,6 +302,9 @@ func decode(raw json.RawMessage) any {
 	return v
 }
 
+// PythonType 回傳 JSON 值 raw 在 Python 中的型別名稱，給自行解析欄位的資源組成錯誤訊息。
+func PythonType(raw json.RawMessage) string { return pythonType(decode(raw)) }
+
 // pythonType 回傳 JSON 值在 Python 中的型別名稱，用在與 DRF 相同的錯誤訊息。
 func pythonType(v any) string {
 	switch v := v.(type) {

@@ -212,6 +212,77 @@ func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond
 	return s.Visible(ctx, u, ViewTeam)
 }
 
+// VisibleAssignments 回傳使用者看得到的角色指派的條件，加在 UserAssignmentSchema 或 TeamAssignmentSchema
+// 的查詢上（DAB 的 visible_items）：看得到指派所在的物件，就看得到指派；有全域指派的使用者另外看得到
+// 所有的全域指派。看得到全部時回傳 nil。
+func (s *Service) VisibleAssignments(ctx context.Context, u identity.User) (query.Cond, error) {
+	if u.IsSuperuser {
+		return nil, nil
+	}
+	var conds []query.Cond
+	global, err := s.hasGlobalRole(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	if global {
+		conds = append(conds, query.SQL(func(_ argFunc, t string) string { return t + ".content_type IS NULL" }))
+	}
+	for _, name := range typeOrder {
+		all, err := s.HasGlobal(ctx, u, "view_"+name)
+		if err != nil {
+			return nil, err
+		}
+		conds = append(conds, query.SQL(func(arg argFunc, t string) string {
+			c := t + ".content_type = " + quote(name)
+			if !all {
+				c += " AND " + t + ".object_id IN (" + accessibleIDsSQL(arg, u.ID, "view_"+name) + ")"
+			}
+			return c
+		}))
+	}
+	return query.Or(conds...), nil
+}
+
+// ObjectSummary 是 RBAC 物件的摘要。
+type ObjectSummary struct {
+	ID          int64
+	Name        string
+	Description string
+}
+
+// ObjectSummaries 以 id 查詢 contentType 的物件的摘要；不存在的物件不在結果中。
+func (s *Service) ObjectSummaries(ctx context.Context, contentType string, ids []int64) (map[int64]ObjectSummary, error) {
+	out := map[int64]ObjectSummary{}
+	t := types[contentType]
+	if t == nil || len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.conn.Query(ctx, "SELECT id, name, description FROM "+t.table+" WHERE id = ANY ($1::bigint[])", ids)
+	if err != nil {
+		return nil, err
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ObjectSummary])
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range items {
+		out[o.ID] = o
+	}
+	return out, nil
+}
+
+// CanViewObject 回傳物件是否存在且使用者有它的 view permission。
+func (s *Service) CanViewObject(ctx context.Context, u identity.User, obj Object) (bool, error) {
+	if !ValidContentType(obj.Type) {
+		return false, nil
+	}
+	found, err := s.ObjectSummaries(ctx, obj.Type, []int64{obj.ID})
+	if err != nil || len(found) == 0 {
+		return false, err
+	}
+	return s.Has(ctx, u, "view_"+obj.Type, &obj)
+}
+
 // CanChangeUser 回傳 actor 能不能修改 target 的資料（修改、重設密碼、刪除）：
 // superuser 可以；不能修改 superuser；MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser；
 // 可以修改自己；否則 target 至少屬於一個組織，且 actor 的權限涵蓋 target 所有的權限：

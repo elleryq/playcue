@@ -8,6 +8,7 @@ import (
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/identityapi"
+	"github.com/elleryq/playcue/internal/api/rbacapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
@@ -45,6 +46,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		Name: "Organization Teams List", Parent: orgs, Child: teams, Path: "teams",
 		Filter: func(o organization) query.Cond { return identity.TeamSchema.Eq("organization", o.ID) },
 	})
+	(&rbacapi.Server{API: s.api, Ops: s.ops}).Register(mux, Prefix)
 	s.registerMe(mux, users)
 	s.registerSession(mux)
 	s.registerRoot(mux)

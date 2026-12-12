@@ -1,6 +1,8 @@
 package rbac
 
 import (
+	"strings"
+
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/query"
 )
@@ -29,6 +31,38 @@ func roleDefinitionField() query.Field {
 	}
 }
 
+// contentTypeSchema 是資源類型可以篩選的欄位，對應 DAB 的 DABContentType。資源類型不是資料表，
+// 以 registry 的內容組成 VALUES，也沒有 id 可以篩選。
+var contentTypeSchema = &query.Schema{
+	Model: "DABContentType", Type: "dabcontenttype",
+	Fields: []query.Field{
+		{Name: "service", Column: "{t}.service", Type: query.String},
+		{Name: "model", Column: "{t}.model", Type: query.String},
+		{Name: "api_slug", Column: "{t}.api_slug", Type: query.String},
+	},
+	Order: []string{"model"},
+}
+
+// contentTypeField 是 content_type：值與 API 的表示相同（shared.team），也可以用
+// content_type__model、content_type__api_slug 篩選（ADR 0030）。
+func contentTypeField() query.Field {
+	slugs := make([]string, len(typeOrder))
+	rows := make([]string, len(typeOrder))
+	for i, name := range typeOrder {
+		s := quote(ContentTypeSlug(name))
+		slugs[i] = "WHEN " + quote(name) + " THEN " + s
+		rows[i] = "(" + quote(types[name].service) + ", " + quote(name) + ", " + s + ")"
+	}
+	return query.Field{
+		Name: "content_type", Column: "(CASE {t}.content_type " + strings.Join(slugs, " ") + " ELSE {t}.content_type END)", Type: query.String,
+		Relation: &query.Relation{
+			Schema: contentTypeSchema,
+			From:   "(VALUES " + strings.Join(rows, ", ") + ") AS {r} (service, model, api_slug)",
+			Where:  "{r}.model = {t}.content_type",
+		},
+	}
+}
+
 func init() {
 	*RoleDefinitionSchema = query.Schema{
 		Model: "RoleDefinition", Type: "roledefinition", Table: "role_definitions {t}",
@@ -37,7 +71,7 @@ func init() {
 			{Name: "name", Column: "{t}.name", Type: query.String},
 			{Name: "description", Column: "{t}.description", Type: query.String},
 			{Name: "managed", Column: "{t}.managed", Type: query.Bool},
-			{Name: "content_type", Column: "{t}.content_type", Type: query.String},
+			contentTypeField(),
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
 			byUser("created_by", "created_by_id"),
@@ -56,7 +90,7 @@ func init() {
 			{Name: "user", Column: "{t}.user_id", Type: query.Ref, Relation: &query.Relation{
 				Schema: identity.UserSchema, From: "users {r}", Where: "{r}.id = {t}.user_id",
 			}},
-			{Name: "content_type", Column: "{t}.content_type", Type: query.String},
+			contentTypeField(),
 			{Name: "object_id", Column: "{t}.object_id", Type: query.Int},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			byUser("created_by", "created_by_id"),
@@ -72,7 +106,7 @@ func init() {
 			{Name: "team", Column: "{t}.team_id", Type: query.Ref, Relation: &query.Relation{
 				Schema: identity.TeamSchema, From: "teams {r}", Where: "{r}.id = {t}.team_id",
 			}},
-			{Name: "content_type", Column: "{t}.content_type", Type: query.String},
+			contentTypeField(),
 			{Name: "object_id", Column: "{t}.object_id", Type: query.Int},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			byUser("created_by", "created_by_id"),
