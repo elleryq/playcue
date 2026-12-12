@@ -46,6 +46,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		Name: "Organization Teams List", Parent: orgs, Child: teams, Path: "teams",
 		Filter: func(o organization) query.Cond { return identity.TeamSchema.Eq("organization", o.ID) },
 	})
+	s.registerMembers(mux, orgs, teams, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops}).Register(mux, Prefix)
 	s.registerMe(mux, users)
 	s.registerSession(mux)

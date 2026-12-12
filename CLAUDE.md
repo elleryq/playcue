@@ -76,6 +76,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
   - `gateway/`：gateway API（`/api/gateway/v1/`）的身分端點（ADR 0026）：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`organizations/<id>/teams/`、`me/`、`session/`；`login/`、`logout/` 與 `/api/login/` 共用 `api` 套件的處理（gateway 的 GET `login/` 回 200 `{}`）。
     - 表示依 DAB 的 `CommonModelSerializer`（`id`、`url`、`related`、`summary_fields`、`created`、`created_by`、`modified`、`modified_by` 在前），`related` 只列已提供的端點。
+    - 成員子端點 `organizations/<id>/users/`、`admins/`，`teams/<id>/users/`、`admins/`（`members.go`，ADR 0031）：GET 列出，`associate/`、`disassociate/` 以 POST `{"instances": [...]}` 在一個交易中指派或撤銷內建角色（`resource.Association`）。
     - 權限依 DAB 的 `AnsibleBaseObjectPermissions`：看不到 404、看得到但沒權限 403；檢查寫在各資源的 `Create`／`Update`／`Delete`，OPTIONS 的 `actions` 由 `CanCreate`／`CanUpdate` 決定。
     - 使用者欄位的權限（username、email 只有管理者能改、is_superuser 只有 superuser 能設）依 DRF `to_internal_value` 的順序：欄位本身的錯誤先累積，依欄位順序第一個沒有權限的欄位立即回 403（不論其他欄位是否有錯），欄位本身不合法時不檢查它的權限。格式先以 `identity.ValidateUser` 檢查，錯誤與其他欄位錯誤一起累積；權限由 `checkFields` 依欄位順序檢查。
     - GET `session/` 不延長 session（`auth.SessionAuth.NoRefresh`），POST 延長。
@@ -84,13 +85,13 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 建立：雜湊在交易外算好，交易中以 `identity.ShareLockUser`（`FOR SHARE`）鎖住 actor、呼叫檢查函式後以 `CreateUserWithHash` 寫入。
     - 修改、刪除：交易中以 `identity.LockUser` 依 id 的順序鎖住 target 與 actor（避免互相修改時 deadlock），以鎖住後重新讀取的 target 與 actor、`rbac.WithTx` 呼叫檢查函式後寫入。
     - `rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic；rbac 新增讀取的設定要加進 `policySettings`。
-    - 指派與撤銷角色（`SetGrant`）與修改使用者使用相同的鎖；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
+    - 指派與撤銷角色（`SetGrant`，多個使用者時為 `SetGrants`）與修改使用者使用相同的鎖；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
     - 密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）。`UserChanges.IsAuditor`（controller 的 `is_system_auditor`）在同一個交易中以 `rbac.SetPlatformAuditor` 寫入。
     - `SetTeamGrant` 是指派與撤銷團隊的角色。`WithActor` 在交易中以 `FOR SHARE` 鎖住 actor 並重新檢查後執行寫入；寫入 role definition 一律經過它（先鎖使用者、再鎖角色，ADR 0030）。`DeleteUser` 刪除前以 `rbac.LockUserRoles` 鎖住相關的角色，避免與刪除角色 deadlock。
   - `rbacapi/`：RBAC 的端點（ADR 0030），兩套 API 共用：`role_definitions/`（含 `user_assignments/`、`team_assignments/`）、`role_user_assignments/`、`role_team_assignments/`。表示依 DAB 的 serializer（controller API 也沒有 `type`），只有 `ObjectDescription` 等少數差異。
     - 指派的列表拒絕 `*_ansible_id` 與 `assignment` 篩選（400，`Resource.CheckQuery`）：忽略它們會讓 collection 刪除別人的指派。撤銷團隊的指派另外允許對團隊有 `change_team` 的人（`rbac.CanUnassignTeam`）。
     - 資源類型與 permission 以 slug 表示（`shared.team`、`shared.view_team`），由 `rbac` 的 `ContentTypeSlug`／`PermissionSlugs`／`Parse*Slug` 轉換。
-    - `role_user_access/`、`role_team_access/` 與 gateway 的成員子端點在 #72。
+    - `role_user_access/`、`role_team_access/`（ADR 0031，`access.go`）：能存取物件的使用者與團隊，以及授予權限的指派。查詢在 `rbac.Access`，規則與 `Has` 相同，修改權限計算時兩邊要一起改（`TestAccessMatchesHas` 比對）。列出看不到的使用者，所以只能以輸出的欄位篩選。
   - `apitest/`：API 測試共用的環境（`apitest.New`：實際資料庫、API handler、superuser／Platform Auditor／組織 A 的管理者與成員／沒有角色的使用者）與輔助函式，只給測試使用。
   - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。身分端點見 ADR 0028：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`me/`、成員子端點（以內建角色的直接指派計算：`rbac.DirectUsers`／`DirectObjects`）、`organizations/<id>/teams/`（GET 與建立）。
     - `organizations/<id>/users/`、`admins/` 與 `teams/<id>/users/`（`members.go` 的 `memberList`，ADR 0029）可以 associate、disassociate，以及建立使用者並指派；`users/<id>/organizations/`、`admin_of_organizations/`、`teams/` 唯讀，同 AWX。
@@ -105,6 +106,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
+    - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。
     - 回傳 `*ValidationError`（或 `*core.ValidationError`）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，`endpoint.WriteActorGone`：帶 `WWW-Authenticate`，detail 依驗證方式與下一個請求相同）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`、AWX 的 OPTIONS metadata）、`GatewayAPI`（每頁 50、`non_field_errors`、DRF 的 `SimpleMetadata`：`actions` 只有有權限的 POST／PUT，欄位依 `Fields` 的順序）。
     - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息），`*BadRequestError` 為 400 的 `{"detail": ...}`（DRF 的 `ParseError`），`*MessagesError` 為 400 的訊息陣列（DRF 以字串建立的 `ValidationError`）。

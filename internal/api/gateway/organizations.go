@@ -102,7 +102,9 @@ func renderOrganization(c *resource.Context, o organization) any {
 	return organizationJSON{
 		ID: o.ID, URL: c.URL("organizations", o.ID),
 		Related: relatedLinks(c, o.CreatedByID, o.ModifiedByID, map[string]string{
-			"teams": c.URL("organizations", o.ID, "teams"),
+			"admins": c.URL("organizations", o.ID, "admins"),
+			"teams":  c.URL("organizations", o.ID, "teams"),
+			"users":  c.URL("organizations", o.ID, "users"),
 		}),
 		SummaryFields: organizationSummary{ModifiedBy: o.ModifiedBy, CreatedBy: o.CreatedBy},
 		Created:       o.Created, CreatedBy: o.CreatedByID, Modified: o.Modified, ModifiedBy: o.ModifiedByID,

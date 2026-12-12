@@ -36,6 +36,8 @@ type SubList[P, T any] struct {
 	// CanCreate 決定 OPTIONS 是否列出 POST 的 actions：使用者能不能在 parent 之下建立子物件。
 	// nil 時使用 Child.CanCreate。實際的權限檢查在 Create 中。
 	CanCreate func(ctx context.Context, parent P) (bool, error)
+	// Association 不是 nil 時提供 associate/ 與 disassociate/（django-ansible-base 的格式）。
+	Association *Association[P, T]
 }
 
 // RegisterSubList 把關聯子端點掛到 mux 的 prefix 之下。
@@ -68,6 +70,9 @@ func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *Sub
 		e.Types, e.SearchFields, e.MaxPageSize = nil, nil, 0
 	}
 	endpoint.Register(mux, prefix+s.Parent.Path+"/{key}/"+s.Path+"/{$}", e)
+	if s.Association != nil {
+		registerAssociation(mux, a, prefix, s)
+	}
 }
 
 // actions 回傳 OPTIONS 的 actions。與 AWX 的 check_options_permissions 相同先找出父物件，

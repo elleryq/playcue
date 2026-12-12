@@ -3,6 +3,7 @@ package identityapi
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -51,4 +52,41 @@ func (s *Service) WithActor(ctx context.Context, rb *rbac.Service, check CreateC
 		}
 		return fn(txRB)
 	})
+}
+
+// ManagedGrant 回傳物件上的內建角色 role，給成員子端點使用（組織的 users/ 是 Organization Member 等）。
+func (s *Service) ManagedGrant(ctx context.Context, role string, objectID int64) (Grant, error) {
+	rd, err := s.RBAC.GetRoleDefinitionByName(ctx, role)
+	if err != nil {
+		// 內建角色由 migration 建立，找不到不是請求的問題：不保留 core.ErrNotFound，避免回 404。
+		return Grant{}, fmt.Errorf("managed role %s: %v", role, err) //nolint:errorlint // 見上
+	}
+	return Grant{Role: rd, ObjectID: &objectID}, nil
+}
+
+// Check 回傳指派（on 為 true）或撤銷使用者的 g 的權限檢查（ADR 0029），給 SetGrant 與 SetGrants
+// 使用；沒有權限時回傳 denied。
+func (g Grant) Check(on bool, denied error) UpdateCheck {
+	return func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
+		var ok bool
+		var err error
+		if on {
+			ok, err = rb.CanAssignUser(ctx, actor, target, g.Role, g.ObjectID)
+		} else {
+			ok, err = rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
+		}
+		if err == nil && !ok {
+			return denied
+		}
+		return err
+	}
+}
+
+// ParentGone 把指派的 object_id 錯誤轉成 core.ErrNotFound：成員子端點的物件就是路徑中的父物件，在讀取
+// 之後被刪除。請求中沒有 object_id，不能直接回傳這個欄位錯誤。
+func ParentGone(err error) error {
+	if ve, ok := errors.AsType[*core.ValidationError](err); ok && ve.Fields["object_id"] != nil {
+		return core.ErrNotFound
+	}
+	return err
 }

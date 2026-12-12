@@ -1,0 +1,126 @@
+package resource
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+
+	"github.com/elleryq/playcue/internal/api/endpoint"
+	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// Association 是關聯子端點之下的 associate/ 與 disassociate/，對應 django-ansible-base 的
+// AssociationResourceRouter：POST {"instances": [id, ...]} 一次處理多個子物件，成功時 204。
+type Association[P, T any] struct {
+	// ChildName 是子物件的複數名稱，出現在 OPTIONS 的說明，例如 "users"。
+	ChildName string
+	// Allowed 回傳使用者能不能修改 parent 的關聯；在驗證請求的內容之前檢查，不能時 403。
+	Allowed func(ctx context.Context, parent P) (bool, error)
+	// Set 加入（on 為 true）或移除子物件；全部成功或全部不變。children 沒有重複，依請求中的順序。
+	Set func(ctx context.Context, parent P, children []T, on bool) error
+}
+
+// registerAssociation 把 associate/ 與 disassociate/ 掛到子端點之下。
+func registerAssociation[P, T any](mux *http.ServeMux, a *API, prefix string, s *SubList[P, T]) {
+	h := &subHandlers[P, T]{api: a, prefix: prefix, s: s}
+	path := prefix + s.Parent.Path + "/{key}/" + s.Path
+	for _, on := range []bool{true, false} {
+		name, action, help := "Associate", "associate", "A list of "+s.Association.ChildName+" to add to this relationship."
+		if !on {
+			name, action, help = "Disassociate", "disassociate", "A list of "+s.Association.ChildName+" to remove from this relationship."
+		}
+		fields := &Resource[T]{Fields: []render.Field{{
+			Name: "instances", Info: render.FieldInfo{Type: "field", Required: true, Label: "Instances", HelpText: help},
+		}}}
+		e := endpoint.Endpoint{
+			Name:     name,
+			Handlers: map[string]http.HandlerFunc{http.MethodPost: func(w http.ResponseWriter, r *http.Request) { h.associate(w, r, on) }},
+			Actions: func(r *http.Request) (any, error) {
+				parent, err := s.Parent.lookup(r.Context(), r.PathValue("key"))
+				if err != nil {
+					return nil, err
+				}
+				return fields.actions(a, http.MethodGet, http.MethodPost, true, func(r *http.Request) (bool, error) {
+					return s.Association.Allowed(r.Context(), parent)
+				})(r)
+			},
+			OnError: a.writeError,
+		}
+		endpoint.Register(mux, path+"/"+action+"/{$}", e)
+	}
+}
+
+// associate 處理 associate/（on 為 true）與 disassociate/ 的 POST。順序同 DAB：父物件（404）、權限
+// （403）、內容（400）。
+func (h *subHandlers[P, T]) associate(w http.ResponseWriter, r *http.Request, on bool) {
+	parent, ok := h.parent(w, r)
+	if !ok {
+		return
+	}
+	if ok, err := h.s.Association.Allowed(r.Context(), parent); err != nil || !ok {
+		if err == nil {
+			err = ErrPermissionDenied
+		}
+		h.api.writeError(w, r, err)
+		return
+	}
+	p := h.api.readPayload(w, r, false)
+	if p == nil {
+		return
+	}
+	children, err := h.instances(r.Context(), p, parent, on)
+	if err == nil {
+		err = h.s.Association.Set(r.Context(), parent, children, on)
+	}
+	if err != nil {
+		h.api.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// instances 取出請求的子物件：要看得到，移除時還要已經在關聯中。看不到與不存在的錯誤相同。
+func (h *subHandlers[P, T]) instances(ctx context.Context, p *Payload, parent P, on bool) ([]T, error) {
+	ids, ok := p.Refs("instances")
+	if !ok {
+		return nil, p.Err()
+	}
+	if len(ids) == 0 {
+		if on {
+			return nil, FieldError("instances", "Please pass in one or more instances to associate")
+		}
+		return nil, FieldError("instances", "Please pass in one or more instances to disassociate")
+	}
+	q := query.New(h.s.Child.Schema)
+	q.And(query.SQL(func(arg func(any) string, t string) string { return t + ".id = ANY (" + arg(ids) + "::bigint[])" }))
+	if !on {
+		q.And(h.s.Filter(parent))
+	}
+	if err := h.s.Child.scope(ctx, q); err != nil {
+		return nil, err
+	}
+	items, err := h.s.Child.List(ctx, q, -1, 0)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]T, len(items))
+	for _, it := range items {
+		byID[h.s.Child.ID(it)] = it
+	}
+	out := make([]T, 0, len(ids))
+	for i, id := range ids {
+		it, found := byID[id]
+		switch {
+		case !found && on:
+			p.RefNotFound("instances", id)
+			return nil, p.Err()
+		case !found:
+			return nil, FieldError("instances", fmt.Sprintf(`Invalid pk "%d" - object does not exist or is not associated with parent object.`, id))
+		case !slices.Contains(ids[:i], id):
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}

@@ -1,0 +1,170 @@
+package rbacapi_test
+
+import (
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/elleryq/playcue/internal/api/apitest"
+	"github.com/elleryq/playcue/internal/core/rbac"
+)
+
+// results 回傳列表的內容，依 key 的值對應。
+func results(m obj, key string) map[string]obj {
+	out := map[string]obj{}
+	for _, r := range m["results"].([]any) {
+		out[r.(obj)[key].(string)] = r.(obj)
+	}
+	return out
+}
+
+// roles 回傳 object_role_assignments 或 intermediary_roles 的「type 角色名稱」。
+func roles(v any) []string {
+	out := []string{}
+	for _, r := range v.([]any) {
+		out = append(out, r.(obj)["type"].(string)+" "+r.(obj)["role_definition"].(obj)["name"].(string))
+	}
+	return out
+}
+
+func TestAccessLists(t *testing.T) {
+	for _, prefix := range []string{v2, gateway} {
+		t.Run(prefix, func(t *testing.T) {
+			e := newEnv(t)
+			// 組織 B 的團隊 TB 在 A 上有角色；inTB 是成員，adminB 經由組織 B 的 member_team 也是。
+			adminB, inTB := e.User("adminB", false), e.User("inTB", false)
+			tb, ta := e.Team("TB", e.OrgB), e.Team("TA", e.OrgA)
+			viewer := e.custom("Viewer", rbac.ViewOrganization)
+			if _, err := e.RBAC.AssignTeam(t.Context(), nil, viewer, tb.ID, &e.OrgA.ID); err != nil {
+				t.Fatal(err)
+			}
+			e.Assign(rbac.OrganizationAdmin, adminB, &e.OrgB.ID)
+			e.Assign(rbac.TeamMember, inTB, &tb.ID)
+			orgPath := func(slug string) string { return prefix + "role_user_access/" + slug + "/" + id(e.OrgA.ID) + "/" }
+
+			// 看得到組織就看得到所有能存取的使用者，包括看不到的 inTB、adminB。
+			e.Setting("ORG_ADMINS_CAN_SEE_ALL_USERS", false)
+			rec := e.Do(&e.MemberA, http.MethodGet, orgPath("shared.organization"), nil)
+			got := results(want(t, rec, http.StatusOK), "username")
+			wantRoles := map[string][]string{
+				"super": {}, "auditor": {"global Platform Auditor"},
+				"adminA": {"direct Organization Admin"}, "memberA": {"direct Organization Member"},
+				"inTB": {"team Team Member"}, "adminB": {"indirect Organization Admin"},
+			}
+			if len(got) != len(wantRoles) {
+				t.Errorf("users = %v", got)
+			}
+			for name, w := range wantRoles {
+				if got[name] == nil || !reflect.DeepEqual(roles(got[name]["object_role_assignments"]), w) {
+					t.Errorf("%s = %v, want %v", name, got[name], w)
+				}
+			}
+			u := got["inTB"]
+			details := orgPath("shared.organization") + id(inTB.ID) + "/"
+			if u["url"] != prefix+"users/"+id(inTB.ID)+"/" || !reflect.DeepEqual(u["related"], obj{"details": details}) {
+				t.Errorf("inTB = %v", u)
+			}
+			if r := u["object_role_assignments"].([]any)[0].(obj)["role_definition"].(obj); r["url"] != prefix+"role_definitions/"+id(e.role(rbac.TeamMember))+"/" {
+				t.Errorf("role_definition = %v", r)
+			}
+			if k := firstKeys(t, rec.Body.String()); k != "id,url,related,username,is_superuser,first_name,last_name,object_role_assignments" {
+				t.Errorf("keys = %s", k)
+			}
+
+			// permission 的 slug；篩選、排序與分頁。
+			m := e.do(e.MemberA, http.MethodGet, orgPath("shared.change_organization")+"?is_superuser=false", nil, http.StatusOK)
+			if got := results(m, "username"); len(got) != 1 || got["adminA"] == nil {
+				t.Errorf("change_organization = %v", m)
+			}
+			if d := results(m, "username")["adminA"]["related"].(obj)["details"]; d != orgPath("shared.organization")+id(e.AdminA.ID)+"/" {
+				t.Errorf("details = %v", d)
+			}
+			m = e.do(e.MemberA, http.MethodGet, orgPath("shared.organization")+"?order_by=-id&page_size=1&page=2", nil, http.StatusOK)
+			if m["count"] != 6.0 || results(m, "username")["adminB"] == nil {
+				t.Errorf("page = %v", m)
+			}
+			// 不能以列表沒有輸出的欄位探測看不到的使用者。
+			for _, q := range []string{"email__startswith=a", "created_by=1", "order_by=email"} {
+				e.do(e.MemberA, http.MethodGet, orgPath("shared.organization")+"?"+q, nil, http.StatusBadRequest)
+			}
+
+			// 團隊的父物件上的角色。
+			m = e.do(e.MemberA, http.MethodGet, prefix+"role_user_access/shared.view_team/"+id(ta.ID)+"/?username=adminA", nil, http.StatusOK)
+			if got := roles(results(m, "username")["adminA"]["object_role_assignments"]); !reflect.DeepEqual(got, []string{"indirect Organization Admin"}) {
+				t.Errorf("team access = %v", got)
+			}
+
+			// 團隊的列表。
+			rec = e.Do(&e.MemberA, http.MethodGet, prefix+"role_team_access/shared.organization/"+id(e.OrgA.ID)+"/", nil)
+			teams := results(want(t, rec, http.StatusOK), "name")
+			if len(teams) != 1 || !reflect.DeepEqual(roles(teams["TB"]["object_role_assignments"]), []string{"direct Viewer"}) ||
+				teams["TB"]["organization"] != float64(e.OrgB.ID) {
+				t.Errorf("teams = %v", teams)
+			}
+			if k := firstKeys(t, rec.Body.String()); k != "id,url,related,name,organization,object_role_assignments" {
+				t.Errorf("keys = %s", k)
+			}
+			m = e.do(e.MemberA, http.MethodGet, teams["TB"]["related"].(obj)["details"].(string), nil, http.StatusOK)
+			if r := m["results"].([]any); len(r) != 1 || r[0].(obj)["team"] != float64(tb.ID) || r[0].(obj)["intermediary_roles"] != nil {
+				t.Errorf("team details = %v", m)
+			}
+
+			// 個別使用者的指派：只有授予這個物件權限的指派，團隊的指派列出團隊的角色。
+			e.Assign(rbac.OrganizationMember, inTB, &e.OrgB.ID)
+			rec = e.Do(&e.MemberA, http.MethodGet, details, nil)
+			r := want(t, rec, http.StatusOK)["results"].([]any)
+			if len(r) != 1 || r[0].(obj)["object_id"] != id(tb.ID) || !reflect.DeepEqual(roles(r[0].(obj)["intermediary_roles"]), []string{"direct Viewer"}) {
+				t.Errorf("details = %v", r)
+			}
+			if k := firstKeys(t, rec.Body.String()); !strings.HasSuffix(k, "user,user_ansible_id,intermediary_roles") {
+				t.Errorf("keys = %s", k)
+			}
+			m = e.do(e.MemberA, http.MethodGet, orgPath("shared.organization")+id(e.AdminA.ID)+"/", nil, http.StatusOK)
+			if r := m["results"].([]any); len(r) != 1 || len(r[0].(obj)["intermediary_roles"].([]any)) != 0 {
+				t.Errorf("adminA = %v", m)
+			}
+			m = e.do(e.MemberA, http.MethodGet, orgPath("shared.change_organization")+id(e.MemberA.ID)+"/", nil, http.StatusOK)
+			if m["count"] != 0.0 {
+				t.Errorf("memberA change = %v", m)
+			}
+			e.do(e.MemberA, http.MethodGet, details+"?user_ansible_id=x", nil, http.StatusBadRequest)
+		})
+	}
+}
+
+// firstKeys 回傳列表第一個物件的欄位名稱。
+func firstKeys(t *testing.T, raw string) string {
+	t.Helper()
+	_, item, _ := strings.Cut(raw, `"results":[`)
+	return strings.Join(apitest.Keys(t, []byte(item)), ",")
+}
+
+func TestAccessNotFound(t *testing.T) {
+	e := newEnv(t)
+	a, b := id(e.OrgA.ID), id(e.OrgB.ID)
+	for _, p := range []string{
+		"shared.organization/" + b + "/", // 看不到
+		"shared.organization/999/", "shared.organization/0/", "shared.organization/-1/", "shared.organization/x/",
+		"shared.organization/9b1f9a53-5f2b-4c0e-8a52-6d8f8a1f3c11/",
+		"shared.host/" + a + "/", "organization/" + a + "/", "shared.add_team/" + a + "/", "shared.team/" + a + "/",
+		"shared.organization/" + a + "/999/", "shared.organization/" + a + "/x/",
+		"shared.organization/" + a + "/" + id(e.Outsider.ID) + "/", // 看不到，也沒有權限
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodOptions} {
+			e.do(e.MemberA, method, v2+"role_user_access/"+p, nil, http.StatusNotFound)
+			e.do(e.MemberA, method, gateway+"role_team_access/"+p, nil, http.StatusNotFound)
+		}
+	}
+	p := v2 + "role_user_access/shared.organization/" + a + "/"
+	want(t, e.Do(nil, http.MethodGet, p, nil), http.StatusUnauthorized)
+	e.do(e.Super, http.MethodPost, p, obj{}, http.StatusMethodNotAllowed)
+	// 看得到但沒有權限的使用者：空的列表。
+	if m := e.do(e.Super, http.MethodGet, p+id(e.Outsider.ID)+"/", nil, http.StatusOK); m["count"] != 0.0 {
+		t.Errorf("outsider = %v", m)
+	}
+	m := e.do(e.Super, http.MethodOptions, p, nil, http.StatusOK)
+	if g, _ := m["actions"].(obj)["GET"].(obj); g["object_role_assignments"] == nil {
+		t.Errorf("OPTIONS = %v", m)
+	}
+}

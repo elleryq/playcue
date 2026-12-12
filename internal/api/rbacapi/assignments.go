@@ -30,6 +30,9 @@ type assignment struct {
 	role      *roleSummary
 	target    any
 	object    *objectSummary
+
+	// via 是 intermediary_roles，只有 role_user_access 的指派列表使用。
+	via []accessRole
 }
 
 // roleSummary 是 DAB 的 RoleDefinition.summary_fields。
@@ -105,6 +108,15 @@ type kind struct {
 	set func(ctx context.Context, targetID int64, g identityapi.Grant, on bool) (int64, error)
 	// render 組成完整的表示。
 	render func(c *resource.Context, a assignment, j assignmentJSON) any
+
+	// 以下給 role_user_access、role_team_access 使用（access.go）。
+	accessSchema *query.Schema
+	accessFields []render.Field
+	listAccess   func(ctx context.Context, q *query.Query, limit, offset int) ([]accessActor, error)
+	countAccess  func(ctx context.Context, q *query.Query) (int64, error)
+	// actors 與 grants 是有權限的對象與授予權限的指派的條件。
+	actors func(a rbac.Access) query.Cond
+	grants func(a rbac.Access) query.Cond
 }
 
 func (s *Server) userKind() *kind {
@@ -140,6 +152,9 @@ func (s *Server) userKind() *kind {
 			j.Related.User, j.SummaryFields.User = c.URL("users", a.targetID), a.target
 			return userAssignmentJSON{assignmentJSON: j, User: a.targetID}
 		},
+		accessSchema: rbac.AccessUserSchema, accessFields: userAccessFields(),
+		listAccess: s.listUserAccess, countAccess: s.Ops.RBAC.CountAccessUsers,
+		actors: rbac.Access.Users, grants: rbac.Access.UserAssignments,
 	}
 }
 
@@ -180,6 +195,9 @@ func (s *Server) teamKind() *kind {
 			j.Related.Team, j.SummaryFields.Team = c.URL("teams", a.targetID), a.target
 			return teamAssignmentJSON{assignmentJSON: j, Team: a.targetID}
 		},
+		accessSchema: rbac.AccessTeamSchema, accessFields: teamAccessFields(),
+		listAccess: s.listTeamAccess, countAccess: s.Ops.RBAC.CountAccessTeams,
+		actors: rbac.Access.Teams, grants: rbac.Access.TeamAssignments,
 	}
 }
 
@@ -290,15 +308,9 @@ func (s *Server) summarize(ctx context.Context, k *kind, items []assignment) err
 	if len(items) == 0 {
 		return nil
 	}
-	q := query.New(rbac.RoleDefinitionSchema)
-	q.And(identityapi.IDIn(roleIDs))
-	rds, err := s.Ops.RBAC.ListRoleDefinitions(ctx, q, -1, 0)
+	roles, err := s.roleSummaries(ctx, roleIDs)
 	if err != nil {
 		return err
-	}
-	roles := make(map[int64]*roleSummary, len(rds))
-	for _, rd := range rds {
-		roles[rd.ID] = &roleSummary{ID: rd.ID, Name: rd.Name, Description: rd.Description, Managed: rd.Managed}
 	}
 	targets, err := k.summaries(ctx, targetIDs)
 	if err != nil {
@@ -327,6 +339,21 @@ func (s *Server) summarize(ctx context.Context, k *kind, items []assignment) err
 		}
 	}
 	return nil
+}
+
+// roleSummaries 以 id 查詢角色的摘要。
+func (s *Server) roleSummaries(ctx context.Context, ids []int64) (map[int64]*roleSummary, error) {
+	q := query.New(rbac.RoleDefinitionSchema)
+	q.And(identityapi.IDIn(ids))
+	rds, err := s.Ops.RBAC.ListRoleDefinitions(ctx, q, -1, 0)
+	if err != nil {
+		return nil, err
+	}
+	roles := make(map[int64]*roleSummary, len(rds))
+	for _, rd := range rds {
+		roles[rd.ID] = &roleSummary{ID: rd.ID, Name: rd.Name, Description: rd.Description, Managed: rd.Managed}
+	}
+	return roles, nil
 }
 
 func renderAssignment(c *resource.Context, k *kind, a assignment) any {
@@ -459,12 +486,7 @@ func (s *Server) setUser(ctx context.Context, targetID int64, g identityapi.Gran
 	if err != nil {
 		return 0, err
 	}
-	a, err := s.Ops.SetGrant(ctx, rb, targetID, g, on, func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
-		if on {
-			return allowed(rb.CanAssignUser(ctx, actor, target, g.Role, g.ObjectID))
-		}
-		return allowed(rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID))
-	})
+	a, err := s.Ops.SetGrant(ctx, rb, targetID, g, on, g.Check(on, resource.ErrPermissionDenied))
 	return a.ID, err
 }
 

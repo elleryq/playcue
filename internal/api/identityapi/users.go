@@ -3,6 +3,7 @@ package identityapi
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -99,36 +100,76 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 }
 
 // SetGrant 指派（on 為 true）或撤銷使用者 targetID 的角色；已經是要求的狀態時不做任何事。
-// 指派時回傳新的或既有的指派。
-//
-// 與 UpdateUser 相同，在交易中依 id 的順序鎖住 target 與 actor 後，以最新的內容呼叫 check 再寫入：
-// 同時指派給同一個使用者的請求依序檢查，插入指派時外鍵的 KEY SHARE 也不會與修改使用者互相等待
-// （ADR 0029）。rb 必須已經 PinSettings。
-//
-// 使用者不存在時回傳 core.ErrNotFound；物件不存在時是 rbac.AssignUser 的 object_id 欄位錯誤。
+// 指派時回傳新的或既有的指派。其他同 SetGrants。
 func (s *Service) SetGrant(ctx context.Context, rb *rbac.Service, targetID int64, g Grant, on bool, check UpdateCheck) (rbac.UserAssignment, error) {
-	actor := CurrentUser(ctx)
-	var out rbac.UserAssignment
+	out, err := s.SetGrants(ctx, rb, []int64{targetID}, g, on, check)
+	if err != nil || len(out) == 0 {
+		return rbac.UserAssignment{}, err
+	}
+	return out[0], nil
+}
+
+// UserGoneError 表示 SetGrants 的對象不存在，Is core.ErrNotFound。
+type UserGoneError struct{ ID int64 }
+
+func (e *UserGoneError) Error() string { return fmt.Sprintf("user %d not found", e.ID) }
+
+// Is 讓呼叫端不在意是哪個使用者時以 core.ErrNotFound 判斷。
+func (e *UserGoneError) Is(err error) bool { return err == core.ErrNotFound }
+
+// SetGrants 在一個交易中對 targetIDs（沒有重複）的每個使用者指派（on 為 true）或撤銷角色，全部成功或
+// 全部不變；已經是要求的狀態時略過。指派時依序回傳新的或既有的指派。
+//
+// 與 UpdateUser 相同，在交易中依 id 的順序鎖住所有的 target 與 actor 後，以最新的內容呼叫 check 再寫入：
+// 同時指派給同一個使用者的請求依序檢查，插入指派時外鍵的 KEY SHARE 也不會與修改使用者互相等待
+// （ADR 0029）。先檢查全部再寫入，結果不受順序影響，例如撤銷的對象包含 actor 自己。rb 必須已經
+// PinSettings。
+//
+// 使用者不存在時回傳 *UserGoneError；物件不存在時是 rbac.AssignUser 的 object_id 欄位錯誤。
+func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []int64, g Grant, on bool, check UpdateCheck) ([]rbac.UserAssignment, error) {
+	actorID := CurrentUser(ctx).ID
+	var out []rbac.UserAssignment
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		target, actor, err := lockUsers(ctx, s.Users.WithTx(tx), targetID, actor)
+		ids := s.Users.WithTx(tx)
+		actor, err := ids.LockUser(ctx, actorID, targetIDs...)
+		if errors.Is(err, core.ErrNotFound) {
+			return identity.ErrUnknownActor
+		}
 		if err != nil {
 			return err
 		}
 		txRB := rb.WithTx(tx)
-		if err := check(ctx, txRB, actor, target); err != nil {
-			return err
+		for _, id := range targetIDs {
+			target, err := ids.GetUser(ctx, id)
+			if errors.Is(err, core.ErrNotFound) {
+				return &UserGoneError{ID: id}
+			}
+			if err != nil {
+				return err
+			}
+			if err := check(ctx, txRB, actor, target); err != nil {
+				return err
+			}
 		}
-		if on {
-			out, err = txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, target.ID, g.ObjectID)
-			return err
+		for _, id := range targetIDs {
+			if on {
+				a, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, id, g.ObjectID)
+				if err != nil {
+					return err
+				}
+				out = append(out, a)
+				continue
+			}
+			if err := txRB.UnassignUser(ctx, g.Role.ID, id, g.ObjectID); err != nil && !errors.Is(err, core.ErrNotFound) {
+				return err
+			}
 		}
-		err = txRB.UnassignUser(ctx, g.Role.ID, target.ID, g.ObjectID)
-		if errors.Is(err, core.ErrNotFound) {
-			return nil
-		}
-		return err
+		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // UpdateUser 對 id 為 targetID 的使用者套用 c。

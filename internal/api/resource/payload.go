@@ -272,7 +272,36 @@ func (p *Payload) Ref(name string, f RefField) (*int64, bool) {
 	if !ok || isNull {
 		return nil, ok
 	}
-	v := decode(raw)
+	n, ok := p.pk(name, decode(raw))
+	if !ok {
+		return nil, false
+	}
+	return &n, true
+}
+
+// Refs 取出必填的關聯物件 id 的清單（DRF 的 PrimaryKeyRelatedField(many=True)），可以是空的。與 DRF
+// 相同，只回報第一個不正確的項目。
+func (p *Payload) Refs(name string) ([]int64, bool) {
+	raw, _, ok := p.present(name, true, false)
+	if !ok {
+		return nil, false
+	}
+	items, ok := decode(raw).([]any)
+	if !ok {
+		p.AddError(name, fmt.Sprintf("Expected a list of items but got type %q.", PythonType(raw)))
+		return nil, false
+	}
+	ids := make([]int64, len(items))
+	for i, v := range items {
+		if ids[i], ok = p.pk(name, v); !ok {
+			return nil, false
+		}
+	}
+	return ids, true
+}
+
+// pk 把 JSON 值轉成關聯物件的 id；不是整數時記錄錯誤。
+func (p *Payload) pk(name string, v any) (int64, bool) {
 	var s string
 	switch v := v.(type) {
 	case json.Number:
@@ -283,9 +312,9 @@ func (p *Payload) Ref(name string, f RefField) (*int64, bool) {
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		p.AddError(name, fmt.Sprintf("Incorrect type. Expected pk value, received %s.", pythonType(v)))
-		return nil, false
+		return 0, false
 	}
-	return &n, true
+	return n, true
 }
 
 // RefNotFound 記錄關聯物件不存在的錯誤，訊息與 DRF 相同。
