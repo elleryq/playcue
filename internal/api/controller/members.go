@@ -2,10 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -59,7 +61,7 @@ func (s *Server) setMember(ctx context.Context, role string, objectID int64, u u
 	if err != nil {
 		return err
 	}
-	return s.ops.SetGrant(ctx, rb, u.ID, g, on, func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
+	err = s.ops.SetGrant(ctx, rb, u.ID, g, on, func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
 		var ok bool
 		var err error
 		if on {
@@ -69,6 +71,11 @@ func (s *Server) setMember(ctx context.Context, role string, objectID int64, u u
 		}
 		return allowed(ok, err)
 	})
+	if errors.Is(err, core.ErrNotFound) {
+		// 使用者在讀取之後被刪除：與一開始就不存在時相同（resource 的 associate）。
+		return &resource.BadRequestError{Detail: identity.UserSchema.Model + " matching query does not exist."}
+	}
+	return parentGone(err)
 }
 
 // createMember 建立使用者並指派角色。與 AWX 相同先驗證欄位再檢查權限；建立與指派在同一個交易中，
@@ -100,7 +107,7 @@ func (s *Server) createMember(ctx context.Context, role string, objectID int64, 
 	}
 	created, err := s.ops.CreateUser(ctx, rb, c, check, g)
 	if err != nil {
-		return user{}, err
+		return user{}, parentGone(err)
 	}
 	return reload(ctx, s.users(), created.ID)
 }
@@ -111,6 +118,15 @@ func canCreateMember(ctx context.Context, rb *rbac.Service, actor identity.User,
 		return false, err
 	}
 	return rb.CanManageAssignment(ctx, actor, g.Role, &g.ObjectID)
+}
+
+// parentGone 把指派的 object_id 錯誤轉成 404：物件就是路徑中的父物件，在讀取之後被刪除。
+// 請求中沒有 object_id，不能直接回傳這個欄位錯誤。
+func parentGone(err error) error {
+	if ve, ok := errors.AsType[*core.ValidationError](err); ok && ve.Fields["object_id"] != nil {
+		return core.ErrNotFound
+	}
+	return err
 }
 
 // allowed 把權限判斷的結果轉成錯誤：沒有權限時 403。

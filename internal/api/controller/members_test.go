@@ -86,6 +86,13 @@ func TestMemberAssociate(t *testing.T) {
 		}
 	}
 
+	// 在 B 只是成員：看得到 B，但不能指派或撤銷 B 的角色。
+	e.Assign(rbac.OrganizationMember, e.AdminA, &e.OrgB.ID)
+	for _, p := range []string{"users/", "admins/"} {
+		post(e.AdminA, v2+"organizations/"+id(e.OrgB.ID)+"/"+p, e.MemberA.ID, http.StatusForbidden)
+		remove(e.AdminA, v2+"organizations/"+id(e.OrgB.ID)+"/"+p, e.MemberA.ID, http.StatusForbidden)
+	}
+
 	e.Setting("MANAGE_ORGANIZATION_AUTH", false)
 	post(e.AdminA, org+"users/", e.MemberA.ID, http.StatusForbidden)
 	remove(e.AdminA, team, e.MemberA.ID, http.StatusForbidden)
@@ -141,6 +148,17 @@ func TestMemberCreate(t *testing.T) {
 		}
 	}
 
+	// 是 A 的管理者（可以建立使用者），但在 B 只是成員：不能在 B 建立。
+	e.Assign(rbac.OrganizationMember, e.AdminA, &e.OrgB.ID)
+	orgB := v2 + "organizations/" + id(e.OrgB.ID) + "/"
+	for path, ok := range map[string]bool{org + "users/": true, org + "admins/": true, orgB + "users/": false, orgB + "admins/": false} {
+		m := want(t, e.Do(&e.AdminA, http.MethodOptions, path, nil), http.StatusOK)
+		actions, _ := m["actions"].(map[string]any)
+		if _, post := actions["POST"]; post != ok {
+			t.Errorf("OPTIONS %s lists POST = %v, want %v", path, post, ok)
+		}
+	}
+
 	// 欄位驗證先於權限；沒有權限時不會留下使用者。
 	want(t, e.Do(&e.MemberA, http.MethodPost, org+"users/", map[string]any{"username": "bad name"}), http.StatusBadRequest)
 	for _, c := range []struct {
@@ -149,6 +167,10 @@ func TestMemberCreate(t *testing.T) {
 		body map[string]any
 	}{
 		{e.MemberA, org + "users/", body("x")},
+		{e.AdminA, orgB + "users/", body("x")},
+		{e.AdminA, orgB + "admins/", body("x")},
+		// 帳號重複在權限之後檢查，不透露帳號是否存在。
+		{e.MemberA, org + "users/", body("outsider")},
 		{teamAdmin, team, body("x")}, // 不是任何組織的管理者，不能建立使用者
 		{e.AdminA, org + "users/", body("x", "is_superuser")},
 		{e.AdminA, org + "users/", body("x", "is_system_auditor")},
@@ -194,7 +216,8 @@ func TestMemberAssociateConcurrently(t *testing.T) {
 	}
 }
 
-// 交易中以鎖住後的內容重新檢查：等鎖期間 actor 失去管理者，或對象取得組織以外的權限。
+// 交易中以鎖住後的內容重新檢查：等鎖期間 actor 失去管理者，或對象被升為 superuser（對象取得其他組織的權限見
+// TestMemberAssociateConcurrently）。
 func TestMemberRecheckedUnderLock(t *testing.T) {
 	for _, c := range []struct {
 		name, sql  string
@@ -245,6 +268,63 @@ func TestMemberRecheckedUnderLock(t *testing.T) {
 			}
 			if got := members(t, e, path); !reflect.DeepEqual(got, users) {
 				t.Errorf("members = %v, want %v", got, users)
+			}
+		})
+	}
+}
+
+// 等鎖期間使用者或父物件被刪除：狀態碼與一開始就不存在時相同。
+func TestMemberDeletedWhileWaiting(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		org      bool // 刪除組織，否則刪除使用者
+		disassoc bool
+		create   bool
+		status   int
+		detail   string
+	}{
+		{name: "associate, user deleted", status: http.StatusBadRequest, detail: "User matching query does not exist."},
+		{name: "disassociate, user deleted", disassoc: true, status: http.StatusBadRequest, detail: "User matching query does not exist."},
+		{name: "associate, organization deleted", org: true, status: http.StatusNotFound, detail: "Not found."},
+		{name: "create, organization deleted", org: true, create: true, status: http.StatusNotFound, detail: "Not found."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := apitest.New(t)
+			ctx := t.Context()
+			tx, err := e.Pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM users WHERE id = ANY ($1) ORDER BY id FOR UPDATE", []int64{e.Super.ID, e.Outsider.ID}); err != nil {
+				t.Fatal(err)
+			}
+			body := map[string]any{"id": e.Outsider.ID}
+			if c.disassoc {
+				body["disassociate"] = true
+			}
+			if c.create {
+				body = map[string]any{"username": "x", "password": "p"}
+			}
+			done := e.Async(&e.Super, http.MethodPost, v2+"organizations/"+id(e.OrgB.ID)+"/users/", body)
+			e.WaitForLockWaiters(1)
+			// 請求已讀取組織與使用者、正在等鎖時才刪除。
+			sql, target := "DELETE FROM users WHERE id = $1", e.Outsider.ID
+			if c.org {
+				sql, target = "DELETE FROM organizations WHERE id = $1", e.OrgB.ID
+			}
+			if _, err := tx.Exec(ctx, sql, target); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if m := want(t, e.Await(done), c.status); m["detail"] != c.detail {
+				t.Errorf("body = %v, want detail %q", m, c.detail)
+			}
+			var n int
+			if err := e.Pool.QueryRow(ctx, "SELECT count(*) FROM users WHERE username = 'x'").Scan(&n); err != nil || n != 0 {
+				t.Errorf("user x remains: %d, %v", n, err)
 			}
 		})
 	}
