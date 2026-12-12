@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/elleryq/playcue/internal/api/identityapi"
@@ -62,7 +61,7 @@ func (s *Server) setMembers(ctx context.Context, role string, objectID int64, me
 	_, err = s.ops.SetGrants(ctx, rb, ids, g, on, g.Check(on, resource.ErrPermissionDenied))
 	if gone, ok := errors.AsType[*identityapi.UserGoneError](err); ok {
 		// 使用者在讀取之後被刪除：與一開始就不存在時相同。
-		return resource.FieldError("instances", fmt.Sprintf(`Invalid pk "%d" - object does not exist.`, gone.ID))
+		return resource.InstanceNotFound(gone.ID, on)
 	}
 	return identityapi.ParentGone(err)
 }

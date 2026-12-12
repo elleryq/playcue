@@ -194,7 +194,7 @@ func (e *Env) Await(done <-chan *httptest.ResponseRecorder) *httptest.ResponseRe
 	}
 }
 
-// WaitForLockWaiters 等到有 n 個連線在等 資料列的鎖（FOR UPDATE、FOR SHARE、FOR KEY SHARE，含建立指派的 INSERT）。
+// WaitForLockWaiters 等到有 n 個連線在等鎖（SELECT ... FOR UPDATE 等，也包含修改與刪除資料列）。
 func (e *Env) WaitForLockWaiters(n int) {
 	e.T.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -202,7 +202,7 @@ func (e *Env) WaitForLockWaiters(n int) {
 		var got int
 		err := e.Pool.QueryRow(e.T.Context(), `SELECT count(*) FROM pg_stat_activity
 			WHERE datname = current_database() AND pid <> pg_backend_pid()
-			AND wait_event_type = 'Lock' AND query ~ 'FOR (UPDATE|SHARE|KEY SHARE)'`).Scan(&got)
+			AND wait_event_type = 'Lock'`).Scan(&got)
 		if err != nil {
 			e.T.Fatal(err)
 		}
@@ -210,7 +210,7 @@ func (e *Env) WaitForLockWaiters(n int) {
 			return
 		}
 		if time.Now().After(deadline) {
-			e.T.Fatalf("%d requests waiting for the row lock, want %d", got, n)
+			e.T.Fatalf("%d requests waiting for a lock, want %d", got, n)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

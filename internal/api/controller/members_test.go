@@ -286,6 +286,7 @@ func TestMemberDeletedWhileWaiting(t *testing.T) {
 		{name: "associate, user deleted", status: http.StatusBadRequest, detail: "User matching query does not exist."},
 		{name: "disassociate, user deleted", disassoc: true, status: http.StatusBadRequest, detail: "User matching query does not exist."},
 		{name: "associate, organization deleted", org: true, status: http.StatusNotFound, detail: "Not found."},
+		{name: "disassociate, organization deleted", org: true, disassoc: true, status: http.StatusNotFound, detail: "Not found."},
 		{name: "create, organization deleted", org: true, create: true, status: http.StatusNotFound, detail: "Not found."},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -296,7 +297,12 @@ func TestMemberDeletedWhileWaiting(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
-			if _, err := tx.Exec(ctx, "SELECT 1 FROM users WHERE id = ANY ($1) ORDER BY id FOR UPDATE", []int64{e.Super.ID, e.Outsider.ID}); err != nil {
+			// 還沒 commit 時，請求仍然讀得到，等鎖之後才發現已經刪除。
+			sql, target := "DELETE FROM users WHERE id = $1", e.Outsider.ID
+			if c.org {
+				sql, target = "DELETE FROM organizations WHERE id = $1", e.OrgB.ID
+			}
+			if _, err := tx.Exec(ctx, sql, target); err != nil {
 				t.Fatal(err)
 			}
 			body := map[string]any{"id": e.Outsider.ID}
@@ -308,14 +314,6 @@ func TestMemberDeletedWhileWaiting(t *testing.T) {
 			}
 			done := e.Async(&e.Super, http.MethodPost, v2+"organizations/"+id(e.OrgB.ID)+"/users/", body)
 			e.WaitForLockWaiters(1)
-			// 請求已讀取組織與使用者、正在等鎖時才刪除。
-			sql, target := "DELETE FROM users WHERE id = $1", e.Outsider.ID
-			if c.org {
-				sql, target = "DELETE FROM organizations WHERE id = $1", e.OrgB.ID
-			}
-			if _, err := tx.Exec(ctx, sql, target); err != nil {
-				t.Fatal(err)
-			}
 			if err := tx.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}

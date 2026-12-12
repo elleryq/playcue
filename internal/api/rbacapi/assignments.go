@@ -479,7 +479,7 @@ func (s *Server) unassign(ctx context.Context, k *kind, a assignment) error {
 		return err // 角色在讀取之後被刪除時，指派也一併刪除：404
 	}
 	_, err = k.set(ctx, a.targetID, identityapi.Grant{Role: rd, ObjectID: a.objectID}, false)
-	return err
+	return identityapi.ParentGone(err) // 物件被刪除時同上
 }
 
 func (s *Server) setUser(ctx context.Context, targetID int64, g identityapi.Grant, on bool) (int64, error) {

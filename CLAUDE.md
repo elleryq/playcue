@@ -76,7 +76,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
   - `gateway/`：gateway API（`/api/gateway/v1/`）的身分端點（ADR 0026）：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`organizations/<id>/teams/`、`me/`、`session/`；`login/`、`logout/` 與 `/api/login/` 共用 `api` 套件的處理（gateway 的 GET `login/` 回 200 `{}`）。
     - 表示依 DAB 的 `CommonModelSerializer`（`id`、`url`、`related`、`summary_fields`、`created`、`created_by`、`modified`、`modified_by` 在前），`related` 只列已提供的端點。
-    - 成員子端點 `organizations/<id>/users/`、`admins/`，`teams/<id>/users/`、`admins/`（`members.go`，ADR 0031）：GET 列出，`associate/`、`disassociate/` 以 POST `{"instances": [...]}` 在一個交易中指派或撤銷內建角色（`resource.Association`）。
+    - 成員子端點 `organizations/<id>/users/`、`admins/`，`teams/<id>/users/`、`admins/`（`members.go`，ADR 0031）：GET 列出，`associate/`、`disassociate/` 以 POST `{"instances": [...]}` 在一個交易中指派或撤銷內建角色（`resource.Association`，一次最多 1000 個；移除時不看可見範圍）。
     - 權限依 DAB 的 `AnsibleBaseObjectPermissions`：看不到 404、看得到但沒權限 403；檢查寫在各資源的 `Create`／`Update`／`Delete`，OPTIONS 的 `actions` 由 `CanCreate`／`CanUpdate` 決定。
     - 使用者欄位的權限（username、email 只有管理者能改、is_superuser 只有 superuser 能設）依 DRF `to_internal_value` 的順序：欄位本身的錯誤先累積，依欄位順序第一個沒有權限的欄位立即回 403（不論其他欄位是否有錯），欄位本身不合法時不檢查它的權限。格式先以 `identity.ValidateUser` 檢查，錯誤與其他欄位錯誤一起累積；權限由 `checkFields` 依欄位順序檢查。
     - GET `session/` 不延長 session（`auth.SessionAuth.NoRefresh`），POST 延長。
@@ -85,7 +85,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 建立：雜湊在交易外算好，交易中以 `identity.ShareLockUser`（`FOR SHARE`）鎖住 actor、呼叫檢查函式後以 `CreateUserWithHash` 寫入。
     - 修改、刪除：交易中以 `identity.LockUser` 依 id 的順序鎖住 target 與 actor（避免互相修改時 deadlock），以鎖住後重新讀取的 target 與 actor、`rbac.WithTx` 呼叫檢查函式後寫入。
     - `rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic；rbac 新增讀取的設定要加進 `policySettings`。
-    - 指派與撤銷角色（`SetGrant`，多個使用者時為 `SetGrants`）與修改使用者使用相同的鎖；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
+    - 指派與撤銷角色（`SetGrant`，多個使用者時為 `SetGrants`）先以 `rbac.LockObject` 鎖住物件，再與修改使用者使用相同的鎖（順序為物件 → 使用者 → 角色，ADR 0031）；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
     - 密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）。`UserChanges.IsAuditor`（controller 的 `is_system_auditor`）在同一個交易中以 `rbac.SetPlatformAuditor` 寫入。
     - `SetTeamGrant` 是指派與撤銷團隊的角色。`WithActor` 在交易中以 `FOR SHARE` 鎖住 actor 並重新檢查後執行寫入；寫入 role definition 一律經過它（先鎖使用者、再鎖角色，ADR 0030）。`DeleteUser` 刪除前以 `rbac.LockUserRoles` 鎖住相關的角色，避免與刪除角色 deadlock。
   - `rbacapi/`：RBAC 的端點（ADR 0030），兩套 API 共用：`role_definitions/`（含 `user_assignments/`、`team_assignments/`）、`role_user_assignments/`、`role_team_assignments/`。表示依 DAB 的 serializer（controller API 也沒有 `type`），只有 `ObjectDescription` 等少數差異。

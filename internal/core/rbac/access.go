@@ -125,37 +125,54 @@ func roleHas(arg argFunc, x string, perms []string) string {
 		".role_definition_id AND p.permission = ANY (" + arg(perms) + "::text[]))"
 }
 
-// grants 是指派 x 本身授予權限的條件：角色包含要查詢的 permission，而且指派是全域的、在物件上或在物件
-// 的父物件上。
-func (a Access) grants(arg argFunc, x string) string {
+// grants 是指派 x 本身授予權限的條件，符合其中之一即可：角色包含要查詢的 permission，而且指派是全域的、
+// 在物件上或在物件的父物件上。
+func (a Access) grants(arg argFunc, x string) []string {
 	t, id := types[a.Object.Type], arg(a.Object.ID)
-	on := x + ".content_type IS NULL OR (" + x + ".content_type = " + quote(t.name) + " AND " + x + ".object_id = " + id + ")"
-	if t.parent != "" {
-		on += " OR (" + x + ".content_type = " + quote(t.parent) + " AND " + x + ".object_id = (SELECT o." + t.parentColumn +
-			" FROM " + t.table + " o WHERE o.id = " + id + "))"
+	on := []string{
+		x + ".content_type IS NULL",
+		x + ".content_type = " + quote(t.name) + " AND " + x + ".object_id = " + id,
 	}
-	return "(" + roleHas(arg, x, a.permissions()) + " AND (" + on + "))"
+	if t.parent != "" {
+		on = append(on, x+".content_type = "+quote(t.parent)+" AND "+x+".object_id = (SELECT o."+t.parentColumn+
+			" FROM "+t.table+" o WHERE o.id = "+id+")")
+	}
+	has := roleHas(arg, x, a.permissions())
+	for i := range on {
+		on[i] += " AND " + has
+	}
+	return on
 }
 
 // teams 回傳有權限的團隊的 id。
 func (a Access) teams(arg argFunc) string {
-	return "SELECT ta.team_id FROM role_team_assignments ta WHERE " + a.grants(arg, "ta")
+	return unionAll("SELECT ta.team_id FROM role_team_assignments ta", a.grants(arg, "ta"))
 }
 
-// userGrants 是使用者的指派 x 授予權限的條件：本身授予，或讓使用者成為有權限的團隊的成員
-// （與 memberTeamsSQL 相同：含 member_team 的角色，在團隊上或在團隊的父物件上）。
-func (a Access) userGrants(arg argFunc, x string) string {
-	team := types[TypeTeam]
-	return "(" + a.grants(arg, x) + " OR (" + roleHas(arg, x, []string{MemberTeam}) +
-		" AND ((" + x + ".content_type = " + quote(team.name) + " AND " + x + ".object_id IN (" + a.teams(arg) + "))" +
-		" OR (" + x + ".content_type = " + quote(team.parent) + " AND " + x + ".object_id IN (SELECT m." + team.parentColumn +
-		" FROM " + team.table + " m WHERE m.id IN (" + a.teams(arg) + "))))))"
+// userGrants 是使用者的指派 x 授予權限的條件，符合其中之一即可：本身授予，或讓使用者成為有權限的團隊的
+// 成員（與 memberTeamsSQL 相同：含 member_team 的角色，在團隊上或在團隊的父物件上）。
+func (a Access) userGrants(arg argFunc, x string) []string {
+	team, member := types[TypeTeam], roleHas(arg, x, []string{MemberTeam})
+	return append(a.grants(arg, x),
+		x+".content_type = "+quote(team.name)+" AND "+x+".object_id IN ("+a.teams(arg)+") AND "+member,
+		x+".content_type = "+quote(team.parent)+" AND "+x+".object_id IN (SELECT m."+team.parentColumn+
+			" FROM "+team.table+" m WHERE m.id IN ("+a.teams(arg)+")) AND "+member,
+	)
 }
+
+// unionAll 對每個條件各查詢一次再合併，可能有重複的列。條件寫在同一個 OR 中時，PostgreSQL 不使用
+// (content_type, object_id) 的索引，每次都要掃描所有的指派。
+func unionAll(sel string, conds []string) string {
+	return sel + " WHERE " + strings.Join(conds, " UNION ALL "+sel+" WHERE ")
+}
+
+// anyOf 是符合 conds 之一的條件。
+func anyOf(conds []string) string { return "((" + strings.Join(conds, ") OR (") + "))" }
 
 // Users 是有權限的使用者的條件，加在 AccessUserSchema 的查詢上。superuser 一律有權限。
 func (a Access) Users() query.Cond {
 	return query.SQL(func(arg func(any) string, t string) string {
-		return t + ".is_superuser OR " + t + ".id IN (SELECT ua.user_id FROM role_user_assignments ua WHERE " + a.userGrants(arg, "ua") + ")"
+		return t + ".is_superuser OR " + t + ".id IN (" + unionAll("SELECT ua.user_id FROM role_user_assignments ua", a.userGrants(arg, "ua")) + ")"
 	})
 }
 
@@ -166,11 +183,15 @@ func (a Access) Teams() query.Cond {
 
 // UserAssignments 是授予權限的使用者指派的條件，加在 UserAssignmentSchema 或
 // AccessUserAssignmentSchema 的查詢上；superuser 沒有對應的指派。
-func (a Access) UserAssignments() query.Cond { return query.SQL(a.userGrants) }
+func (a Access) UserAssignments() query.Cond {
+	return query.SQL(func(arg func(any) string, t string) string { return anyOf(a.userGrants(arg, t)) })
+}
 
 // TeamAssignments 是授予權限的團隊指派的條件，加在 TeamAssignmentSchema 或
 // AccessTeamAssignmentSchema 的查詢上。
-func (a Access) TeamAssignments() query.Cond { return query.SQL(a.grants) }
+func (a Access) TeamAssignments() query.Cond {
+	return query.SQL(func(arg func(any) string, t string) string { return anyOf(a.grants(arg, t)) })
+}
 
 // 指派授予權限的方式（DAB 的 object_role_assignments.type）。
 const (

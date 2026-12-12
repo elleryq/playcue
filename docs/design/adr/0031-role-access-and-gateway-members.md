@@ -45,7 +45,7 @@ DAB 的做法有幾個地方需要決定：
 - **篩選與排序只能用列表中輸出的欄位**，其他欄位回 400。個別對象的指派列表也一樣，而且不能走到關聯的使用者、團隊與角色（例如 `user__email`、`role_definition__name`），只能比對 id。DAB 沒有這些限制。
 - **`type`** 依序判斷，同 DAB：`global`（全域指派）、`team`（團隊上的指派）、`direct`（物件上的指派）、`indirect`（其他）。與 DAB 不同的是，`direct` 只用於這個物件本身的指派；同類型的其他物件上的指派是 `indirect`。
 - **個別對象的指派**使用 `role_user_assignments/`、`role_team_assignments/` 的表示，使用者另外有 `intermediary_roles`：指派在團隊上時，是這個團隊授予權限的角色。
-  - 同 DAB，不套用指派的可見範圍。列表已經列出這些指派的角色，這裡說明它們從哪裡來，因此會看到平常看不到的團隊或組織的名稱。
+  - 同 DAB，不套用指派的可見範圍。列表已經列出這些指派的角色，這裡說明它們從哪裡來，因此會看到平常看不到的團隊或組織的名稱，以及指派者（`created_by`）的帳號與姓名，例如其他組織的管理者。
 - **計算**：以 SQL 反過來查詢（`rbac.Access`），規則與 `rbac.Has` 相同，由測試比對每個使用者、物件與 permission 的組合。
 
 ### gateway 的成員子端點
@@ -61,9 +61,15 @@ DAB 的做法有幾個地方需要決定：
 
 - **`associate/`、`disassociate/`**：POST `{"instances": [id, ...]}`，成功時 204。在一個交易中處理，有一個失敗就全部不變。
   - 順序同 DAB：父物件不存在或看不到 404，沒有權限 403，內容不正確 400。
-  - 看不到的使用者與不存在的錯誤相同。`disassociate` 的對象不是成員時回 400，同 DAB；controller API 則回 204，同 AWX。
+  - `associate` 時，看不到的使用者與不存在的錯誤相同。
+  - `disassociate` 的對象只要是成員即可，不需要看得到，同 DAB。例如只有 Team Admin、不是組織成員的人，可以移除在列表中看不到的隊員。他本來就看得到團隊上的指派（ADR 0030），所以不會多透露資訊。對象不是成員時回 400，同 DAB；controller API 則回 204，同 AWX。
+  - 處理期間使用者被刪除時，與一開始就不存在時相同（400）；父物件被刪除時是 404。
+  - 一次最多 1000 個，超過時回 400。DAB 沒有這個限制。處理期間會鎖住所有的對象，包括他們的登入紀錄與資料修改，所以不能沒有上限。
   - `instances` 是空的時，DAB 的錯誤是字串，這裡與其他欄位錯誤相同，是訊息的陣列。
 - **權限**依 ADR 0029，與 controller API 的成員子端點及角色指派使用同一個流程（`identityapi.SetGrants`），比 DAB 的 `change_<type>` 嚴格。先檢查全部的對象再寫入，所以結果與 `instances` 的順序無關。
+- **鎖的順序**是物件、使用者、角色，在 ADR 0030 的順序之前加上物件：指派給使用者與撤銷時（含 controller API 與角色指派的端點），先以 `FOR KEY SHARE` 鎖住物件，再鎖住使用者。否則一次處理多個使用者時，會與以下的請求互相等待（deadlock）：
+  - 刪除組織或團隊：trigger 刪除同一批指派，但順序不同。
+  - 修改組織或團隊的名稱：先鎖住物件，再因 `modified_by` 的外鍵鎖住使用者。
 - 子端點本身只有 GET。DAB 的 `AssociationResourceRouter` 沒有「在父物件下建立」。
 - 組織與團隊的 `related` 加上 `users`、`admins`。
 
@@ -71,5 +77,6 @@ DAB 的做法有幾個地方需要決定：
 
 - 看得到物件的人可以知道所有能存取它的人，包括 superuser、Platform Auditor 與經由其他組織的團隊取得權限的人，也會看到那些團隊的名稱。不希望一般成員看到時，要另外決定並新增 ADR。
 - 這兩個端點不能用來猜出看不到的使用者的 email；`role_user_assignments/` 等既有的端點由 #73 處理。
+- ansible-ui（Apache-2.0）的存取列表以 `role_assignments__role_definition__name__icontains` 篩選角色名稱，這裡回 400。直接照 DAB 支援時，會比對使用者所有的指派，可以探測他在其他物件上的角色。只比對授予這個物件權限的指派就沒有這個問題，由 #74 處理。
 - 新增 RBAC 資源時，兩個存取端點自動支援，不需要另外修改。
 - `associate/` 的格式依 DAB 推論，以 collection 的整合測試（#26）確認，有差異時再調整。

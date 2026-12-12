@@ -164,28 +164,140 @@ func TestMemberRecheckedUnderLock(t *testing.T) {
 	}
 	release()
 	want(t, e.Await(done), http.StatusForbidden)
+}
 
-	// 對象在等待期間被刪除：與不存在相同。
-	for _, del := range []struct {
-		sql    string
-		status int
-	}{{"DELETE FROM users WHERE username = 'u'", http.StatusBadRequest}, {"DELETE FROM organizations WHERE name = 'A'", http.StatusNotFound}} {
+// 等待鎖的期間使用者或父物件被刪除：與一開始就不存在時相同。
+func TestMemberDeletedWhileWaiting(t *testing.T) {
+	for _, action := range []string{"associate", "disassociate"} {
+		for _, c := range []struct {
+			sql    string
+			status int
+		}{
+			{"DELETE FROM users WHERE username = 'u'", http.StatusBadRequest},
+			{"DELETE FROM organizations WHERE name = 'A'", http.StatusNotFound},
+		} {
+			t.Run(action+" "+c.sql, func(t *testing.T) {
+				e := newEnv(t)
+				u := e.User("u", false)
+				if action == "disassociate" {
+					e.Assign(rbac.OrganizationMember, u, &e.OrgA.ID)
+				}
+				tx, err := e.Pool.Begin(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(t.Context()) }()
+				if _, err := tx.Exec(t.Context(), c.sql); err != nil {
+					t.Fatal(err)
+				}
+				path := v1 + "organizations/" + id(e.OrgA.ID) + "/users/" + action + "/"
+				// adminA 的權限來自這個組織：組織被刪除時仍是 404，不是 403。
+				done := e.Async(&e.AdminA, http.MethodPost, path, instances(u.ID))
+				e.WaitForLockWaiters(1)
+				if err := tx.Commit(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				got := e.Await(done)
+				want(t, got, c.status)
+				if c.status == http.StatusBadRequest {
+					if again := e.Do(&e.AdminA, http.MethodPost, path, instances(u.ID)); again.Body.String() != got.Body.String() {
+						t.Errorf("body = %s, want %s", got.Body, again.Body)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 加入成員時同時修改組織的名稱：改名者就是 actor，兩個請求都要成功（鎖的順序，ADR 0031）。
+func TestMemberAssociateWhileRenaming(t *testing.T) {
+	e := newEnv(t)
+	u := e.User("u", false)
+	path := v1 + "organizations/" + id(e.OrgA.ID) + "/"
+	release := e.LockUsers(u.ID)
+	// 依 id 的順序先鎖住 adminA，再等 u。
+	associate := e.Async(&e.AdminA, http.MethodPost, path+"users/associate/", instances(u.ID))
+	e.WaitForLockWaiters(1)
+	rename := e.Async(&e.AdminA, http.MethodPatch, path, obj{"name": "A2"})
+	e.WaitForLockWaiters(2)
+	release()
+	want(t, e.Await(associate), http.StatusNoContent)
+	want(t, e.Await(rename), http.StatusOK)
+}
+
+// 移除多個成員時同時刪除父物件：兩邊刪除同一批指派的順序不同，不能 deadlock。
+func TestMemberDisassociateWhileDeleting(t *testing.T) {
+	e := newEnv(t)
+	tm := e.Team("T", e.OrgA)
+	u1, u2, u3 := e.User("u1", false), e.User("u2", false), e.User("u3", false)
+	for _, c := range []struct {
+		path, role string
+		object     int64
+	}{
+		{"teams/" + id(tm.ID) + "/", rbac.TeamMember, tm.ID},
+		{"organizations/" + id(e.OrgB.ID) + "/", rbac.OrganizationMember, e.OrgB.ID},
+	} {
+		for _, u := range []identity.User{u1, u2, u3} {
+			e.Assign(c.role, u, &c.object)
+		}
+		// 擋住 u2 的指派：刪除父物件時，刪了 u1 的指派後等在這裡。
 		tx, err := e.Pool.Begin(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(t.Context(), del.sql); err != nil {
+		defer func() { _ = tx.Rollback(t.Context()) }() // commit 之後沒有作用
+		if _, err := tx.Exec(t.Context(), "SELECT 1 FROM role_user_assignments WHERE user_id = $1 FOR UPDATE", u2.ID); err != nil {
 			t.Fatal(err)
 		}
-		target := u.ID
-		if del.status == http.StatusNotFound {
-			target = e.Outsider.ID
-		}
-		done := e.Async(&e.Super, http.MethodPost, path, instances(target))
+		del := e.Async(&e.Super, http.MethodDelete, v1+c.path, nil)
 		e.WaitForLockWaiters(1)
+		remove := e.Async(&e.Super, http.MethodPost, v1+c.path+"users/disassociate/", instances(u3.ID, u1.ID))
+		e.WaitForLockWaiters(2)
 		if err := tx.Commit(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		want(t, e.Await(done), del.status)
+		want(t, e.Await(del), http.StatusNoContent)
+		want(t, e.Await(remove), http.StatusNotFound)
+	}
+}
+
+// 只有 Team Admin、不是組織成員的使用者看不到隊員，但可以移除；加入時仍要看得到（同 DAB）。
+func TestMemberRemoveInvisible(t *testing.T) {
+	e := newEnv(t)
+	tm := e.Team("T", e.OrgA)
+	lead, u := e.User("lead", false), e.User("u", false)
+	e.Assign(rbac.TeamAdmin, lead, &tm.ID)
+	for _, c := range []struct{ path, role string }{{"users", rbac.TeamMember}, {"admins", rbac.TeamAdmin}} {
+		e.Assign(c.role, u, &tm.ID)
+		path := v1 + "teams/" + id(tm.ID) + "/" + c.path + "/"
+		for _, name := range names(t, want(t, e.Do(&lead, http.MethodGet, path, nil), http.StatusOK), "username") {
+			if name == "u" {
+				t.Error("u is visible; the test needs an invisible member")
+			}
+		}
+		want(t, e.Do(&lead, http.MethodPost, path+"disassociate/", instances(u.ID)), http.StatusNoContent)
+		for _, name := range members(t, e, path) {
+			if name == "u" {
+				t.Errorf("%s: u is still a member", c.path)
+			}
+		}
+		want(t, e.Do(&lead, http.MethodPost, path+"associate/", instances(u.ID)), http.StatusBadRequest)
+	}
+}
+
+func TestMemberLimit(t *testing.T) {
+	e := newEnv(t)
+	path := v1 + "organizations/" + id(e.OrgA.ID) + "/users/"
+	ids := make([]any, 1001)
+	for i := range ids {
+		ids[i] = e.Outsider.ID
+	}
+	want(t, e.Do(&e.Super, http.MethodPost, path+"associate/", instances(ids[1:]...)), http.StatusNoContent)
+	for _, action := range []string{"associate", "disassociate"} {
+		rec := e.Do(&e.Super, http.MethodPost, path+action+"/", instances(ids...))
+		want(t, rec, http.StatusBadRequest)
+		if got := strings.TrimSpace(rec.Body.String()); got != `{"instances":["Ensure this field has no more than 1000 elements."]}` {
+			t.Errorf("%s: body = %s", action, got)
+		}
 	}
 }

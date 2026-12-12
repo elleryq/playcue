@@ -82,8 +82,8 @@ func (g Grant) Check(on bool, denied error) UpdateCheck {
 	}
 }
 
-// ParentGone 把指派的 object_id 錯誤轉成 core.ErrNotFound：成員子端點的物件就是路徑中的父物件，在讀取
-// 之後被刪除。請求中沒有 object_id，不能直接回傳這個欄位錯誤。
+// ParentGone 把 SetGrants 等的 object_id 錯誤轉成 core.ErrNotFound，給請求中沒有 object_id 的端點使用：
+// 物件來自路徑中的父物件（成員子端點）或要刪除的指派，在讀取之後被刪除。
 func ParentGone(err error) error {
 	if ve, ok := errors.AsType[*core.ValidationError](err); ok && ve.Fields["object_id"] != nil {
 		return core.ErrNotFound

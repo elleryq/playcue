@@ -175,6 +175,24 @@ func assignmentTarget(ctx context.Context, conn db.DBTX, roleDefinitionID int64,
 	return rd, &Object{Type: *rd.ContentType, ID: *objectID}, nil
 }
 
+// LockObject 在交易中以 FOR KEY SHARE 鎖住 obj，直到交易結束：擋住刪除物件與修改它的唯一欄位（名稱等）。
+// 物件不存在時回傳 object_id 的欄位錯誤，與 AssignUser 相同。不認得的資源類型不鎖，由指派回報錯誤。
+func (s *Service) LockObject(ctx context.Context, obj Object) error {
+	t := types[obj.Type]
+	if t == nil {
+		return nil
+	}
+	// table 來自 registry，不是使用者輸入。
+	tag, err := s.conn.Exec(ctx, "SELECT 1 FROM "+t.table+" WHERE id = $1 FOR KEY SHARE", obj.ID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.FieldError("object_id", invalidPK(obj.ID))
+	}
+	return nil
+}
+
 // validateTeamRole 檢查團隊可以擁有這個角色（同 DAB 的 validate_team_assignment_enabled 與
 // validate_global_assignment，依 AWX 的設定）。同 DAB，組織角色只看 member_organization 與
 // member_team：團隊成員關係只由 member_team 決定，其他團隊 permission 不會讓團隊擁有其他團隊。

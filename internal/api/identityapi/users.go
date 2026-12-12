@@ -125,12 +125,20 @@ func (e *UserGoneError) Is(err error) bool { return err == core.ErrNotFound }
 // （ADR 0029）。先檢查全部再寫入，結果不受順序影響，例如撤銷的對象包含 actor 自己。rb 必須已經
 // PinSettings。
 //
-// 使用者不存在時回傳 *UserGoneError；物件不存在時是 rbac.AssignUser 的 object_id 欄位錯誤。
+// 鎖的順序是物件、使用者、角色（ADR 0031）。先鎖住物件，刪除物件（trigger 刪除同一批指派）與修改物件的
+// 名稱（鎖住物件後，modified_by 的外鍵要對使用者取 KEY SHARE）才不會與這裡互相等待。
+//
+// 使用者不存在時回傳 *UserGoneError；物件不存在時，指派與撤銷都是 object_id 的欄位錯誤，見 ParentGone。
 func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []int64, g Grant, on bool, check UpdateCheck) ([]rbac.UserAssignment, error) {
 	actorID := CurrentUser(ctx).ID
 	var out []rbac.UserAssignment
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		ids := s.Users.WithTx(tx)
+		ids, txRB := s.Users.WithTx(tx), rb.WithTx(tx)
+		if g.Role.ContentType != nil && g.ObjectID != nil {
+			if err := txRB.LockObject(ctx, rbac.Object{Type: *g.Role.ContentType, ID: *g.ObjectID}); err != nil {
+				return err
+			}
+		}
 		actor, err := ids.LockUser(ctx, actorID, targetIDs...)
 		if errors.Is(err, core.ErrNotFound) {
 			return identity.ErrUnknownActor
@@ -138,7 +146,6 @@ func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []i
 		if err != nil {
 			return err
 		}
-		txRB := rb.WithTx(tx)
 		for _, id := range targetIDs {
 			target, err := ids.GetUser(ctx, id)
 			if errors.Is(err, core.ErrNotFound) {

@@ -21,6 +21,18 @@ type Association[P, T any] struct {
 	Set func(ctx context.Context, parent P, children []T, on bool) error
 }
 
+// maxInstances 是一次可以加入或移除的子物件數。處理期間會鎖住這些物件，不能沒有上限（ADR 0031）。
+const maxInstances = 1000
+
+// InstanceNotFound 是 instances 中的子物件不存在（或看不到），或要移除但不在關聯中的錯誤，訊息同 DAB。
+func InstanceNotFound(id int64, on bool) error {
+	msg := fmt.Sprintf(`Invalid pk "%d" - object does not exist`, id)
+	if !on {
+		msg += " or is not associated with parent object"
+	}
+	return FieldError("instances", msg+".")
+}
+
 // registerAssociation 把 associate/ 與 disassociate/ 掛到子端點之下。
 func registerAssociation[P, T any](mux *http.ServeMux, a *API, prefix string, s *SubList[P, T]) {
 	h := &subHandlers[P, T]{api: a, prefix: prefix, s: s}
@@ -80,7 +92,8 @@ func (h *subHandlers[P, T]) associate(w http.ResponseWriter, r *http.Request, on
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// instances 取出請求的子物件：要看得到，移除時還要已經在關聯中。看不到與不存在的錯誤相同。
+// instances 取出請求的子物件。加入時要看得到，看不到與不存在的錯誤相同；移除時要在關聯中，不看可見範圍
+// （同 DAB）：可以修改 parent 關聯的人，要能移除平常看不到的成員。
 func (h *subHandlers[P, T]) instances(ctx context.Context, p *Payload, parent P, on bool) ([]T, error) {
 	ids, ok := p.Refs("instances")
 	if !ok {
@@ -92,12 +105,15 @@ func (h *subHandlers[P, T]) instances(ctx context.Context, p *Payload, parent P,
 		}
 		return nil, FieldError("instances", "Please pass in one or more instances to disassociate")
 	}
+	if len(ids) > maxInstances {
+		// 訊息同 DRF 的 ListField(max_length)。
+		return nil, FieldError("instances", fmt.Sprintf("Ensure this field has no more than %d elements.", maxInstances))
+	}
 	q := query.New(h.s.Child.Schema)
 	q.And(query.SQL(func(arg func(any) string, t string) string { return t + ".id = ANY (" + arg(ids) + "::bigint[])" }))
 	if !on {
 		q.And(h.s.Filter(parent))
-	}
-	if err := h.s.Child.scope(ctx, q); err != nil {
+	} else if err := h.s.Child.scope(ctx, q); err != nil {
 		return nil, err
 	}
 	items, err := h.s.Child.List(ctx, q, -1, 0)
@@ -113,11 +129,8 @@ func (h *subHandlers[P, T]) instances(ctx context.Context, p *Payload, parent P,
 	for _, id := range ids {
 		it, found := byID[id]
 		switch {
-		case !found && on:
-			p.RefNotFound("instances", id)
-			return nil, p.Err()
 		case !found:
-			return nil, FieldError("instances", fmt.Sprintf(`Invalid pk "%d" - object does not exist or is not associated with parent object.`, id))
+			return nil, InstanceNotFound(id, on)
 		case !seen[id]:
 			seen[id] = true
 			out = append(out, it)
