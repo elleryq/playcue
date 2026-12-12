@@ -41,24 +41,32 @@ const (
 	teamAssignmentColumns = "{t}.id, {t}.role_definition_id, {t}.team_id, {t}.content_type, {t}.object_id, {t}.created, {t}.created_by_id"
 )
 
-// ListUserAssignments 回傳符合查詢（以 UserAssignmentSchema 組成）的一頁指派。
+// ListUserAssignments 回傳符合查詢（以 UserAssignmentSchema 或 AccessUserAssignmentSchema 組成）的一頁指派。
 func (s *Service) ListUserAssignments(ctx context.Context, q *query.Query, limit, offset int) ([]UserAssignment, error) {
-	return list[UserAssignment](ctx, s.conn, UserAssignmentSchema, q, userAssignmentColumns, limit, offset)
+	return list[UserAssignment](ctx, s.conn, either(q, AccessUserAssignmentSchema, UserAssignmentSchema), q, userAssignmentColumns, limit, offset)
 }
 
 // CountUserAssignments 回傳符合查詢的指派數。
 func (s *Service) CountUserAssignments(ctx context.Context, q *query.Query) (int64, error) {
-	return count(ctx, s.conn, UserAssignmentSchema, q)
+	return count(ctx, s.conn, either(q, AccessUserAssignmentSchema, UserAssignmentSchema), q)
 }
 
-// ListTeamAssignments 回傳符合查詢（以 TeamAssignmentSchema 組成）的一頁指派。
+// ListTeamAssignments 回傳符合查詢（以 TeamAssignmentSchema 或 AccessTeamAssignmentSchema 組成）的一頁指派。
 func (s *Service) ListTeamAssignments(ctx context.Context, q *query.Query, limit, offset int) ([]TeamAssignment, error) {
-	return list[TeamAssignment](ctx, s.conn, TeamAssignmentSchema, q, teamAssignmentColumns, limit, offset)
+	return list[TeamAssignment](ctx, s.conn, either(q, AccessTeamAssignmentSchema, TeamAssignmentSchema), q, teamAssignmentColumns, limit, offset)
 }
 
 // CountTeamAssignments 回傳符合查詢的指派數。
 func (s *Service) CountTeamAssignments(ctx context.Context, q *query.Query) (int64, error) {
-	return count(ctx, s.conn, TeamAssignmentSchema, q)
+	return count(ctx, s.conn, either(q, AccessTeamAssignmentSchema, TeamAssignmentSchema), q)
+}
+
+// either 在 q 以 alt 組成時回傳 alt，否則回傳 schema：兩者是同一個資料表、可以篩選的欄位不同。
+func either(q *query.Query, alt, schema *query.Schema) *query.Schema {
+	if q.Schema() == alt {
+		return alt
+	}
+	return schema
 }
 
 // AssignUser 把角色指派給使用者：objectID 是角色適用的資源類型的物件 id，全域角色為 nil。
@@ -165,6 +173,24 @@ func assignmentTarget(ctx context.Context, conn db.DBTX, roleDefinitionID int64,
 		return rd, nil, nil
 	}
 	return rd, &Object{Type: *rd.ContentType, ID: *objectID}, nil
+}
+
+// LockObject 在交易中以 FOR KEY SHARE 鎖住 obj，直到交易結束：擋住刪除物件與修改它的唯一欄位（名稱等）。
+// 物件不存在時回傳 object_id 的欄位錯誤，與 AssignUser 相同。不認得的資源類型不鎖，由指派回報錯誤。
+func (s *Service) LockObject(ctx context.Context, obj Object) error {
+	t := types[obj.Type]
+	if t == nil {
+		return nil
+	}
+	// table 來自 registry，不是使用者輸入。
+	tag, err := s.conn.Exec(ctx, "SELECT 1 FROM "+t.table+" WHERE id = $1 FOR KEY SHARE", obj.ID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return core.FieldError("object_id", invalidPK(obj.ID))
+	}
+	return nil
 }
 
 // validateTeamRole 檢查團隊可以擁有這個角色（同 DAB 的 validate_team_assignment_enabled 與

@@ -1,5 +1,5 @@
 // Package rbacapi 是 RBAC 的端點：role_definitions/、role_user_assignments/、role_team_assignments/
-// （ADR 0030）。controller API 與 gateway API 都採用 django-ansible-base 的 view，表示相同，所以兩套 API
+// （ADR 0030），以及 role_user_access/、role_team_access/（ADR 0031）。controller API 與 gateway API 都採用 django-ansible-base 的 view，表示相同，所以兩套 API
 // 共用這裡的實作，分頁、錯誤格式與 OPTIONS 依各自的 resource.API。
 package rbacapi
 
@@ -27,7 +27,8 @@ type Server struct {
 // Register 把端點掛到 mux 的 prefix 之下。
 func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	roles := s.roleDefinitions()
-	users, teams := s.assignments(s.userKind()), s.assignments(s.teamKind())
+	userKind, teamKind := s.userKind(), s.teamKind()
+	users, teams := s.assignments(userKind), s.assignments(teamKind)
 	resource.Register(mux, s.API, prefix, roles)
 	resource.Register(mux, s.API, prefix, users)
 	resource.Register(mux, s.API, prefix, teams)
@@ -39,6 +40,8 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 		Name: "Role Definition Team Assignments List", Parent: roles, Child: teams, Path: "team_assignments",
 		Filter: func(rd roleDefinition) query.Cond { return rbac.TeamAssignmentSchema.Eq("role_definition", rd.ID) },
 	})
+	s.registerAccess(mux, prefix, userKind)
+	s.registerAccess(mux, prefix, teamKind)
 }
 
 // objectSummary 是 summary_fields 中的團隊或 content_object。

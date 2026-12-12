@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/resource"
@@ -32,7 +31,7 @@ func memberList[P any](s *Server, name string, parent *resource.Resource[P], use
 			return s.createMember(ctx, role, object(parent).ID, p)
 		},
 		CanCreate: func(ctx context.Context, p P) (bool, error) {
-			g, err := s.grant(ctx, role, object(p).ID)
+			g, err := s.ops.ManagedGrant(ctx, role, object(p).ID)
 			if err != nil {
 				return false, err
 			}
@@ -41,19 +40,9 @@ func memberList[P any](s *Server, name string, parent *resource.Resource[P], use
 	}
 }
 
-// grant 回傳物件上的內建角色 role。
-func (s *Server) grant(ctx context.Context, role string, objectID int64) (identityapi.Grant, error) {
-	rd, err := s.RBAC.GetRoleDefinitionByName(ctx, role)
-	if err != nil {
-		// 內建角色由 migration 建立，找不到不是請求的問題：不保留 core.ErrNotFound，避免回 404。
-		return identityapi.Grant{}, fmt.Errorf("managed role %s: %v", role, err) //nolint:errorlint // 見上
-	}
-	return identityapi.Grant{Role: rd, ObjectID: &objectID}, nil
-}
-
 // setMember 指派（on 為 true）或撤銷使用者的角色。已經是要求的狀態時也成功，同 AWX。
 func (s *Server) setMember(ctx context.Context, role string, objectID int64, u user, on bool) error {
-	g, err := s.grant(ctx, role, objectID)
+	g, err := s.ops.ManagedGrant(ctx, role, objectID)
 	if err != nil {
 		return err
 	}
@@ -61,27 +50,18 @@ func (s *Server) setMember(ctx context.Context, role string, objectID int64, u u
 	if err != nil {
 		return err
 	}
-	_, err = s.ops.SetGrant(ctx, rb, u.ID, g, on, func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
-		var ok bool
-		var err error
-		if on {
-			ok, err = rb.CanAssignUser(ctx, actor, target, g.Role, g.ObjectID)
-		} else {
-			ok, err = rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
-		}
-		return allowed(ok, err)
-	})
+	_, err = s.ops.SetGrant(ctx, rb, u.ID, g, on, g.Check(on, resource.ErrPermissionDenied))
 	if errors.Is(err, core.ErrNotFound) {
 		// 使用者在讀取之後被刪除：與一開始就不存在時相同（resource 的 associate）。
 		return &resource.BadRequestError{Detail: identity.UserSchema.Model + " matching query does not exist."}
 	}
-	return parentGone(err)
+	return identityapi.ParentGone(err)
 }
 
 // createMember 建立使用者並指派角色。與 AWX 相同先驗證欄位再檢查權限；建立與指派在同一個交易中，
 // 沒有權限時不會留下使用者。
 func (s *Server) createMember(ctx context.Context, role string, objectID int64, p *resource.Payload) (user, error) {
-	g, err := s.grant(ctx, role, objectID)
+	g, err := s.ops.ManagedGrant(ctx, role, objectID)
 	if err != nil {
 		return user{}, err
 	}
@@ -107,7 +87,7 @@ func (s *Server) createMember(ctx context.Context, role string, objectID int64, 
 	}
 	created, err := s.ops.CreateUser(ctx, rb, c, check, g)
 	if err != nil {
-		return user{}, parentGone(err)
+		return user{}, identityapi.ParentGone(err)
 	}
 	return reload(ctx, s.users(), created.ID)
 }
@@ -118,15 +98,6 @@ func canCreateMember(ctx context.Context, rb *rbac.Service, actor identity.User,
 		return false, err
 	}
 	return rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
-}
-
-// parentGone 把指派的 object_id 錯誤轉成 404：物件就是路徑中的父物件，在讀取之後被刪除。
-// 請求中沒有 object_id，不能直接回傳這個欄位錯誤。
-func parentGone(err error) error {
-	if ve, ok := errors.AsType[*core.ValidationError](err); ok && ve.Fields["object_id"] != nil {
-		return core.ErrNotFound
-	}
-	return err
 }
 
 // allowed 把權限判斷的結果轉成錯誤：沒有權限時 403。
