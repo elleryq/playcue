@@ -81,6 +81,21 @@ type Team struct {
 	ModifiedByID   *int64
 }
 
+type Token struct {
+	ID            int64
+	TokenHash     []byte
+	UserID        int64
+	ApplicationID *int64
+	Description   string
+	Scope         string
+	Expires       time.Time
+	LastUsed      *time.Time
+	Created       time.Time
+	Modified      time.Time
+	CreatedByID   *int64
+	ModifiedByID  *int64
+}
+
 type User struct {
 	ID           int64
 	Username     string

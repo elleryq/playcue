@@ -47,6 +47,8 @@ type Endpoint struct {
 //   - 先檢查驗證（見 [auth.FromContext]）：憑證錯誤或 CSRF 失敗時回 401／403，
 //     即使是匿名的 endpoint；不是匿名的 endpoint 沒有憑證時回 401。
 //     驗證先於方法的檢查，與 DRF 相同。
+//   - 不是匿名的 endpoint 再檢查 token 的 scope（[auth.Identity.Allows]）：read 的 token 送出寫入請求
+//     時回 403，同樣先於方法的檢查（ADR 0032）。
 //   - OPTIONS 回 200 與 metadata（name、description、renders、parses、actions）。
 //   - 其他方法回 405 與 {"detail": "Method \"X\" not allowed."}。
 func Register(mux *http.ServeMux, pattern string, e Endpoint) {
@@ -69,6 +71,8 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 				writeAuthError(w, r, st.Err)
 			case st.Identity == nil && !e.Anonymous:
 				writeAuthError(w, r, auth.ErrNotAuthenticated)
+			case st.Identity != nil && !e.Anonymous && !st.Identity.Allows(r.Method):
+				render.Forbidden(w, "")
 			default:
 				h(w, r)
 			}

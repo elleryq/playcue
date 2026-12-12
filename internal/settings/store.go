@@ -200,6 +200,11 @@ func (s *Store) StringList(ctx context.Context, key string) ([]string, error) {
 	return get[[]string](ctx, s, key, StringList)
 }
 
+// Object 回傳 Object 設定的值，其中的數字為 float64。
+func (s *Store) Object(ctx context.Context, key string) (map[string]any, error) {
+	return get[map[string]any](ctx, s, key, Object)
+}
+
 func get[T any](ctx context.Context, s *Store, key string, want Type) (T, error) {
 	var zero T
 	d, ok := s.reg.byKey[key]

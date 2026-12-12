@@ -62,7 +62,7 @@ func newAuthEnv(t *testing.T) *authEnv {
 		id := auth.FromContext(r.Context()).Identity
 		render.JSON(w, http.StatusOK, map[string]string{"username": id.User.Username, "method": string(id.Method)})
 	}
-	e.h = newHandler(Options{Version: "1", Node: "n", Settings: e.settings, Users: e.users, Sessions: e.sessions, Logger: logger},
+	e.h = newHandler(Options{Version: "1", Node: "n", Settings: e.settings, Users: e.users, Sessions: e.sessions, Tokens: auth.NewTokens(pool, e.settings), Logger: logger},
 		func(mux *http.ServeMux) {
 			endpoint.Register(mux, "/api/v2/secret/{$}", endpoint.Endpoint{
 				Name: "Secret", Handlers: map[string]http.HandlerFunc{http.MethodGet: whoami, http.MethodPost: whoami},
@@ -214,9 +214,9 @@ func TestBasic(t *testing.T) {
 		t.Errorf("log should record the username but not the password:\n%s", log)
 	}
 
-	// 其他 scheme 不是 Basic 的憑證，視為沒有憑證。
-	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", "Authorization: Bearer x"); detail(t, rec) != notProvided {
-		t.Errorf("Bearer: %d %s", rec.Code, rec.Body)
+	// 不認得的 scheme 視為沒有憑證。
+	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", "Authorization: Digest x"); detail(t, rec) != notProvided {
+		t.Errorf("Digest: %d %s", rec.Code, rec.Body)
 	}
 
 	// AUTH_BASIC_ENABLED 為 false 時，Basic 視為沒有憑證。
@@ -373,6 +373,37 @@ func TestHeaderBeforeSession(t *testing.T) {
 	rec = e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie, basic("alice", "wrong"))
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("wrong Basic with valid session: status = %d", rec.Code)
+	}
+}
+
+// token 排在 session 之前：有 token 時不看 session，錯誤的 token 也不會退回 session。
+func TestTokenBeforeSession(t *testing.T) {
+	e := newAuthEnv(t)
+	cookie := e.login(t)
+	_, value, err := auth.NewTokens(e.pool, e.settings).Create(t.Context(), e.alice.ID, auth.ScopeWrite, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := e.users.GetUser(t.Context(), e.alice.ID)
+	if err != nil || before.LastLogin == nil {
+		t.Fatalf("last_login = %v, %v", before.LastLogin, err)
+	}
+	// token 不檢查 CSRF，不建立也不延長 session，不更新 last_login。
+	e.expireSoon(t)
+	rec := e.request(t, http.MethodPost, "/api/v2/secret/", "", "", cookie, "Authorization: Bearer "+value, "Sec-Fetch-Site: cross-site")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"method":"token"`) || len(rec.Header().Values("Set-Cookie")) != 0 {
+		t.Errorf("token with a session: %d %s, Set-Cookie %v", rec.Code, rec.Body, rec.Header().Values("Set-Cookie"))
+	}
+	rec = e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie, "Authorization: Bearer "+value+"x")
+	if rec.Code != http.StatusUnauthorized || !strings.HasPrefix(detail(t, rec), "Invalid token.") {
+		t.Errorf("invalid token with a session: %d %s", rec.Code, rec.Body)
+	}
+	after, err := e.users.GetUser(t.Context(), e.alice.ID)
+	if err != nil || !after.LastLogin.Equal(*before.LastLogin) {
+		t.Errorf("last_login = %v, want %v, %v", after.LastLogin, before.LastLogin, err)
+	}
+	if log := e.log.String(); strings.Contains(log, value) || !strings.Contains(log, "method=token") {
+		t.Error("log should record the failed token authentication but not the token")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 )
@@ -116,6 +117,14 @@ func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
 ) func(*http.Request) (any, error) {
 	if res.Fields == nil {
 		return nil
+	}
+	check := allowed
+	allowed = func(r *http.Request) (bool, error) {
+		// 以 read 的 token 驗證時不能寫入（ADR 0032）。
+		if id := auth.FromContext(r.Context()).Identity; id != nil && !id.Allows(write) {
+			return false, nil
+		}
+		return check(r)
 	}
 	if a.SimpleMetadata {
 		return func(r *http.Request) (any, error) {

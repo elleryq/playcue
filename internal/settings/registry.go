@@ -63,6 +63,8 @@ type Definition struct {
 	Min, Max *int64
 	// Choices 限制 String 的值。
 	Choices []string
+	// Check 在型別之後檢查值（傳入的是 Type 對應的 Go 值），例如 Object 的內容；nil 表示不檢查。
+	Check func(v any) error
 }
 
 var keyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -193,6 +195,11 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 	// PostgreSQL 的 jsonb 不接受 \u0000。
 	if containsNUL(v) {
 		return nil, errors.New("null characters are not allowed")
+	}
+	if d.Check != nil {
+		if err := d.Check(v); err != nil {
+			return nil, err
+		}
 	}
 	return v, nil
 }

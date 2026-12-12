@@ -94,7 +94,7 @@ func (e *Env) Handler(pool *pgxpool.Pool) http.Handler {
 	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	return api.NewHandler(api.Options{
 		Version: "1", Node: "n", Settings: st, Users: NewIdentity(pool), RBAC: rbac.New(pool, st),
-		Sessions: auth.NewSessions(pool, true), DB: pool, Logger: logger,
+		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), DB: pool, Logger: logger,
 	})
 }
 

@@ -28,6 +28,7 @@ type Server struct {
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
+	Tokens   *auth.Tokens
 	Logger   *slog.Logger
 
 	api *resource.API
@@ -54,6 +55,7 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	resource.Register(mux, s.api, prefix, teams)
 	resource.Register(mux, s.api, prefix, users)
 	s.registerMe(mux, prefix, users)
+	s.registerTokens(mux, prefix, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }

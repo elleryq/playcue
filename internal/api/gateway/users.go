@@ -125,7 +125,10 @@ func (s *Server) listUsers(ctx context.Context, q *query.Query, limit, offset in
 func renderUser(c *resource.Context, u user) any {
 	return userJSON{
 		ID: u.ID, URL: c.URL("users", u.ID),
-		Related:       relatedLinks(c, u.CreatedByID, u.ModifiedByID, nil),
+		Related: relatedLinks(c, u.CreatedByID, u.ModifiedByID, map[string]string{
+			"personal_tokens": c.URL("users", u.ID, "personal_tokens"),
+			"tokens":          c.URL("users", u.ID, "tokens"),
+		}),
 		SummaryFields: userSummaryFields{ModifiedBy: u.ModifiedBy, CreatedBy: u.CreatedBy},
 		Created:       u.Created, CreatedBy: u.CreatedByID, Modified: u.Modified, ModifiedBy: u.ModifiedByID,
 		Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName, LastLogin: u.LastLogin,

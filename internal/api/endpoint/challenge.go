@@ -45,11 +45,16 @@ func writeAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
 
 // WriteActorGone 回應操作期間目前的使用者被刪除（core.ErrUnknownActor）：視為驗證失效，回 401。
 // detail 與這個使用者下一個請求會得到的相同：以 session 驗證時 session 隨使用者刪除，
-// 回「沒有提供憑證」；Basic 等帶帳號密碼的驗證回「帳號或密碼錯誤」。
+// 回「沒有提供憑證」；token 也隨使用者刪除，回「token 不正確」；Basic 等帶帳號密碼的驗證回「帳號或密碼錯誤」。
 func WriteActorGone(w http.ResponseWriter, r *http.Request) {
 	e := auth.ErrInvalidCredentials
-	if id := auth.FromContext(r.Context()).Identity; id != nil && id.Session != nil {
-		e = auth.ErrNotAuthenticated
+	if id := auth.FromContext(r.Context()).Identity; id != nil {
+		switch {
+		case id.Session != nil:
+			e = auth.ErrNotAuthenticated
+		case id.Token != nil:
+			e = auth.ErrInvalidToken
+		}
 	}
 	writeAuthError(w, r, e)
 }

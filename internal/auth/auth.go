@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/elleryq/playcue/internal/core/identity"
 )
@@ -15,6 +17,7 @@ type Method string
 const (
 	MethodBasic   Method = "basic"
 	MethodSession Method = "session"
+	MethodToken   Method = "token"
 )
 
 // Identity 是驗證成功的結果。
@@ -23,6 +26,25 @@ type Identity struct {
 	Method Method
 	// Session 是以 session 驗證時的 session，其他方式為 nil。
 	Session *Session
+	// Token 是以 personal access token 驗證時的 token，其他方式為 nil。
+	Token *TokenIdentity
+}
+
+// Allows 回傳這次的驗證能不能送出 method 的請求：以 token 驗證時依它的 scope（ADR 0032），其他方式
+// 沒有限制。通過之後仍要檢查使用者的權限。
+func (id *Identity) Allows(method string) bool {
+	if id.Token == nil {
+		return true
+	}
+	scopes := strings.Fields(id.Token.Scope)
+	if slices.Contains(scopes, ScopeWrite) {
+		return true // write 包含 read
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return slices.Contains(scopes, ScopeRead)
+	}
+	return false
 }
 
 // Error 是驗證失敗，回應的狀態碼為 Status（401 或 403），內容為 {"detail": Detail}。
@@ -40,6 +62,9 @@ const (
 	msgBasicNoCredentials  = "Invalid basic header. No credentials provided."
 	msgBasicContainsSpaces = "Invalid basic header. Credentials string should not contain spaces."
 	msgBasicNotBase64      = "Invalid basic header. Credentials not correctly base64 encoded."
+	msgInvalidToken        = "Invalid token."
+	msgTokenNoCredentials  = "Invalid token header. No credentials provided."
+	msgTokenContainsSpaces = "Invalid token header. Token string should not contain spaces."
 	// msgCSRFFailed 以 DRF 的 "CSRF Failed: " 開頭；不附上 CrossOriginProtection 的原因。
 	msgCSRFFailed = "CSRF Failed: Cross-origin request rejected."
 )
@@ -54,6 +79,9 @@ var ErrCSRF = &Error{Status: http.StatusForbidden, Detail: msgCSRFFailed}
 
 // ErrInvalidCredentials 是帳號或密碼錯誤（401），訊息與 DRF 的 Basic 驗證相同。
 var ErrInvalidCredentials = &Error{Status: http.StatusUnauthorized, Detail: msgInvalidCredentials}
+
+// ErrInvalidToken 是 token 不存在、已過期或格式不正確（401）。三種情況不區分。
+var ErrInvalidToken = &Error{Status: http.StatusUnauthorized, Detail: msgInvalidToken}
 
 func failed(detail string) *Error { return &Error{Status: http.StatusUnauthorized, Detail: detail} }
 

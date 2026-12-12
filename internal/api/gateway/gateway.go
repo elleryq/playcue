@@ -27,6 +27,7 @@ type Server struct {
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
+	Tokens   *auth.Tokens
 	Settings *settings.Store
 	Logger   *slog.Logger
 
@@ -48,6 +49,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	})
 	s.registerMembers(mux, orgs, teams, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops}).Register(mux, Prefix)
+	s.registerTokens(mux, users)
 	s.registerMe(mux, users)
 	s.registerSession(mux)
 	s.registerRoot(mux)

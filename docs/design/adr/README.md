@@ -45,3 +45,4 @@
 | [0029](0029-role-assignment-permission.md) | 指派角色：指派者要擁有角色的每個 permission，組織成員另外檢查對象使用者 | 已採用 |
 | [0030](0030-rbac-api.md) | RBAC API：兩套 API 共用 django-ansible-base 的表示，修改角色的規則較嚴格 | 已採用 |
 | [0031](0031-role-access-and-gateway-members.md) | 誰能存取物件的端點與 gateway 的成員子端點：沿用 django-ansible-base，列出所有有權限的對象 | 已採用 |
+| [0032](0032-personal-access-token.md) | personal access token：只存雜湊，scope 由 API 框架統一檢查 | 已採用 |
