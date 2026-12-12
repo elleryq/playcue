@@ -86,8 +86,9 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - `rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic；rbac 新增讀取的設定要加進 `policySettings`。
     - 指派與撤銷角色（`SetGrant`）與修改使用者使用相同的鎖；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
     - 密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）。`UserChanges.IsAuditor`（controller 的 `is_system_auditor`）在同一個交易中以 `rbac.SetPlatformAuditor` 寫入。
-    - `SetTeamGrant` 是指派與撤銷團隊的角色。`WithActor` 在交易中以 `FOR SHARE` 鎖住 actor 並重新檢查後執行寫入；寫入 role definition 一律經過它（先鎖使用者、再鎖角色，ADR 0030）。
+    - `SetTeamGrant` 是指派與撤銷團隊的角色。`WithActor` 在交易中以 `FOR SHARE` 鎖住 actor 並重新檢查後執行寫入；寫入 role definition 一律經過它（先鎖使用者、再鎖角色，ADR 0030）。`DeleteUser` 刪除前以 `rbac.LockUserRoles` 鎖住相關的角色，避免與刪除角色 deadlock。
   - `rbacapi/`：RBAC 的端點（ADR 0030），兩套 API 共用：`role_definitions/`（含 `user_assignments/`、`team_assignments/`）、`role_user_assignments/`、`role_team_assignments/`。表示依 DAB 的 serializer（controller API 也沒有 `type`），只有 `ObjectDescription` 等少數差異。
+    - 指派的列表拒絕 `*_ansible_id` 與 `assignment` 篩選（400，`Resource.CheckQuery`）：忽略它們會讓 collection 刪除別人的指派。撤銷團隊的指派另外允許對團隊有 `change_team` 的人（`rbac.CanUnassignTeam`）。
     - 資源類型與 permission 以 slug 表示（`shared.team`、`shared.view_team`），由 `rbac` 的 `ContentTypeSlug`／`PermissionSlugs`／`Parse*Slug` 轉換。
     - `role_user_access/`、`role_team_access/` 與 gateway 的成員子端點在 #72。
   - `apitest/`：API 測試共用的環境（`apitest.New`：實際資料庫、API handler、superuser／Platform Auditor／組織 A 的管理者與成員／沒有角色的使用者）與輔助函式，只給測試使用。

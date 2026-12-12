@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -240,7 +242,8 @@ func (s *Server) assignments(k *kind) *resource.Resource[assignment] {
 			}
 			return items, s.summarize(ctx, k, items)
 		},
-		Count: k.count,
+		Count:      k.count,
+		CheckQuery: checkAssignmentQuery,
 		Visible: func(ctx context.Context) (query.Cond, error) {
 			return s.Ops.RBAC.VisibleAssignments(ctx, identityapi.CurrentUser(ctx))
 		},
@@ -257,6 +260,18 @@ func (s *Server) assignments(k *kind) *resource.Resource[assignment] {
 		return reload(ctx, res, id)
 	}
 	return res
+}
+
+// checkAssignmentQuery 拒絕 DAB 以 ansible_id 篩選指派的參數。query 把它們當作保留的名稱而略過，
+// 但默默忽略會回傳全部的指派：collection 以第一筆當作找到的指派，state: absent 就會刪除別人的指派
+// （ADR 0030）。空字串視為沒有，同 DAB。
+func checkAssignmentQuery(v url.Values) error {
+	for _, name := range []string{"user_ansible_id", "team_ansible_id", "object_ansible_id", "assignment"} {
+		if slices.ContainsFunc(v[name], func(s string) bool { return s != "" }) {
+			return &resource.BadRequestError{Detail: name + ": " + msgNoRegistry}
+		}
+	}
+	return nil
 }
 
 // summarize 查詢一頁的指派的關聯物件，每種各一次查詢。
@@ -459,6 +474,9 @@ func (s *Server) setTeam(ctx context.Context, targetID int64, g identityapi.Gran
 		return 0, err
 	}
 	a, err := s.Ops.SetTeamGrant(ctx, rb, targetID, g, on, func(ctx context.Context, rb *rbac.Service, actor identity.User) error {
+		if !on {
+			return allowed(rb.CanUnassignTeam(ctx, actor, targetID, g.Role, g.ObjectID))
+		}
 		return allowed(rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID))
 	})
 	return a.ID, err

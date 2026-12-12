@@ -164,7 +164,7 @@ func permissionsInput(p *resource.Payload) ([]string, bool) {
 	}
 	items, ok := v.([]any)
 	if !ok {
-		p.AddError("permissions", fmt.Sprintf("Expected a list of items but got type %q.", pythonType(v)))
+		p.AddError("permissions", fmt.Sprintf("Expected a list of items but got type %q.", resource.PythonType(raw)))
 		return nil, false
 	}
 	perms := make([]string, 0, len(items))
@@ -206,23 +206,6 @@ func contentTypeInput(p *resource.Payload, rd *rbac.RoleDefinition) {
 	}
 	if (ct == nil) != (rd.ContentType == nil) || ct != nil && *ct != *rd.ContentType {
 		p.AddError("content_type", msgContentTypeFixed)
-	}
-}
-
-// pythonType 回傳 JSON 值（不是 null 或陣列）在 Python 中的型別名稱。
-func pythonType(v any) string {
-	switch v := v.(type) {
-	case string:
-		return "str"
-	case bool:
-		return "bool"
-	case float64:
-		if v == float64(int64(v)) {
-			return "int"
-		}
-		return "float"
-	default:
-		return "dict"
 	}
 }
 

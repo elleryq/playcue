@@ -584,12 +584,14 @@ func TestSlugs(t *testing.T) {
 			}
 		}
 	}
-	for _, s := range []string{"", "team", "awx.team", "shared.", "shared.host", "shared.team.x"} {
+	for _, s := range []string{"", "team", "awx.team", "shared.", "shared.host", "shared.team.x", ".team", "shared.team\x00"} {
 		if _, ok := rbac.ParseContentTypeSlug(s); ok {
 			t.Errorf("content type slug %q accepted", s)
 		}
 	}
-	for _, s := range []string{"", "view_team", "awx.view_team", "shared.view_host", "shared.fly_team"} {
+	for _, s := range []string{"", "view_team", "awx.view_team", "shared.view_host", "shared.fly_team",
+		"shared.", "shared.view", ".view_team", "shared.x.view_team", "shared.view_team\x00",
+	} {
 		if _, ok := rbac.ParsePermissionSlug(s); ok {
 			t.Errorf("permission slug %q accepted", s)
 		}

@@ -1,6 +1,7 @@
 package rbacapi_test
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elleryq/playcue/internal/api/apitest"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -158,6 +160,8 @@ func TestRoleDefinitionErrors(t *testing.T) {
 		{obj{}, `{"name":["This field is required."],"permissions":["This field is required."]}`},
 		{valid(obj{"permissions": nil}), `{"permissions":["This field may not be null."]}`},
 		{valid(obj{"permissions": "shared.view_organization"}), `{"permissions":["Expected a list of items but got type \"str\"."]}`},
+		{valid(obj{"permissions": 1}), `{"permissions":["Expected a list of items but got type \"int\"."]}`},
+		{valid(obj{"permissions": json.RawMessage("1.0")}), `{"permissions":["Expected a list of items but got type \"float\"."]}`},
 		{valid(obj{"permissions": []any{1}}), `{"permissions":["Each content type must be a valid slug string"]}`},
 		{
 			valid(obj{"permissions": []string{"view_organization"}}),
@@ -450,5 +454,168 @@ func TestAssignmentVisibility(t *testing.T) {
 	p := v2 + "role_definitions/" + id(e.role(rbac.OrganizationMember)) + "/user_assignments/"
 	if m := e.do(e.AdminA, http.MethodGet, p, nil, http.StatusOK); m["count"] != 1.0 {
 		t.Errorf("user_assignments = %v", m)
+	}
+}
+
+// collection 以 *_ansible_id 找既有的指派並取第一筆，忽略這些參數會找到別人的指派（ADR 0030）。
+func TestAssignmentAnsibleIDFilter(t *testing.T) {
+	e := newEnv(t)
+	member := id(e.role(rbac.OrganizationMember))
+	for _, prefix := range []string{v2, gateway} {
+		for _, path := range []string{
+			"role_user_assignments/", "role_team_assignments/",
+			"role_definitions/" + member + "/user_assignments/", "role_definitions/" + member + "/team_assignments/",
+		} {
+			for _, name := range []string{"user_ansible_id", "team_ansible_id", "object_ansible_id", "assignment"} {
+				body(t, e.Do(&e.Super, http.MethodGet, prefix+path+"?role_definition="+member+"&"+name+"=x", nil), http.StatusBadRequest,
+					`{"detail":"`+name+`: Django-ansible-base resource registry must be installed to use ansible_id fields"}`)
+				e.do(e.Super, http.MethodGet, prefix+path+"?"+name+"=", nil, http.StatusOK)
+			}
+		}
+	}
+	// 資源類型沒有穩定的 id，不能以它篩選。
+	e.do(e.Super, http.MethodGet, v2+"role_user_assignments/?content_type__id=1", nil, http.StatusBadRequest)
+}
+
+// 管理團隊的人可以撤銷其他組織指派給團隊的角色，恢復對成員的管理；不能指派（ADR 0030）。
+func TestTeamAssignmentRevokedByTeamManager(t *testing.T) {
+	e := newEnv(t)
+	adminB, b := e.User("adminB", false), e.User("b", false)
+	e.Assign(rbac.OrganizationAdmin, adminB, &e.OrgB.ID)
+	e.Assign(rbac.OrganizationMember, b, &e.OrgB.ID)
+	tb := e.Team("TB", e.OrgB)
+	e.Assign(rbac.TeamMember, b, &tb.ID)
+	teams := v2 + "role_team_assignments/"
+	req := obj{"team": tb.ID, "role_definition": e.custom("Viewer", rbac.ViewOrganization), "object_id": e.OrgA.ID}
+	self := teams + id(pk(e.do(e.AdminA, http.MethodPost, teams, req, http.StatusCreated))) + "/"
+	member := v2 + "users/" + id(b.ID) + "/"
+
+	e.do(adminB, http.MethodPatch, member, obj{"first_name": "x"}, http.StatusForbidden)
+	e.do(adminB, http.MethodPost, teams, req, http.StatusForbidden)
+	e.do(b, http.MethodDelete, self, nil, http.StatusForbidden)
+	e.do(e.Outsider, http.MethodDelete, self, nil, http.StatusNotFound)
+	e.do(e.MemberA, http.MethodDelete, self, nil, http.StatusForbidden)
+	e.do(adminB, http.MethodDelete, self, nil, http.StatusNoContent)
+	e.do(adminB, http.MethodPatch, member, obj{"first_name": "x"}, http.StatusOK)
+}
+
+// 團隊的指派與撤銷在鎖住 actor 後重新檢查權限。
+func TestTeamAssignmentRecheckedUnderLock(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	tm := e.Team("T", e.OrgA)
+	teams := v2 + "role_team_assignments/"
+	viewer, other := e.custom("Viewer", rbac.ViewOrganization), e.custom("Other", rbac.ViewOrganization)
+	m := e.do(e.AdminA, http.MethodPost, teams, obj{"team": tm.ID, "role_definition": viewer, "object_id": e.OrgA.ID}, http.StatusCreated)
+
+	release := e.LockUsers(e.AdminA.ID)
+	// 同一個 actor 的兩個請求都在等待。
+	assign := e.Async(&e.AdminA, http.MethodPost, teams, obj{"team": tm.ID, "role_definition": other, "object_id": e.OrgA.ID})
+	revoke := e.Async(&e.AdminA, http.MethodDelete, teams+id(pk(m))+"/", nil)
+	e.WaitForLockWaiters(2)
+	if _, err := e.Pool.Exec(ctx, "DELETE FROM role_user_assignments WHERE user_id = $1", e.AdminA.ID); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	want(t, e.Await(assign), http.StatusForbidden)
+	want(t, e.Await(revoke), http.StatusForbidden)
+}
+
+// 等待鎖的期間，指派的角色、對象或物件被刪除時，與一開始就不存在的狀態碼相同。
+func TestAssignmentDeletedWhileWaiting(t *testing.T) {
+	for _, c := range []struct {
+		name, path, del, field string
+	}{
+		{"user", "role_user_assignments/", "DELETE FROM users WHERE username = 'outsider'", "user"},
+		{"user role", "role_user_assignments/", "DELETE FROM role_definitions WHERE name = 'Viewer'", "role_definition"},
+		{"user object", "role_user_assignments/", "DELETE FROM organizations WHERE name = 'A'", "object_id"},
+		{"team", "role_team_assignments/", "DELETE FROM teams WHERE name = 'T'", "team"},
+		{"team role", "role_team_assignments/", "DELETE FROM role_definitions WHERE name = 'Viewer'", "role_definition"},
+		{"team object", "role_team_assignments/", "DELETE FROM organizations WHERE name = 'A'", "object_id"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			tm := e.Team("T", e.OrgB)
+			req := obj{"role_definition": e.custom("Viewer", rbac.ViewOrganization), "object_id": e.OrgA.ID}
+			if strings.HasPrefix(c.path, "role_user") {
+				req["user"] = e.Outsider.ID
+			} else {
+				req["team"] = tm.ID
+			}
+			commit := e.begin(c.del)
+			done := e.Async(&e.Super, http.MethodPost, v2+c.path, req)
+			e.WaitForLockWaiters(1)
+			commit()
+			if m := want(t, e.Await(done), http.StatusBadRequest); len(m) != 1 || m[c.field] == nil {
+				t.Errorf("response = %v, want an error on %s", m, c.field)
+			}
+		})
+	}
+
+	// 撤銷時對象使用者已刪除：指派也不存在了。
+	e := newEnv(t)
+	e.Assign(rbac.OrganizationMember, e.Outsider, &e.OrgA.ID)
+	m := e.do(e.Super, http.MethodGet, v2+"role_user_assignments/?user="+id(e.Outsider.ID), nil, http.StatusOK)
+	self := v2 + "role_user_assignments/" + id(pk(m["results"].([]any)[0].(obj))) + "/"
+	commit := e.begin("DELETE FROM users WHERE username = 'outsider'")
+	done := e.Async(&e.Super, http.MethodDelete, self, nil)
+	e.WaitForLockWaiters(1)
+	commit()
+	want(t, e.Await(done), http.StatusNotFound)
+}
+
+// begin 在另一個交易中執行 sql，回傳 commit 的函式。
+func (e *env) begin(sql string) (commit func()) {
+	e.t.Helper()
+	ctx := e.t.Context()
+	tx, err := e.Pool.Begin(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := tx.Exec(ctx, sql); err != nil {
+		e.t.Fatal(err)
+	}
+	return func() {
+		if err := tx.Commit(ctx); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// 刪除角色與刪除使用者以不同的順序修改指派：使用者 u 有這個角色，也把它指派給別人。先鎖住角色，不會
+// deadlock（ADR 0030）。trigger 延長刪除指派的時間，沒有鎖時一定會發生。
+func TestDeleteRoleAndUserDoNotDeadlock(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	other := e.User("other", true)
+	if _, err := e.Pool.Exec(ctx, `CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.2); RETURN OLD; END $$;
+		CREATE TRIGGER a_slow BEFORE DELETE ON role_user_assignments FOR EACH ROW EXECUTE FUNCTION slow()`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		n := id(int64(i))
+		rd := e.custom("R"+n, rbac.ViewOrganization)
+		u, v := e.User("u"+n, false), e.User("v"+n, false)
+		// v 的指派先建立，刪除角色時先刪除它；刪除 u 時先刪除 u 自己的指派。
+		if _, err := e.RBAC.AssignUser(ctx, &u.ID, rd, v.ID, &e.OrgA.ID); err != nil {
+			t.Fatal(err)
+		}
+		e.Assign("R"+n, u, &e.OrgA.ID)
+		delUser := func() <-chan *httptest.ResponseRecorder {
+			return e.Async(&other, http.MethodDelete, v2+"users/"+id(u.ID)+"/", nil)
+		}
+		delRole := func() <-chan *httptest.ResponseRecorder {
+			return e.Async(&e.Super, http.MethodDelete, v2+"role_definitions/"+id(rd)+"/", nil)
+		}
+		first, second := delUser, delRole
+		if i == 1 {
+			first, second = delRole, delUser
+		}
+		a := first()
+		time.Sleep(50 * time.Millisecond)
+		b := second()
+		want(t, e.Await(a), http.StatusNoContent)
+		want(t, e.Await(b), http.StatusNoContent)
 	}
 }

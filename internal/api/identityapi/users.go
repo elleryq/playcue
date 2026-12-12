@@ -185,7 +185,7 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 }
 
 // DeleteUser 刪除 id 為 targetID 的使用者。與 UpdateUser 相同，在交易中鎖住 target 與 actor 後
-// 呼叫 check 重新檢查權限。
+// 呼叫 check 重新檢查權限。接著鎖住相關的角色，避免與同時刪除角色的請求 deadlock（ADR 0030）。
 func (s *Service) DeleteUser(ctx context.Context, rb *rbac.Service, targetID int64, check UpdateCheck) error {
 	actor := CurrentUser(ctx)
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
@@ -194,7 +194,11 @@ func (s *Service) DeleteUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err != nil {
 			return err
 		}
-		if err := check(ctx, rb.WithTx(tx), actor, target); err != nil {
+		txRB := rb.WithTx(tx)
+		if err := check(ctx, txRB, actor, target); err != nil {
+			return err
+		}
+		if err := txRB.LockUserRoles(ctx, target.ID); err != nil {
 			return err
 		}
 		return ids.DeleteUser(ctx, target.ID)

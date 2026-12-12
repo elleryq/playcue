@@ -164,6 +164,17 @@ func (s *Service) ModifyRoleDefinition(ctx context.Context, actor *int64, id int
 	return out, err
 }
 
+// LockUserRoles 在刪除使用者的交易中，鎖住他有的與他指派過的角色，直到交易結束（ADR 0030）。
+// 必須已經鎖住這個使用者，所以之後不會再有新的指派。
+//
+// 刪除角色與刪除使用者都會修改指派（cascade 與 created_by_id 的 SET NULL），但順序不同，同時進行會
+// deadlock。先鎖住角色時，刪除角色的交易在修改任何指派之前就會等待，反之亦然。FOR KEY SHARE 不擋
+// 指派與其他使用者的刪除。
+func (s *Service) LockUserRoles(ctx context.Context, userID int64) error {
+	_, err := s.q.ShareRoleDefinitionsOfUser(ctx, userID)
+	return err
+}
+
 // DeleteRoleDefinition 刪除自訂角色，它的指派一併刪除。不存在時回傳 core.ErrNotFound；
 // 內建角色回傳 ErrManagedRole。
 func (s *Service) DeleteRoleDefinition(ctx context.Context, id int64) error {

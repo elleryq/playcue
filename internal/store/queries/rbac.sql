@@ -43,6 +43,14 @@ SELECT id FROM role_definitions WHERE id = @id FOR UPDATE;
 -- 指派給團隊前鎖住角色，見 LockRoleDefinition。
 SELECT id FROM role_definitions WHERE id = @id FOR SHARE;
 
+-- name: ShareRoleDefinitionsOfUser :many
+-- 刪除使用者前鎖住他有的與他指派過的角色，見 rbac.LockUserRoles。
+SELECT id FROM role_definitions WHERE id IN (
+    SELECT role_definition_id FROM role_user_assignments WHERE user_id = @user_id OR created_by_id = @user_id
+    UNION
+    SELECT role_definition_id FROM role_team_assignments WHERE created_by_id = @user_id
+) ORDER BY id FOR KEY SHARE;
+
 -- name: RoleDefinitionHasTeamAssignments :one
 SELECT EXISTS (SELECT 1 FROM role_team_assignments WHERE role_definition_id = @id);
 
