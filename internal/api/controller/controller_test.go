@@ -181,6 +181,7 @@ func TestTeams(t *testing.T) {
 		{"missing organization", e.AdminA, map[string]any{"name": "x", "organization": 9999}, 400, "Organization matching query does not exist."},
 		{"invisible organization", e.AdminA, map[string]any{"name": "x", "organization": e.OrgB.ID}, 400, "Organization matching query does not exist."},
 		{"auditor, missing organization", e.Auditor, map[string]any{"name": "x", "organization": 9999}, 400, "Organization matching query does not exist."},
+		{"empty body without any organization", e.Outsider, map[string]any{}, 403, denied},
 		{"no add_team", e.MemberA, map[string]any{"name": "", "organization": e.OrgA.ID}, 403, denied},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -189,6 +190,11 @@ func TestTeams(t *testing.T) {
 				t.Errorf("body = %v", m)
 			}
 		})
+	}
+	// 看得到任一個組織時，空的請求進行欄位驗證。
+	m = want(t, e.Do(&e.MemberA, http.MethodPost, v2+"teams/", map[string]any{}), http.StatusBadRequest)
+	if m["organization"] == nil {
+		t.Errorf("empty create = %v", m)
 	}
 	// superuser 只有欄位驗證。
 	m = want(t, e.Do(&e.Super, http.MethodPost, v2+"teams/", map[string]any{"name": "x", "organization": "abc"}), http.StatusBadRequest)
@@ -299,12 +305,30 @@ func TestUsers(t *testing.T) {
 	if m["is_system_auditor"] != true {
 		t.Errorf("PUT dropped auditor = %v", m)
 	}
+	// is_system_auditor 不接受 null 與空字串，不會因此移除 Platform Auditor。
+	for v, msg := range map[any]string{nil: "This field may not be null.", "": "Must be a valid boolean."} {
+		m = want(t, e.Do(&e.Super, http.MethodPatch, u(e.MemberA), map[string]any{"is_system_auditor": v}), http.StatusBadRequest)
+		if !reflect.DeepEqual(m, map[string]any{"is_system_auditor": []any{msg}}) {
+			t.Errorf("is_system_auditor %#v = %v", v, m)
+		}
+	}
 	m = want(t, e.Do(&e.Super, http.MethodPatch, u(e.MemberA), map[string]any{"is_system_auditor": false}), http.StatusOK)
 	if m["is_system_auditor"] != false {
 		t.Errorf("auditor unset = %v", m)
 	}
 
+	// PUT 沒有帶上 is_superuser 時保留原本的值（AWX 會設為 false，ADR 0028）。
+	super2 := e.User("super2", true)
+	m = want(t, e.Do(&e.Super, http.MethodPut, u(super2), map[string]any{"username": "super2", "first_name": "S"}), http.StatusOK)
+	if m["is_superuser"] != true || m["first_name"] != "S" {
+		t.Errorf("PUT superuser = %v", m)
+	}
+
 	// 刪除：不能刪除自己；看得到但沒有權限時 403。
+	m = want(t, e.Do(&e.Super, http.MethodDelete, u(e.Super), nil), http.StatusForbidden)
+	if m["detail"] != "Cannot delete user." {
+		t.Errorf("superuser deletes self = %v", m)
+	}
 	want(t, e.Do(&e.AdminA, http.MethodDelete, u(e.AdminA), nil), http.StatusForbidden)
 	want(t, e.Do(&e.AdminA, http.MethodDelete, u(e.Auditor), nil), http.StatusForbidden)
 	want(t, e.Do(&e.AdminA, http.MethodDelete, u(e.MemberA), nil), http.StatusNoContent)
@@ -341,6 +365,10 @@ func TestUserUpdateOrder(t *testing.T) {
 		{
 			"raw values compared with their type", self, self,
 			map[string]any{"is_superuser": "false"}, 403, map[string]any{"detail": "Cannot change is_superuser."},
+		},
+		{
+			"numbers equal booleans", self, self,
+			map[string]any{"is_superuser": 0, "is_system_auditor": 0, "first_name": "M"}, 200, nil,
 		},
 		{
 			"unchanged values", self, self,
@@ -381,15 +409,39 @@ func admin(e *apitest.Env) identity.User { return e.AdminA }
 
 // 交易中以鎖住後的 target 與 actor、解析後的值重新檢查：預先檢查通過之後、取得鎖之前發生的變更要擋下。
 func TestUserChangesRecheckedUnderLock(t *testing.T) {
+	const (
+		loseAdmin = "DELETE FROM role_user_assignments WHERE user_id = $1"
+		demote    = "UPDATE users SET is_superuser = false WHERE id = $1"
+	)
+	// 取消 superuser 之後仍是組織 A 的管理者，能修改 memberA 的其他欄位。
+	super2 := func(e *apitest.Env) identity.User {
+		u := e.User("super2", true)
+		e.Assign(rbac.OrganizationAdmin, u, &e.OrgA.ID)
+		return u
+	}
+	member := func(e *apitest.Env) string { return v2 + "users/" + id(e.MemberA.ID) + "/" }
+	list := func(*apitest.Env) string { return v2 + "users/" }
 	cases := []struct {
 		name   string
 		actor  func(e *apitest.Env) identity.User
 		sql    string // 在持有 memberA 的鎖的交易中執行，$1 為 actor 的 id
-		body   map[string]any
+		method string
+		path   func(e *apitest.Env) string
+		body   any
 		detail string
 	}{
-		{"actor loses admin", admin, "DELETE FROM role_user_assignments WHERE user_id = $1", map[string]any{"email": "x@example.com"}, denied},
-		{"target renamed", self, "UPDATE users SET username = 'renamed' WHERE id = $1", map[string]any{"username": "memberA"}, "Cannot change username."},
+		{"actor loses admin", admin, loseAdmin, http.MethodPatch, member, map[string]any{"email": "x@example.com"}, denied},
+		{
+			"target renamed", self, "UPDATE users SET username = 'renamed' WHERE id = $1", http.MethodPatch, member,
+			map[string]any{"username": "memberA"}, "Cannot change username.",
+		},
+		{"is_superuser by a demoted superuser", super2, demote, http.MethodPatch, member, map[string]any{"is_superuser": true}, "Cannot change is_superuser."},
+		{
+			"is_system_auditor by a demoted superuser", super2, demote, http.MethodPatch, member,
+			map[string]any{"is_system_auditor": true}, "Cannot change is_system_auditor.",
+		},
+		{"create by a demoted superuser", super2, demote, http.MethodPost, list, map[string]any{"username": "x", "password": "p"}, denied},
+		{"delete after losing admin", admin, loseAdmin, http.MethodDelete, member, nil, denied},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -407,7 +459,7 @@ func TestUserChangesRecheckedUnderLock(t *testing.T) {
 			if _, err := tx.Exec(ctx, c.sql, actor.ID); err != nil {
 				t.Fatal(err)
 			}
-			done := e.Async(&actor, http.MethodPatch, v2+"users/"+id(e.MemberA.ID)+"/", c.body)
+			done := e.Async(&actor, c.method, c.path(e), c.body)
 			e.WaitForLockWaiters(1)
 			if err := tx.Commit(ctx); err != nil {
 				t.Fatal(err)
@@ -416,8 +468,73 @@ func TestUserChangesRecheckedUnderLock(t *testing.T) {
 			if m["detail"] != c.detail {
 				t.Errorf("detail = %v", m["detail"])
 			}
+			// 沒有寫入任何變更。
+			u, err := e.IDs.GetUser(ctx, e.MemberA.ID)
+			if err != nil || u.IsSuperuser || u.Email != "" {
+				t.Errorf("memberA = %+v, %v", u, err)
+			}
+			if a, err := e.RBAC.PlatformAuditors(ctx, []int64{e.MemberA.ID}); err != nil || len(a) != 0 {
+				t.Errorf("auditors = %v, %v", a, err)
+			}
+			var n int
+			if err := e.Pool.QueryRow(ctx, "SELECT count(*) FROM users WHERE username = 'x'").Scan(&n); err != nil || n != 0 {
+				t.Errorf("created users = %d, %v", n, err)
+			}
 		})
 	}
+}
+
+// MANAGE_ORGANIZATION_AUTH 為 false 時，只有 superuser 能寫入團隊（AWX 的 TeamAccess）。
+func TestTeamsManageOrganizationAuth(t *testing.T) {
+	e := apitest.New(t)
+	tm := e.Team("T", e.OrgA)
+	list, path := v2+"teams/", v2+"teams/"+id(tm.ID)+"/"
+	sub := v2 + "organizations/" + id(e.OrgA.ID) + "/teams/"
+	actions := func(u identity.User, p, method string) bool {
+		t.Helper()
+		m := want(t, e.Do(&u, http.MethodOptions, p, nil), http.StatusOK)
+		_, ok := m["actions"].(map[string]any)[method]
+		return ok
+	}
+	if !actions(e.AdminA, path, "PUT") || !actions(e.AdminA, sub, "POST") {
+		t.Error("admin cannot write teams by default")
+	}
+	e.Setting("MANAGE_ORGANIZATION_AUTH", false)
+
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, list, map[string]any{"name": "x", "organization": e.OrgA.ID}},
+		// 設定先於組織的檢查。
+		{http.MethodPost, list, map[string]any{"name": "x", "organization": "abc"}},
+		{http.MethodPost, sub, map[string]any{"name": "x"}},
+		{http.MethodPatch, path, map[string]any{"description": "x"}},
+		{http.MethodPut, path, map[string]any{"name": "T", "organization": e.OrgA.ID}},
+		{http.MethodDelete, path, nil},
+	} {
+		m := want(t, e.Do(&e.AdminA, c.method, c.path, c.body), http.StatusForbidden)
+		if m["detail"] != denied {
+			t.Errorf("%s %s = %v", c.method, c.path, m)
+		}
+	}
+	// 移動組織的訊息先於設定。
+	m := want(t, e.Do(&e.AdminA, http.MethodPatch, path, map[string]any{"organization": e.OrgB.ID}), http.StatusForbidden)
+	if m["detail"] != "Unable to change organization on a team." {
+		t.Errorf("move = %v", m)
+	}
+	if actions(e.AdminA, path, "PUT") || actions(e.AdminA, sub, "POST") {
+		t.Error("OPTIONS lists write actions with MANAGE_ORGANIZATION_AUTH=false")
+	}
+	// 沒有資料時 AWX 不看設定：OPTIONS 仍列出 POST，空的 POST 進行欄位驗證。
+	if !actions(e.AdminA, list, "POST") {
+		t.Error("teams/ OPTIONS without POST")
+	}
+	want(t, e.Do(&e.AdminA, http.MethodPost, list, map[string]any{}), http.StatusBadRequest)
+
+	want(t, e.Do(&e.Super, http.MethodPost, sub, map[string]any{"name": "x"}), http.StatusCreated)
+	want(t, e.Do(&e.Super, http.MethodPatch, path, map[string]any{"description": "x"}), http.StatusOK)
+	want(t, e.Do(&e.Super, http.MethodDelete, path, nil), http.StatusNoContent)
 }
 
 func TestSubLists(t *testing.T) {
@@ -445,6 +562,42 @@ func TestSubLists(t *testing.T) {
 			t.Errorf("%s = %v, want %v", c.path, got, c.want)
 		}
 	}
+
+	// 經由團隊取得的角色不算成員，看不到的子物件不列出。
+	orgType := rbac.TypeOrganization
+	viewer, err := e.RBAC.CreateRoleDefinition(t.Context(), nil, rbac.RoleDefinition{
+		Name: "Org Viewer", ContentType: &orgType, Permissions: []string{rbac.ViewOrganization},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgC := e.Org("C")
+	if _, err := e.RBAC.AssignTeam(t.Context(), nil, viewer.ID, tm.ID, &orgC.ID); err != nil {
+		t.Fatal(err)
+	}
+	want(t, e.Do(&e.MemberA, http.MethodGet, v2+"organizations/"+id(orgC.ID)+"/", nil), http.StatusOK)
+	e.Assign(rbac.OrganizationMember, e.Outsider, &e.OrgA.ID)
+	e.Assign(rbac.OrganizationMember, e.Outsider, &e.OrgB.ID)
+	for _, c := range []struct {
+		u    identity.User
+		path string
+		want []string
+	}{
+		{e.Super, v2 + "users/" + id(e.MemberA.ID) + "/organizations/", []string{"A"}},
+		{e.Super, v2 + "organizations/" + id(orgC.ID) + "/users/", nil},
+		{e.Super, v2 + "users/" + id(e.Outsider.ID) + "/organizations/", []string{"A", "B"}},
+		{e.MemberA, v2 + "users/" + id(e.Outsider.ID) + "/organizations/", []string{"A"}},
+	} {
+		field := "name"
+		if strings.HasSuffix(c.path, "/users/") {
+			field = "username"
+		}
+		m := want(t, e.Do(&c.u, http.MethodGet, c.path, nil), http.StatusOK)
+		if got := names(t, m, field); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s by %s = %v, want %v", c.path, c.u.Username, got, c.want)
+		}
+	}
+
 	// 父物件看不到時 404；成員子端點目前不能寫入（#69）。
 	want(t, e.Do(&e.MemberA, http.MethodGet, v2+"organizations/"+id(e.OrgB.ID)+"/users/", nil), http.StatusNotFound)
 	want(t, e.Do(&e.Super, http.MethodPost, org+"users/", map[string]any{"id": e.Outsider.ID}), http.StatusMethodNotAllowed)
@@ -477,14 +630,35 @@ func TestOptions(t *testing.T) {
 		{e.AdminA, v2 + "organizations/", []string{"GET"}},
 		{e.AdminA, org, []string{"GET", "PUT"}},
 		{e.MemberA, org, []string{"GET"}},
+		// 子端點的 POST 依使用者對父物件的權限。
+		{e.Super, org + "teams/", []string{"GET", "POST"}},
+		{e.AdminA, org + "teams/", []string{"GET", "POST"}},
+		{e.MemberA, org + "teams/", []string{"GET"}},
+		{e.Auditor, org + "teams/", []string{"GET"}},
+		{e.AdminA, org + "users/", []string{"GET"}},
 	} {
 		if got := methods(c.u, c.path); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s %s actions = %v, want %v", c.u.Username, c.path, got, c.want)
 		}
 	}
 
+	// 子端點的父物件看不到或不存在時 404。
+	for _, p := range []string{id(e.OrgB.ID), "9999"} {
+		want(t, e.Do(&e.AdminA, http.MethodOptions, v2+"organizations/"+p+"/teams/", nil), http.StatusNotFound)
+	}
+	// 沒有存在資料庫的欄位不能篩選。
+	m := want(t, e.Do(&e.Super, http.MethodOptions, v2+"organizations/", nil), http.StatusOK)
+	fields := m["actions"].(map[string]any)["GET"].(map[string]any)
+	for name, info := range fields {
+		filterable := info.(map[string]any)["filterable"] == true
+		status := e.Do(&e.Super, http.MethodGet, v2+"organizations/?"+name+"__isnull=false", nil).Code
+		if filterable != (status == http.StatusOK) {
+			t.Errorf("organizations %s: filterable = %t, filter status = %d", name, filterable, status)
+		}
+	}
+
 	rec := e.Do(&e.Super, http.MethodOptions, v2+"users/", nil)
-	m := want(t, rec, http.StatusOK)
+	m = want(t, rec, http.StatusOK)
 	if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"name", "description", "renders", "parses", "actions", "types", "search_fields", "max_page_size"}) {
 		t.Errorf("metadata keys = %v", got)
 	}

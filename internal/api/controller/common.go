@@ -169,6 +169,18 @@ func pythonBool(v any) bool {
 	return false
 }
 
+// pythonEqual 回傳請求的原始值是否等於目前的值 current（字串或布林）。與 Python 相同，布林值與
+// 數字 0、1 相等。
+func pythonEqual(v, current any) bool {
+	n, isNumber := v.(json.Number)
+	b, isBool := current.(bool)
+	if isNumber && isBool {
+		f, err := n.Float64()
+		return err == nil && (b && f == 1 || !b && f == 0)
+	}
+	return v == current
+}
+
 // pythonInt 對應 Python 的 int(value)：整數、整數形式的字串，以及 bool（true 為 1）；
 // 浮點數去掉小數。不能轉換時 ok 為 false。
 func pythonInt(v any) (int64, bool) {

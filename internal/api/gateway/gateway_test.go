@@ -225,6 +225,26 @@ func TestTeams(t *testing.T) {
 	want(t, e.Do(&e.Super, http.MethodDelete, path, nil), http.StatusNoContent)
 }
 
+// MANAGE_ORGANIZATION_AUTH 為 false 時，只有 superuser 能寫入團隊，與 controller API 相同（ADR 0028）。
+func TestTeamsManageOrganizationAuth(t *testing.T) {
+	e := newEnv(t)
+	path := v1 + "teams/" + id(e.Team("T", e.OrgA).ID) + "/"
+	e.Setting("MANAGE_ORGANIZATION_AUTH", false)
+	body := map[string]any{"name": "x", "organization": e.OrgA.ID}
+
+	want(t, e.Do(&e.AdminA, http.MethodPost, v1+"teams/", body), http.StatusForbidden)
+	want(t, e.Do(&e.AdminA, http.MethodPatch, path, map[string]any{"description": "x"}), http.StatusForbidden)
+	want(t, e.Do(&e.AdminA, http.MethodDelete, path, nil), http.StatusForbidden)
+	for _, p := range []string{v1 + "teams/", path} {
+		if m := want(t, e.Do(&e.AdminA, http.MethodOptions, p, nil), http.StatusOK); m["actions"] != nil {
+			t.Errorf("%s actions = %v", p, m["actions"])
+		}
+	}
+	want(t, e.Do(&e.Super, http.MethodPost, v1+"teams/", body), http.StatusCreated)
+	want(t, e.Do(&e.Super, http.MethodPatch, path, map[string]any{"description": "x"}), http.StatusOK)
+	want(t, e.Do(&e.Super, http.MethodDelete, path, nil), http.StatusNoContent)
+}
+
 func TestUsers(t *testing.T) {
 	e := newEnv(t)
 

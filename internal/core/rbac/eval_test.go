@@ -398,6 +398,11 @@ func TestCanChangeUser(t *testing.T) {
 	if ok, _ := w.rbac.CanAddUser(ctx, w.adminA); ok {
 		t.Error("CanAddUser with MANAGE_ORGANIZATION_AUTH=false")
 	}
+	for u, want := range map[*identity.User]bool{&w.super: true, &w.adminA: false} {
+		if ok, err := w.rbac.CanManageTeams(ctx, *u); err != nil || ok != want {
+			t.Errorf("CanManageTeams(%s) with MANAGE_ORGANIZATION_AUTH=false = %t, %v", u.Username, ok, err)
+		}
+	}
 	w.setting("MANAGE_ORGANIZATION_AUTH", true)
 	for u, want := range map[*identity.User]bool{&w.super: true, &w.adminA: true, &w.memberA: false, &w.auditor: false} {
 		if ok, err := w.rbac.CanAddUser(ctx, *u); err != nil || ok != want {
@@ -492,6 +497,10 @@ func TestPinnedSettingsCoverAllReads(t *testing.T) {
 		"CanChangeUser": func() error { _, err := rb.CanChangeUser(ctx, w.adminA, w.memberA); return err },
 		"CanAdministerUser": func() error {
 			_, err := rb.CanAdministerUser(ctx, w.adminA, w.memberA)
+			return err
+		},
+		"CanManageTeams": func() error {
+			_, err := rb.CanManageTeams(ctx, w.adminA)
 			return err
 		},
 		"CanAddUser":   func() error { _, err := rb.CanAddUser(ctx, w.adminA); return err },

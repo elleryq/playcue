@@ -79,16 +79,26 @@ func (s *Server) teams() *resource.Resource[team] {
 		Create: s.createTeam,
 		Update: s.updateTeam,
 		Delete: func(ctx context.Context, t team) error {
+			if err := s.requireManageTeams(ctx); err != nil {
+				return err
+			}
 			if err := s.require(ctx, rbac.DeleteTeam, rbac.TypeTeam, t.ID); err != nil {
 				return err
 			}
 			return s.Users.DeleteTeam(ctx, t.ID)
 		},
-		// 同 AnsibleBaseObjectPermissions.abstract_create_permission：在任一個組織上有 add_team。
+		// 同 AnsibleBaseObjectPermissions.abstract_create_permission：在任一個組織上有 add_team，
+		// 另外加上 MANAGE_ORGANIZATION_AUTH（見 requireManageTeams）。
 		CanCreate: func(ctx context.Context) (bool, error) {
+			if ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx)); err != nil || !ok {
+				return false, err
+			}
 			return s.RBAC.HasAnywhere(ctx, currentUser(ctx), rbac.AddTeam)
 		},
 		CanUpdate: func(ctx context.Context, t team) (bool, error) {
+			if ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx)); err != nil || !ok {
+				return false, err
+			}
 			return s.RBAC.Has(ctx, currentUser(ctx), rbac.ChangeTeam, &rbac.Object{Type: rbac.TypeTeam, ID: t.ID})
 		},
 	}
@@ -158,6 +168,20 @@ func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity
 	return p.Err()
 }
 
+// requireManageTeams 在 MANAGE_ORGANIZATION_AUTH 為 false 且不是 superuser 時回傳 403。
+// django-ansible-base 只在使用者的寫入檢查這個設定，AWX 也用於團隊；兩套 API 的權限要一致，所以
+// 這裡也檢查（ADR 0028）。在欄位驗證之前檢查，與使用者的建立相同。
+func (s *Server) requireManageTeams(ctx context.Context) error {
+	ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return resource.ErrPermissionDenied
+	}
+	return nil
+}
+
 // requireAddTeam 檢查使用者能在組織中建立團隊（django-ansible-base 的 check_related_permissions：
 // 父物件的欄位需要 add_team），沒有時回 403 與欄位的訊息。
 func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
@@ -172,6 +196,9 @@ func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
 }
 
 func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, error) {
+	if err := s.requireManageTeams(ctx); err != nil {
+		return team{}, err
+	}
 	var t identity.Team
 	if err := s.teamInput(ctx, p, &t); err != nil {
 		return team{}, err
@@ -187,6 +214,9 @@ func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, err
 }
 
 func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) (team, error) {
+	if err := s.requireManageTeams(ctx); err != nil {
+		return team{}, err
+	}
 	if err := s.require(ctx, rbac.ChangeTeam, rbac.TypeTeam, cur.ID); err != nil {
 		return team{}, err
 	}

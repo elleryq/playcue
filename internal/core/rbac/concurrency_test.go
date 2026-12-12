@@ -1,6 +1,7 @@
 package rbac_test
 
 import (
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -42,6 +43,32 @@ func TestConcurrentAssign(t *testing.T) {
 	}
 	if n, err := e.rbac.CountUserAssignments(ctx, query.New(rbac.UserAssignmentSchema)); err != nil || n != 2 {
 		t.Errorf("assignments = %d, %v; want 2", n, err)
+	}
+}
+
+// SetPlatformAuditor 重複或同時呼叫時都成功，結果是一筆或沒有指派。
+func TestSetPlatformAuditor(t *testing.T) {
+	e := newEnv(t)
+	ctx := t.Context()
+	u := e.user("u", false)
+	for _, on := range []bool{true, true, false, false, true, false} {
+		const n = 8
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() { errs[i] = e.rbac.SetPlatformAuditor(ctx, nil, u.ID, on) })
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Errorf("on=%t: %v", on, err)
+		}
+		var want int64
+		if on {
+			want = 1
+		}
+		if n, err := e.rbac.CountUserAssignments(ctx, query.New(rbac.UserAssignmentSchema)); err != nil || n != want {
+			t.Errorf("on=%t: assignments = %d, %v; want %d", on, n, err, want)
+		}
 	}
 }
 

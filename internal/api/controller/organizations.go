@@ -46,6 +46,8 @@ const (
 	msgMaxHosts     = "Cannot change max_hosts."
 )
 
+// organizationFields 是 OPTIONS 的欄位。custom_virtualenv、default_environment、opa_query_path 沒有存在
+// 資料庫，不能篩選（AWX 可以），filterable 為 false。
 func organizationFields() []render.Field {
 	return append(commonFields("organization", "Organization", true),
 		field("name", render.FieldInfo{
@@ -62,17 +64,17 @@ func organizationFields() []render.Field {
 		}),
 		field("custom_virtualenv", render.FieldInfo{
 			Type: "string", ReadOnly: true, Label: "Custom virtualenv",
-			HelpText: "Local absolute file path containing a custom Python virtualenv to use", Filterable: new(true),
+			HelpText: "Local absolute file path containing a custom Python virtualenv to use", Filterable: new(false),
 		}),
 		field("default_environment", render.FieldInfo{
 			Type: "id", Label: "Default environment", HelpText: "The default execution environment for jobs run by this organization.",
-			Filterable: new(true), HasDefault: true, Default: nil,
+			Filterable: new(false),
 		}),
 		field("opa_query_path", render.FieldInfo{
 			Type: "string", ReadOnly: true, Label: "Opa query path",
 			HelpText: "The query path for the OPA policy to evaluate prior to job execution. " +
 				"The query path should be formatted as package/rule.",
-			Filterable: new(true),
+			Filterable: new(false),
 		}),
 	)
 }

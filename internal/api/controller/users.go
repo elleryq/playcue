@@ -54,6 +54,7 @@ const (
 	superuserHelp     = "Designates that this user has all permissions without explicitly assigning them."
 	msgPasswordNew    = "Password required for new User."
 	msgPasswordMax    = "Password max length is 128"
+	msgDeleteUser     = "Cannot delete user."
 )
 
 func userFields() []render.Field {
@@ -165,8 +166,8 @@ func userInput(p *resource.Payload, target *identity.User) (identityapi.UserChan
 		}
 		return nil
 	}
-	boolean := func(name string) *bool {
-		if v, ok := p.Bool(name, resource.BoolField{NullAsFalse: true}); ok {
+	boolean := func(name string, f resource.BoolField) *bool {
+		if v, ok := p.Bool(name, f); ok {
 			return &v
 		}
 		return nil
@@ -175,8 +176,10 @@ func userInput(p *resource.Payload, target *identity.User) (identityapi.UserChan
 	c.FirstName = str("first_name", resource.StringField{AllowBlank: true, MaxLength: maxName})
 	c.LastName = str("last_name", resource.StringField{AllowBlank: true, MaxLength: maxName})
 	c.Email = str("email", resource.StringField{AllowBlank: true, MaxLength: maxEmail})
-	c.IsSuperuser = boolean("is_superuser")
-	c.IsAuditor = boolean("is_system_auditor")
+	// is_system_auditor 在 AWX 是一般的 BooleanField，不接受 null 與空字串；視為 false 會意外移除
+	// Platform Auditor。
+	c.IsSuperuser = boolean("is_superuser", resource.BoolField{NullAsFalse: true})
+	c.IsAuditor = boolean("is_system_auditor", resource.BoolField{})
 	c.Password = passwordInput(p, target == nil)
 
 	var base identity.User
@@ -304,14 +307,15 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 }
 
 // updateFilter 是 AWX 的 UserDetail.update_filter：以請求的原始值與目前的值比對，型別不同也算修改
-// （例如 is_superuser 送出字串 "false"），null 與沒有出現的欄位不比對。
+// （例如 is_superuser 送出字串 "false"），但數字 0、1 與布林值相等（同 Python）。null 與沒有出現的
+// 欄位不比對。
 func updateFilter(ctx context.Context, rb *rbac.Service, actor identity.User, cur user, p *resource.Payload) error {
 	if actor.IsSuperuser {
 		return nil
 	}
 	var bad []string
 	differs := func(name string, current any) {
-		if v, ok := rawValue(p, name); ok && v != nil && v != current {
+		if v, ok := rawValue(p, name); ok && v != nil && !pythonEqual(v, current) {
 			bad = append(bad, name)
 		}
 	}
@@ -389,11 +393,15 @@ func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.Use
 	return nil
 }
 
-// deleteUser 刪除使用者：不能刪除自己（AWX 的 UserAccess.can_delete），需要 CanChangeUser；
+// deleteUser 刪除使用者：不能刪除自己（AWX 的 UserAccess.can_delete；superuser 略過 DRF 的權限檢查，
+// 由 UserDetail.destroy 以不同的訊息拒絕），需要 CanChangeUser；
 // 由 identityapi 在交易中鎖住後重新檢查。
 func (s *Server) deleteUser(ctx context.Context, u user) error {
 	actor := currentUser(ctx)
 	if actor.ID == u.ID {
+		if actor.IsSuperuser {
+			return &resource.PermissionError{Detail: msgDeleteUser}
+		}
 		return resource.ErrPermissionDenied
 	}
 	rb, err := s.RBAC.PinSettings(ctx)

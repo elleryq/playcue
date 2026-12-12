@@ -33,6 +33,9 @@ type SubList[P, T any] struct {
 	// Create 處理沒有 id 的 POST：在父物件之下建立子物件（例如在組織下建立 team），
 	// 並建立關聯。nil 表示 POST 必須帶 id。
 	Create func(ctx context.Context, parent P, p *Payload) (T, error)
+	// CanCreate 決定 OPTIONS 是否列出 POST 的 actions：使用者能不能在 parent 之下建立子物件。
+	// nil 時使用 Child.CanCreate。實際的權限檢查在 Create 中。
+	CanCreate func(ctx context.Context, parent P) (bool, error)
 }
 
 // RegisterSubList 把關聯子端點掛到 mux 的 prefix 之下。
@@ -43,6 +46,8 @@ type SubList[P, T any] struct {
 //   - {"id": N}：associate，成功時 204；子物件不存在時 400。
 //   - {"id": N, "disassociate": true}：disassociate，成功時 204。
 //   - 沒有 id：Create 不是 nil 時建立子物件並回 201，否則 400。
+//
+// 父物件不存在或看不到時，所有方法（包括 OPTIONS）都回 404。
 func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *SubList[P, T]) {
 	h := &subHandlers[P, T]{api: a, prefix: prefix, s: s}
 	m := map[string]http.HandlerFunc{http.MethodGet: h.list}
@@ -53,7 +58,7 @@ func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *Sub
 		Name:         s.Name,
 		Description:  s.Description,
 		Handlers:     m,
-		Actions:      s.Child.actions(a, http.MethodGet, http.MethodPost, s.Create != nil, s.Child.canCreate),
+		Actions:      s.actions(a),
 		OnError:      a.writeError,
 		Types:        []string{s.Child.Schema.Type},
 		SearchFields: s.Child.Schema.Search,
@@ -63,6 +68,26 @@ func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *Sub
 		e.Types, e.SearchFields, e.MaxPageSize = nil, nil, 0
 	}
 	endpoint.Register(mux, prefix+s.Parent.Path+"/{key}/"+s.Path+"/{$}", e)
+}
+
+// actions 回傳 OPTIONS 的 actions。與 AWX 的 check_options_permissions 相同先找出父物件，
+// 找不到時回傳 ErrNotFound（404）；POST 依使用者對這個父物件的權限列出。
+func (s *SubList[P, T]) actions(a *API) func(*http.Request) (any, error) {
+	return func(r *http.Request) (any, error) {
+		parent, err := s.Parent.lookup(r.Context(), r.PathValue("key"))
+		if err != nil {
+			return nil, err
+		}
+		allowed := s.Child.canCreate
+		if s.CanCreate != nil {
+			allowed = func(r *http.Request) (bool, error) { return s.CanCreate(r.Context(), parent) }
+		}
+		child := s.Child.actions(a, http.MethodGet, http.MethodPost, s.Create != nil, allowed)
+		if child == nil {
+			return nil, nil
+		}
+		return child(r)
+	}
 }
 
 type subHandlers[P, T any] struct {

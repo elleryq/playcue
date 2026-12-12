@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 
@@ -67,6 +68,9 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 		Name: "Organization Teams List", Parent: orgs, Child: teams, Path: "teams",
 		Filter: func(o organization) query.Cond { return identity.TeamSchema.Eq("organization", o.ID) },
 		Create: s.createOrganizationTeam,
+		CanCreate: func(ctx context.Context, o organization) (bool, error) {
+			return s.canManageTeam(ctx, rbac.AddTeam, orgObject(o))
+		},
 	})
 	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[team, user]{
 		Name: "Team Users List", Parent: teams, Child: users, Path: "users",

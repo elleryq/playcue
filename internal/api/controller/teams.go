@@ -87,17 +87,14 @@ func (s *Server) teams() *resource.Resource[team] {
 		Create: s.createTeam,
 		Update: s.updateTeam,
 		Delete: func(ctx context.Context, t team) error {
-			if err := s.require(ctx, rbac.DeleteTeam, rbac.TypeTeam, t.ID); err != nil {
+			if err := s.requireTeam(ctx, rbac.DeleteTeam, rbac.Object{Type: rbac.TypeTeam, ID: t.ID}); err != nil {
 				return err
 			}
 			return s.Users.DeleteTeam(ctx, t.ID)
 		},
-		// AWX TeamAccess.can_add 在沒有資料時（OPTIONS）：看得到任一個組織。
-		CanCreate: func(ctx context.Context) (bool, error) {
-			return s.RBAC.HasAnywhere(ctx, currentUser(ctx), rbac.ViewOrganization)
-		},
+		CanCreate: s.canAddAnyTeam,
 		CanUpdate: func(ctx context.Context, t team) (bool, error) {
-			return s.RBAC.Has(ctx, currentUser(ctx), rbac.ChangeTeam, &rbac.Object{Type: rbac.TypeTeam, ID: t.ID})
+			return s.canManageTeam(ctx, rbac.ChangeTeam, rbac.Object{Type: rbac.TypeTeam, ID: t.ID})
 		},
 	}
 }
@@ -173,18 +170,59 @@ func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity
 	return p.Err()
 }
 
-// requireAddTeam 檢查使用者能在組織中建立團隊（組織上的 add_team）。
-func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
-	return s.require(ctx, rbac.AddTeam, rbac.TypeOrganization, orgID)
+// canAddAnyTeam 是 AWX TeamAccess.can_add 在沒有資料時（OPTIONS 與空的 POST）的判斷：看得到任一個
+// 組織。這時不看 MANAGE_ORGANIZATION_AUTH，也不看 add_team。
+func (s *Server) canAddAnyTeam(ctx context.Context) (bool, error) {
+	return s.RBAC.HasAnywhere(ctx, currentUser(ctx), rbac.ViewOrganization)
 }
 
-// checkTeamCreate 是 AWX 在欄位驗證之前的權限檢查（TeamAccess.can_add 的 check_related），只對
-// 非 superuser：請求中的組織要能解析、存在、看得到，而且使用者在組織上有 add_team。組織沒有出現或
-// 為 null 時交給欄位驗證（必填）。看不到的組織與不存在相同回 400，不透露它是否存在（AWX 回 403）。
+// canManageTeam 回傳使用者能不能寫入團隊：MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser
+// （AWX 的 TeamAccess），否則需要 obj 上的 perm。建立時 obj 是組織，perm 是 add_team。
+func (s *Server) canManageTeam(ctx context.Context, perm string, obj rbac.Object) (bool, error) {
+	ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx))
+	if err != nil || !ok {
+		return false, err
+	}
+	return s.RBAC.Has(ctx, currentUser(ctx), perm, &obj)
+}
+
+// requireTeam 在 canManageTeam 為 false 時回傳 403。
+func (s *Server) requireTeam(ctx context.Context, perm string, obj rbac.Object) error {
+	ok, err := s.canManageTeam(ctx, perm, obj)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return resource.ErrPermissionDenied
+	}
+	return nil
+}
+
+// requireAddTeam 檢查使用者能在組織中建立團隊。
+func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
+	return s.requireTeam(ctx, rbac.AddTeam, rbac.Object{Type: rbac.TypeOrganization, ID: orgID})
+}
+
+// checkTeamCreate 是 AWX 在欄位驗證之前的權限檢查（TeamAccess.can_add），只對非 superuser：
+//
+//   - 請求內容為空時只看 canAddAnyTeam，之後交給欄位驗證。
+//   - MANAGE_ORGANIZATION_AUTH 為 false 時 403。
+//   - 請求中的組織要能解析、存在、看得到，而且使用者在組織上有 add_team（check_related）。組織沒有
+//     出現或為 null 時交給欄位驗證（必填）。看不到的組織與不存在相同回 400，不透露它是否存在
+//     （AWX 回 403）。
 func (s *Server) checkTeamCreate(ctx context.Context, p *resource.Payload) error {
 	actor := currentUser(ctx)
 	if actor.IsSuperuser {
 		return nil
+	}
+	allowed := func(ctx context.Context) (bool, error) { return s.RBAC.CanManageTeams(ctx, actor) }
+	if p.Empty() {
+		allowed = s.canAddAnyTeam
+	}
+	if ok, err := allowed(ctx); err != nil {
+		return err
+	} else if !ok {
+		return resource.ErrPermissionDenied
 	}
 	v, ok := rawValue(p, "organization")
 	if !ok || v == nil {
@@ -248,7 +286,7 @@ func (s *Server) insertTeam(ctx context.Context, t identity.Team) (team, error) 
 }
 
 // updateTeam 修改團隊。與 AWX 的 TeamAccess.can_change 相同，非 superuser 不能把團隊移到其他組織
-// （以請求的原始內容判斷），之後需要 change_team。
+// （以請求的原始內容判斷），之後需要 change_team 與 MANAGE_ORGANIZATION_AUTH。
 func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) (team, error) {
 	if !currentUser(ctx).IsSuperuser {
 		if v, ok := rawValue(p, "organization"); ok {
@@ -257,7 +295,7 @@ func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) 
 			}
 		}
 	}
-	if err := s.require(ctx, rbac.ChangeTeam, rbac.TypeTeam, cur.ID); err != nil {
+	if err := s.requireTeam(ctx, rbac.ChangeTeam, rbac.Object{Type: rbac.TypeTeam, ID: cur.ID}); err != nil {
 		return team{}, err
 	}
 	t := cur.Team

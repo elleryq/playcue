@@ -45,6 +45,8 @@ type Env struct {
 	Pool *pgxpool.Pool
 	IDs  *identity.Service
 	RBAC *rbac.Service
+	// Settings 是執行期設定；handler 每次都從資料庫讀取，修改後立即生效。
+	Settings *settings.Store
 
 	OrgA, OrgB                                identity.Organization
 	Super, Auditor, AdminA, MemberA, Outsider identity.User
@@ -66,7 +68,8 @@ func New(t *testing.T) *Env {
 	e := &Env{T: t, URL: url, Pool: pool}
 	e.H = e.Handler(pool)
 	e.IDs = NewIdentity(pool)
-	e.RBAC = rbac.New(pool, settings.NewStore(settings.NewDefaultRegistry(), pool, slog.New(slog.DiscardHandler)))
+	e.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, slog.New(slog.DiscardHandler))
+	e.RBAC = rbac.New(pool, e.Settings)
 	e.OrgA, e.OrgB = e.Org("A"), e.Org("B")
 	e.Super = e.User("super", true)
 	e.Auditor = e.User("auditor", false)
@@ -133,6 +136,14 @@ func (e *Env) Assign(role string, u identity.User, obj *int64) {
 		e.T.Fatal(err)
 	}
 	if _, err := e.RBAC.AssignUser(e.T.Context(), nil, rd.ID, u.ID, obj); err != nil {
+		e.T.Fatal(err)
+	}
+}
+
+// Setting 修改執行期設定。
+func (e *Env) Setting(key string, v any) {
+	e.T.Helper()
+	if err := e.Settings.Set(e.T.Context(), map[string]json.RawMessage{key: MustJSON(e.T, v)}); err != nil {
 		e.T.Fatal(err)
 	}
 }
