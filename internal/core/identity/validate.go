@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/mail"
@@ -47,6 +48,16 @@ func checkString(ve *core.ValidationError, field, value string, required bool, m
 		return true
 	}
 	return false
+}
+
+// ValidateUser 以 CreateUser／UpdateUser 的規則檢查 u 的欄位（不含唯一性），回傳每個欄位的錯誤；
+// 沒有錯誤時為 nil。API 層用來在寫入前得知哪些欄位本身就不合法（DRF 的欄位驗證）。
+// 只回傳欄位錯誤：使用者的檢查目前沒有非欄位錯誤，之後加入時要一併調整這裡與呼叫端。
+func ValidateUser(u User) map[string][]string {
+	if ve, ok := errors.AsType[*core.ValidationError](validateUser(&u)); ok {
+		return ve.Fields
+	}
+	return nil
 }
 
 func validateUser(u *User) error {

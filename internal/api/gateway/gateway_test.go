@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -493,6 +495,66 @@ func TestUsers(t *testing.T) {
 	want(t, e.do(nil, http.MethodGet, v1+"me/", nil), http.StatusUnauthorized)
 }
 
+// TestUserFieldErrorOrder 對照 DRF 的 Serializer.to_internal_value：欄位依序驗證，欄位本身的錯誤
+// 先累積，validate_<field> 的 PermissionDenied 立即回 403（不論其他欄位是否有錯）；欄位本身
+// 不合法時不呼叫 validate_<field>。欄位順序為 username、email、…、is_superuser（#45）。
+func TestUserFieldErrorOrder(t *testing.T) {
+	e := newEnv(t)
+	long := strings.Repeat("x", 151)
+	self := v1 + "users/" + id(e.memberA.ID) + "/"
+	const denied = "You do not have permission to perform this action."
+	cases := []struct {
+		name   string
+		actor  *identity.User
+		method string
+		path   string
+		body   map[string]any
+		status int
+		detail string   // 403 的 detail；空字串表示不檢查
+		fields []string // 400 的欄位
+	}{
+		{"email 403 先於其他欄位的錯誤", &e.memberA, http.MethodPatch, self,
+			map[string]any{"email": "m2@example.com", "first_name": long}, http.StatusForbidden, "Email updates are restricted to administrators.", nil},
+		{"username 403 先於 is_superuser 403", &e.memberA, http.MethodPatch, self,
+			map[string]any{"is_superuser": true, "username": "m2"}, http.StatusForbidden, "Username updates are restricted to administrators.", nil},
+		{"username 格式錯誤時不檢查 username 的權限", &e.memberA, http.MethodPatch, self,
+			map[string]any{"username": "bad name!"}, http.StatusBadRequest, "", []string{"username"}},
+		{"email 格式錯誤時改由 is_superuser 回 403", &e.memberA, http.MethodPatch, self,
+			map[string]any{"email": "nope", "is_superuser": true}, http.StatusForbidden, denied, nil},
+		{"username 格式錯誤時仍檢查 email 的權限", &e.memberA, http.MethodPatch, self,
+			map[string]any{"username": "bad name!", "email": "m2@example.com"}, http.StatusForbidden, "Email updates are restricted to administrators.", nil},
+		{"is_superuser 403 先於其他欄位的錯誤", &e.memberA, http.MethodPatch, self,
+			map[string]any{"is_superuser": true, "last_name": long}, http.StatusForbidden, denied, nil},
+		{"PUT 缺少 username 時 is_superuser 403 優先", &e.memberA, http.MethodPut, self,
+			map[string]any{"is_superuser": true}, http.StatusForbidden, denied, nil},
+		{"建立：is_superuser 403 先於格式錯誤", &e.adminA, http.MethodPost, v1 + "users/",
+			map[string]any{"username": "bad name!", "is_superuser": true}, http.StatusForbidden, denied, nil},
+		{"格式錯誤與其他欄位錯誤一起回傳", &e.adminA, http.MethodPatch, self,
+			map[string]any{"email": "nope", "first_name": long}, http.StatusBadRequest, "", []string{"email", "first_name"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := want(t, e.do(tc.actor, tc.method, tc.path, tc.body), tc.status)
+			if tc.detail != "" && m["detail"] != tc.detail {
+				t.Errorf("detail = %v, want %q", m["detail"], tc.detail)
+			}
+			if tc.fields != nil {
+				got := slices.Sorted(maps.Keys(m))
+				if !slices.Equal(got, tc.fields) {
+					t.Errorf("fields = %v, want %v", m, tc.fields)
+				}
+			}
+		})
+	}
+	got, err := e.ids.GetUser(t.Context(), e.memberA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Username != "memberA" || got.Email != "" || got.FirstName != "" || got.LastName != "" || got.IsSuperuser {
+		t.Errorf("memberA changed: %+v", got)
+	}
+}
+
 // login 以 gateway 的 login/ 登入，回傳 Cookie header。
 func (e *env) login(u identity.User) string {
 	e.t.Helper()
@@ -636,6 +698,79 @@ func (e *env) await(done <-chan *httptest.ResponseRecorder) *httptest.ResponseRe
 	case <-time.After(10 * time.Second):
 		e.t.Fatal("request did not finish")
 		return nil
+	}
+}
+
+// 交易中以鎖住後的 target 與 actor 重新檢查欄位的權限（checkFields）：預先檢查通過之後、取得鎖之前
+// 發生以下變更時，請求要被拒絕。
+//   - actor 失去組織管理者：不能再修改對方的 email。
+//   - target 被改名：請求中原本與 target 相同的 username 變成修改，自己不能修改帳號。
+func TestUserFieldsRecheckedUnderLock(t *testing.T) {
+	cases := []struct {
+		name   string
+		actor  func(e *env) identity.User
+		sql    []string // 在持有 memberA 的鎖的交易中執行，$1 為 actor 的 id
+		body   map[string]any
+		detail string
+		check  func(t *testing.T, u identity.User)
+	}{
+		{
+			name:  "actor loses admin",
+			actor: func(e *env) identity.User { return e.adminA },
+			sql:   []string{"DELETE FROM role_user_assignments WHERE user_id = $1"},
+			body:  map[string]any{"email": "x@example.com"},
+			check: func(t *testing.T, u identity.User) {
+				if u.Email != "" {
+					t.Errorf("email changed after the actor lost admin: %q", u.Email)
+				}
+			},
+		},
+		{
+			name:   "target renamed",
+			actor:  func(e *env) identity.User { return e.memberA },
+			sql:    []string{"UPDATE users SET username = 'renamed' WHERE id = $1"},
+			body:   map[string]any{"username": "memberA"},
+			detail: "Username updates are restricted to administrators.",
+			check: func(t *testing.T, u identity.User) {
+				if u.Username != "renamed" {
+					t.Errorf("username = %q, want renamed", u.Username)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			ctx := t.Context()
+			actor := tc.actor(e)
+			tx, err := e.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", e.memberA.ID); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range tc.sql {
+				if _, err := tx.Exec(ctx, q, actor.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := e.async(&actor, http.MethodPatch, v1+"users/"+id(e.memberA.ID)+"/", tc.body)
+			e.waitForLockWaiters(1)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			m := want(t, e.await(done), http.StatusForbidden)
+			if tc.detail != "" && m["detail"] != tc.detail {
+				t.Errorf("detail = %v, want %q", m["detail"], tc.detail)
+			}
+			u, err := e.ids.GetUser(ctx, e.memberA.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.check(t, u)
+		})
 	}
 }
 
