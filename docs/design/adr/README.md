@@ -41,3 +41,4 @@
 | [0025](0025-rbac-evaluation-in-sql.md) | RBAC：沿用 django-ansible-base 的角色模型，權限在查詢時以 SQL 計算 | 已採用 |
 | [0026](0026-gateway-identity-endpoints.md) | gateway API 的身分端點：沿用 django-ansible-base 的表示與權限檢查 | 已採用 |
 | [0027](0027-change-user-permission-coverage.md) | 修改使用者：actor 要擁有 target 的每個 permission | 已採用 |
+| [0028](0028-controller-identity-endpoints.md) | controller API 的身分端點：表示與請求的處理依 AWX，權限與 gateway 相同 | 已採用 |

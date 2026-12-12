@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/core"
@@ -16,7 +17,7 @@ import (
 // team 是列表中的團隊、它的共同欄位與所屬組織的摘要。
 type team struct {
 	identity.Team
-	common
+	identityapi.Common
 	org *orgSummary
 }
 
@@ -98,7 +99,7 @@ func (s *Server) listTeams(ctx context.Context, q *query.Query, limit, offset in
 	if err != nil {
 		return nil, err
 	}
-	cs, err := s.withCommon(ctx, len(items), func(i int) (*int64, *int64) {
+	cs, err := s.ops.WithCommon(ctx, len(items), func(i int) (*int64, *int64) {
 		return items[i].CreatedByID, items[i].ModifiedByID
 	})
 	if err != nil {
@@ -108,15 +109,13 @@ func (s *Server) listTeams(ctx context.Context, q *query.Query, limit, offset in
 	for i, t := range items {
 		ids[i] = t.OrganizationID
 	}
-	oq := query.New(identity.OrganizationSchema)
-	oq.And(idIn(ids))
-	orgs, err := s.Users.ListOrganizations(ctx, oq, -1, 0)
+	orgs, err := s.ops.Organizations(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
 	names := make(map[int64]*orgSummary, len(orgs))
-	for _, o := range orgs {
-		names[o.ID] = &orgSummary{ID: o.ID, Name: o.Name}
+	for id, o := range orgs {
+		names[id] = &orgSummary{ID: o.ID, Name: o.Name}
 	}
 	out := make([]team, len(items))
 	for i := range items {
@@ -131,7 +130,7 @@ func renderTeam(c *resource.Context, t team) any {
 		Related: relatedLinks(c, t.CreatedByID, t.ModifiedByID, map[string]string{
 			"organization": c.URL("organizations", t.OrganizationID),
 		}),
-		SummaryFields: teamSummary{ModifiedBy: t.modifiedBy, CreatedBy: t.createdBy, Organization: t.org},
+		SummaryFields: teamSummary{ModifiedBy: t.ModifiedBy, CreatedBy: t.CreatedBy, Organization: t.org},
 		Created:       t.Created, CreatedBy: t.CreatedByID, Modified: t.Modified, ModifiedBy: t.ModifiedByID,
 		Name: t.Name, Organization: t.OrganizationID, Description: t.Description,
 	}

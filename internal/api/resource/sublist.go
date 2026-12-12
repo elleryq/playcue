@@ -190,7 +190,7 @@ func (h *subHandlers[P, T]) create(w http.ResponseWriter, r *http.Request, paren
 		h.api.writeError(w, r, err)
 		return
 	}
-	c := &Context{Request: r, Prefix: h.prefix}
+	c := &Context{Request: r, Prefix: h.prefix, Detail: true}
 	w.Header().Set("Location", c.URL(h.s.Child.Path, h.s.Child.ID(item)))
 	render.JSON(w, http.StatusCreated, h.s.Child.Render(c, item))
 }

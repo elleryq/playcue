@@ -8,6 +8,7 @@ import (
 
 	"github.com/elleryq/playcue/internal/api/controller"
 	"github.com/elleryq/playcue/internal/api/gateway"
+	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -24,7 +25,7 @@ type Options struct {
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
 	// DB 開啟需要交易的寫入（例如同時修改使用者與密碼）。
-	DB     gateway.DB
+	DB     identityapi.DB
 	Logger *slog.Logger
 }
 
@@ -47,7 +48,10 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	}
 
 	mux := http.NewServeMux()
-	c := &controller.Server{Version: o.Version, Node: o.Node, Settings: o.Settings, Logger: o.Logger}
+	c := &controller.Server{
+		Version: o.Version, Node: o.Node, Settings: o.Settings,
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Logger: o.Logger,
+	}
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)
 	}

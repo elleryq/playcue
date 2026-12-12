@@ -48,10 +48,23 @@ func (p *Payload) Has(name string) bool {
 	return ok
 }
 
+// Empty 回傳請求內容是否沒有任何欄位（DRF 的 not request.data）。
+func (p *Payload) Empty() bool { return len(p.raw) == 0 }
+
 // Raw 回傳欄位原始的 JSON，給需要自行解析的欄位使用。
 func (p *Payload) Raw(name string) (json.RawMessage, bool) {
 	v, ok := p.raw[name]
 	return v, ok
+}
+
+// Set 以 v 取代（或加入）欄位的值，例如 AWX 的子端點把父物件的 id 放進請求內容（parent_key）。
+// v 必須可以轉成 JSON。
+func (p *Payload) Set(name string, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic("resource: Payload.Set: " + err.Error())
+	}
+	p.raw[name] = b
 }
 
 // AddError 記錄一個欄位錯誤。
@@ -103,13 +116,19 @@ type StringField struct {
 	MaxLength int
 	// KeepWhitespace 為 true 時不去掉前後的空白（DRF 預設會去掉）。
 	KeepWhitespace bool
+	// NullAsEmpty 為 true 時 null 視為空字串（AWX 的 CharNullField）。
+	NullAsEmpty bool
 }
 
-// String 取出字串欄位。數字會轉成字串（與 DRF 相同），null、布林值、物件與陣列是錯誤。
+// String 取出字串欄位。數字會轉成字串（與 DRF 相同），null（NullAsEmpty 除外）、布林值、
+// 物件與陣列是錯誤。
 func (p *Payload) String(name string, f StringField) (string, bool) {
-	raw, _, ok := p.present(name, f.Required, false)
+	raw, isNull, ok := p.present(name, f.Required, f.NullAsEmpty)
 	if !ok {
 		return "", false
+	}
+	if isNull {
+		raw = json.RawMessage(`""`)
 	}
 	return p.stringValue(name, raw, f)
 }
@@ -201,18 +220,30 @@ func (p *Payload) Int(name string, f IntField) (int64, bool) {
 // BoolField 是布林欄位的規則，對應 DRF 的 BooleanField。
 type BoolField struct {
 	Required bool
+	// NullAsFalse 為 true 時 null、空字串與 "null" 視為 false（AWX 的 BooleanNullField）。
+	NullAsFalse bool
 }
 
 // Bool 取出布林欄位，接受的值與 DRF 的 BooleanField 相同（true、"yes"、"on"、1 等）。
 func (p *Payload) Bool(name string, f BoolField) (bool, bool) {
-	raw, _, ok := p.present(name, f.Required, false)
+	raw, isNull, ok := p.present(name, f.Required, f.NullAsFalse)
 	if !ok {
 		return false, false
+	}
+	if isNull {
+		return false, true
 	}
 	switch v := decode(raw).(type) {
 	case bool:
 		return v, true
 	case string:
+		if f.NullAsFalse {
+			// DRF BooleanField 的 NULL_VALUES（allow_null 時視為 None，AWX 再轉成 false）。
+			switch v {
+			case "", "null", "Null", "NULL":
+				return false, true
+			}
+		}
 		switch v {
 		case "t", "T", "y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON", "1":
 			return true, true

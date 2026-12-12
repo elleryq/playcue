@@ -1,0 +1,208 @@
+package controller
+
+import (
+	"context"
+	"math"
+	"time"
+
+	"github.com/elleryq/playcue/internal/api/identityapi"
+	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/query"
+)
+
+// organization 是列表中的組織與它的共同欄位。
+type organization struct {
+	identity.Organization
+	identityapi.Common
+}
+
+type organizationSummary struct {
+	CreatedBy  *userSummary `json:"created_by,omitempty"`
+	ModifiedBy *userSummary `json:"modified_by,omitempty"`
+}
+
+// organizationJSON 是 AWX OrganizationSerializer 的欄位與順序。
+type organizationJSON struct {
+	ID                 int64               `json:"id"`
+	Type               string              `json:"type"`
+	URL                string              `json:"url"`
+	Related            links               `json:"related"`
+	SummaryFields      organizationSummary `json:"summary_fields"`
+	Created            time.Time           `json:"created"`
+	Modified           time.Time           `json:"modified"`
+	Name               string              `json:"name"`
+	Description        string              `json:"description"`
+	MaxHosts           int32               `json:"max_hosts"`
+	CustomVirtualenv   *string             `json:"custom_virtualenv"`
+	DefaultEnvironment *int64              `json:"default_environment"`
+	OPAQueryPath       *string             `json:"opa_query_path"`
+}
+
+const (
+	maxResourceName = 512
+	msgMaxHosts     = "Cannot change max_hosts."
+)
+
+func organizationFields() []render.Field {
+	return append(commonFields("organization", "Organization", true),
+		field("name", render.FieldInfo{
+			Type: "string", Required: true, Label: "Name", HelpText: "Name of this organization.",
+			MaxLength: new(maxResourceName), Filterable: new(true),
+		}),
+		field("description", render.FieldInfo{
+			Type: "string", Label: "Description", HelpText: "Optional description of this organization.",
+			Filterable: new(true), HasDefault: true, Default: "",
+		}),
+		field("max_hosts", render.FieldInfo{
+			Type: "integer", Label: "Max hosts", HelpText: "Maximum number of hosts allowed to be managed by this organization.",
+			MinValue: new(int64(0)), MaxValue: new(int64(math.MaxInt32)), Filterable: new(true), HasDefault: true, Default: 0,
+		}),
+		field("custom_virtualenv", render.FieldInfo{
+			Type: "string", ReadOnly: true, Label: "Custom virtualenv",
+			HelpText: "Local absolute file path containing a custom Python virtualenv to use", Filterable: new(true),
+		}),
+		field("default_environment", render.FieldInfo{
+			Type: "id", Label: "Default environment", HelpText: "The default execution environment for jobs run by this organization.",
+			Filterable: new(true), HasDefault: true, Default: nil,
+		}),
+		field("opa_query_path", render.FieldInfo{
+			Type: "string", ReadOnly: true, Label: "Opa query path",
+			HelpText: "The query path for the OPA policy to evaluate prior to job execution. " +
+				"The query path should be formatted as package/rule.",
+			Filterable: new(true),
+		}),
+	)
+}
+
+func (s *Server) organizations() *resource.Resource[organization] {
+	return &resource.Resource[organization]{
+		ListName: "Organization List", DetailName: "Organization Detail", Path: "organizations",
+		Schema:   identity.OrganizationSchema,
+		Fields:   organizationFields(),
+		NamedURL: [][]string{{"name"}},
+		List:     s.listOrganizations,
+		Count:    s.Users.CountOrganizations,
+		Visible: func(ctx context.Context) (query.Cond, error) {
+			return s.RBAC.Visible(ctx, currentUser(ctx), rbac.ViewOrganization)
+		},
+		ID:     func(o organization) int64 { return o.ID },
+		Render: renderOrganization,
+		Create: s.createOrganization,
+		Update: s.updateOrganization,
+		Delete: func(ctx context.Context, o organization) error {
+			if err := s.require(ctx, rbac.DeleteOrganization, rbac.TypeOrganization, o.ID); err != nil {
+				return err
+			}
+			return s.Users.DeleteOrganization(ctx, o.ID)
+		},
+		CanCreate: func(ctx context.Context) (bool, error) {
+			return s.RBAC.HasGlobal(ctx, currentUser(ctx), rbac.AddOrganization)
+		},
+		CanUpdate: func(ctx context.Context, o organization) (bool, error) {
+			return s.RBAC.Has(ctx, currentUser(ctx), rbac.ChangeOrganization, &rbac.Object{Type: rbac.TypeOrganization, ID: o.ID})
+		},
+	}
+}
+
+func (s *Server) listOrganizations(ctx context.Context, q *query.Query, limit, offset int) ([]organization, error) {
+	items, err := s.Users.ListOrganizations(ctx, q, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	cs, err := s.ops.WithCommon(ctx, len(items), func(i int) (*int64, *int64) {
+		return items[i].CreatedByID, items[i].ModifiedByID
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]organization, len(items))
+	for i := range items {
+		out[i] = organization{items[i], cs[i]}
+	}
+	return out, nil
+}
+
+func renderOrganization(c *resource.Context, o organization) any {
+	rel := related(c, "organizations", resource.NamedURL([]string{o.Name}), o.CreatedByID, o.ModifiedByID)
+	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams")...)
+	return organizationJSON{
+		ID: o.ID, Type: "organization", URL: c.URL("organizations", o.ID),
+		Related:       rel,
+		SummaryFields: organizationSummary{CreatedBy: o.CreatedBy, ModifiedBy: o.ModifiedBy},
+		Created:       o.Created, Modified: o.Modified,
+		Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts,
+	}
+}
+
+// organizationInput 從請求內容取出組織的欄位。沒有出現的欄位在 PATCH 時保留 o 原本的值；建立與
+// PUT 時，有預設值的欄位（description、max_hosts）與 AWX 相同設為預設值（AWX 的 BaseSerializer
+// 把模型的預設值傳給欄位）。欄位本身沒有錯時，再依 AWX OrganizationSerializer.validate 檢查
+// 只有 superuser 能修改的 max_hosts（非欄位錯誤）。
+func organizationInput(ctx context.Context, p *resource.Payload, o *identity.Organization, creating bool) error {
+	useDefault := func(name string) bool { return !p.Partial && !p.Has(name) }
+	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: maxResourceName, NullAsEmpty: true}); ok {
+		o.Name = v
+	}
+	if v, ok := p.String("description", resource.StringField{AllowBlank: true, NullAsEmpty: true}); ok {
+		o.Description = v
+	} else if useDefault("description") {
+		o.Description = ""
+	}
+	cur := o.MaxHosts
+	maxHosts, hasMaxHosts := p.Int("max_hosts", resource.IntField{Min: new(int64(0)), Max: new(int64(math.MaxInt32))})
+	if !hasMaxHosts && useDefault("max_hosts") {
+		maxHosts, hasMaxHosts = 0, true
+	}
+	if hasMaxHosts {
+		o.MaxHosts = int32(maxHosts)
+	}
+	// 目前沒有 execution environment：null 可以接受，任何 id 都不存在。
+	if id, ok := p.Ref("default_environment", resource.RefField{AllowNull: true}); ok && id != nil {
+		p.RefNotFound("default_environment", *id)
+	}
+	if err := p.Err(); err != nil {
+		return err
+	}
+	// AWX 比較的是請求的值與物件目前的值；建立時物件不存在（None），送出任何值都算修改。
+	if hasMaxHosts && (creating || o.MaxHosts != cur) && !currentUser(ctx).IsSuperuser {
+		p.AddNonFieldError(msgMaxHosts)
+	}
+	return p.Err()
+}
+
+func (s *Server) createOrganization(ctx context.Context, p *resource.Payload) (organization, error) {
+	// 權限在欄位驗證之前檢查（DRF 的 check_permissions）。
+	ok, err := s.RBAC.HasGlobal(ctx, currentUser(ctx), rbac.AddOrganization)
+	if err != nil {
+		return organization{}, err
+	}
+	if !ok {
+		return organization{}, resource.ErrPermissionDenied
+	}
+	var o identity.Organization
+	if err := organizationInput(ctx, p, &o, true); err != nil {
+		return organization{}, err
+	}
+	created, err := s.Users.CreateOrganization(ctx, actorID(ctx), o)
+	if err != nil {
+		return organization{}, err
+	}
+	return reload(ctx, s.organizations(), created.ID)
+}
+
+func (s *Server) updateOrganization(ctx context.Context, cur organization, p *resource.Payload) (organization, error) {
+	if err := s.require(ctx, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID); err != nil {
+		return organization{}, err
+	}
+	o := cur.Organization
+	if err := organizationInput(ctx, p, &o, false); err != nil {
+		return organization{}, err
+	}
+	if _, err := s.Users.UpdateOrganization(ctx, actorID(ctx), o); err != nil {
+		return organization{}, err
+	}
+	return reload(ctx, s.organizations(), cur.ID)
+}
