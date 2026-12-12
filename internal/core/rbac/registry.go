@@ -154,18 +154,18 @@ func ManagedRoles() []ManagedRole {
 	return []ManagedRole{
 		{PlatformAuditor, "Has view permissions to all objects", "", sorted(auditor)},
 		{
-			"Organization Admin", "Has all permissions to a single organization and all objects inside of it",
+			OrganizationAdmin, "Has all permissions to a single organization and all objects inside of it",
 			TypeOrganization, orgAdmin,
 		},
 		{
-			"Organization Member", "Has member permission to a single organization",
+			OrganizationMember, "Has member permission to a single organization",
 			TypeOrganization, sorted([]string{ViewOrganization, MemberOrganization, ViewTeam}),
 		},
 		{
-			"Team Admin", "Can manage a single team and inherits all role assignments to the team",
+			TeamAdmin, "Can manage a single team and inherits all role assignments to the team",
 			TypeTeam, sorted(teamAdmin),
 		},
-		{"Team Member", "Inherits all role assignments to a single team", TypeTeam, sorted([]string{ViewTeam, MemberTeam})},
+		{TeamMember, "Inherits all role assignments to a single team", TypeTeam, sorted([]string{ViewTeam, MemberTeam})},
 	}
 }
 

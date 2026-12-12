@@ -50,6 +50,8 @@ type Context struct {
 	// Prefix 是請求所在的 API 前綴，例如 /api/v2/ 或 /api/controller/v2/。
 	// 物件的 url 與請求使用相同的前綴。
 	Prefix string
+	// Detail 表示這是詳細頁或建立、修改的回應（AWX 只在這些回應的 related 加上 named_url）。
+	Detail bool
 }
 
 // URL 回傳物件的 URL，例如 c.URL("organizations", 1) 為 /api/v2/organizations/1/。
@@ -79,6 +81,14 @@ type PermissionError struct {
 }
 
 func (e *PermissionError) Error() string { return "permission denied: " + e.Detail }
+
+// BadRequestError 是 DRF 的 ParseError：回應 400 與 {"detail": Detail}，例如 AWX 在權限檢查時
+// 遇到無法解析的關聯欄位（Bad data found in related field organization.）。
+type BadRequestError struct {
+	Detail string
+}
+
+func (e *BadRequestError) Error() string { return "bad request: " + e.Detail }
 
 // ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。
 type ValidationError struct {
@@ -123,6 +133,9 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		endpoint.WriteActorGone(w, r)
 	case errors.Is(err, ErrPermissionDenied):
 		render.Forbidden(w, "")
+	case isBadRequest(err):
+		be, _ := errors.AsType[*BadRequestError](err)
+		render.BadRequest(w, be.Detail)
 	case isPermission(err):
 		pe, _ := errors.AsType[*PermissionError](err)
 		if pe.Detail != "" || pe.Fields == nil {
@@ -141,6 +154,11 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 		render.ServerError(w, r, a.Logger, err)
 	}
+}
+
+func isBadRequest(err error) bool {
+	_, ok := errors.AsType[*BadRequestError](err)
+	return ok
 }
 
 func isPermission(err error) bool {

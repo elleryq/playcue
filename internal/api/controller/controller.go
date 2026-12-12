@@ -1,10 +1,17 @@
 package controller
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
+	"github.com/elleryq/playcue/internal/api/identityapi"
+	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/settings"
 )
 
@@ -16,16 +23,77 @@ type Server struct {
 	Version  string          // Playcue 的版本
 	Node     string          // 這個行程的節點名稱
 	Settings *settings.Store // 執行期設定
+	DB       identityapi.DB
+	Users    *identity.Service
+	RBAC     *rbac.Service
+	Sessions *auth.Sessions
 	Logger   *slog.Logger
+
+	api *resource.API
+	ops *identityapi.Service
 }
 
 // Register 把 controller API 掛到 mux 的 prefix 之下，prefix 以 / 結尾。
 // 兩個前綴以同一個函式各掛一次（見 ADR 0015）。
 func (s *Server) Register(mux *http.ServeMux, prefix string) {
+	if s.api == nil {
+		s.api = resource.ControllerAPI(s.Logger)
+		s.ops = &identityapi.Service{DB: s.DB, Users: s.Users, RBAC: s.RBAC, Sessions: s.Sessions}
+	}
 	endpoint.Register(mux, prefix+"ping/{$}", endpoint.Endpoint{
 		Name:        "Ping",
 		Description: "Return basic information about this instance. No authentication is required.",
 		Handlers:    map[string]http.HandlerFunc{http.MethodGet: s.ping},
 		Anonymous:   true,
+	})
+	s.registerRoot(mux, prefix)
+
+	orgs, teams, users := s.organizations(), s.teams(), s.users()
+	resource.Register(mux, s.api, prefix, orgs)
+	resource.Register(mux, s.api, prefix, teams)
+	resource.Register(mux, s.api, prefix, users)
+	s.registerMe(mux, prefix, users)
+
+	// 成員子端點目前只有 GET；associate／disassociate 見 #69（ADR 0028）。
+	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, user]{
+		Name: "Organization Users List", Parent: orgs, Child: users, Path: "users",
+		Filter: func(o organization) query.Cond { return rbac.DirectUsers(orgObject(o), rbac.OrganizationMember) },
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, user]{
+		Name: "Organization Admins List", Parent: orgs, Child: users, Path: "admins",
+		Filter: func(o organization) query.Cond { return rbac.DirectUsers(orgObject(o), rbac.OrganizationAdmin) },
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, team]{
+		Name: "Organization Teams List", Parent: orgs, Child: teams, Path: "teams",
+		Filter: func(o organization) query.Cond { return identity.TeamSchema.Eq("organization", o.ID) },
+		Create: s.createOrganizationTeam,
+		CanCreate: func(ctx context.Context, o organization) (bool, error) {
+			return s.canManageTeam(ctx, rbac.AddTeam, orgObject(o))
+		},
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[team, user]{
+		Name: "Team Users List", Parent: teams, Child: users, Path: "users",
+		Filter: func(t team) query.Cond {
+			return rbac.DirectUsers(rbac.Object{Type: rbac.TypeTeam, ID: t.ID}, rbac.TeamMember)
+		},
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[user, organization]{
+		Name: "User Organizations List", Parent: users, Child: orgs, Path: "organizations",
+		Filter: func(u user) query.Cond {
+			return rbac.DirectObjects(u.ID, rbac.TypeOrganization, rbac.OrganizationMember)
+		},
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[user, organization]{
+		Name: "User Admin Of Organizations List", Parent: users, Child: orgs, Path: "admin_of_organizations",
+		Filter: func(u user) query.Cond {
+			return rbac.DirectObjects(u.ID, rbac.TypeOrganization, rbac.OrganizationAdmin)
+		},
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[user, team]{
+		Name: "User Teams List", Parent: users, Child: teams, Path: "teams",
+		Filter: func(u user) query.Cond {
+			return rbac.DirectObjects(u.ID, rbac.TypeTeam, rbac.TeamMember, rbac.TeamAdmin)
+		},
 	})
 }

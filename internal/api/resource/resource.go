@@ -47,7 +47,7 @@ type Resource[T any] struct {
 	Delete func(ctx context.Context, item T) error
 
 	// CanCreate 與 CanUpdate 決定 OPTIONS 是否列出 POST（列表）與 PUT（詳細頁）的
-	// actions，只在 API.SimpleMetadata 時使用（DRF 的 SimpleMetadata 依權限決定）；
+	// actions（DRF 的 SimpleMetadata 與 AWX 的 determine_actions 都依權限決定）；
 	// nil 表示有權限。實際的權限檢查在 Create／Update 中。
 	CanCreate func(ctx context.Context) (bool, error)
 	CanUpdate func(ctx context.Context, item T) (bool, error)
@@ -105,8 +105,8 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 	endpoint.Register(mux, prefix+res.Path+"/{key}/{$}", detailEndpoint)
 }
 
-// actions 回傳 OPTIONS 的 actions。AWX 的格式一定有 GET，canWrite 為 true 時加上寫入的方法；
-// SimpleMetadata 只有寫入的方法，而且 allowed 回傳 true 時才列出。
+// actions 回傳 OPTIONS 的 actions。AWX 的格式一定有 GET，SimpleMetadata 只有寫入的方法；
+// 寫入的方法在 canWrite 為 true 且 allowed 回傳 true 時才列出。
 func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
 	allowed func(*http.Request) (bool, error),
 ) func(*http.Request) (any, error) {
@@ -126,9 +126,17 @@ func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
 		}
 	}
 	fields := render.FieldMap(res.Fields)
-	return func(*http.Request) (any, error) {
+	return func(r *http.Request) (any, error) {
 		a := render.Actions{read: fields}
-		if canWrite {
+		if !canWrite {
+			return a, nil
+		}
+		// AWX 的 determine_actions：通過權限檢查時才列出寫入的方法。
+		ok, err := allowed(r)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			a[write] = fields
 		}
 		return a, nil
@@ -167,6 +175,11 @@ type handlers[T any] struct {
 
 func (h *handlers[T]) context(r *http.Request) *Context {
 	return &Context{Request: r, Prefix: h.prefix}
+}
+
+// detailContext 是詳細頁與建立的回應使用的 Context（AWX 只在這些回應輸出 related.named_url）。
+func (h *handlers[T]) detailContext(r *http.Request) *Context {
+	return &Context{Request: r, Prefix: h.prefix, Detail: true}
 }
 
 // list 處理列表的 GET。
@@ -324,7 +337,7 @@ func (h *handlers[T]) retrieve(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	render.JSON(w, http.StatusOK, h.res.Render(h.context(r), item))
+	render.JSON(w, http.StatusOK, h.res.Render(h.detailContext(r), item))
 }
 
 func (h *handlers[T]) create(w http.ResponseWriter, r *http.Request) {
@@ -337,7 +350,7 @@ func (h *handlers[T]) create(w http.ResponseWriter, r *http.Request) {
 		h.api.writeError(w, r, err)
 		return
 	}
-	c := h.context(r)
+	c := h.detailContext(r)
 	// 與 DRF 的 CreateModelMixin 相同，Location 是物件的 url。
 	w.Header().Set("Location", c.URL(h.res.Path, h.res.ID(item)))
 	render.JSON(w, http.StatusCreated, h.res.Render(c, item))
@@ -357,7 +370,7 @@ func (h *handlers[T]) update(w http.ResponseWriter, r *http.Request) {
 		h.api.writeError(w, r, err)
 		return
 	}
-	render.JSON(w, http.StatusOK, h.res.Render(h.context(r), item))
+	render.JSON(w, http.StatusOK, h.res.Render(h.detailContext(r), item))
 }
 
 func (h *handlers[T]) destroy(w http.ResponseWriter, r *http.Request) {

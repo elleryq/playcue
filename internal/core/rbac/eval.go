@@ -295,6 +295,15 @@ func (s *Service) PlatformAuditors(ctx context.Context, userIDs []int64) (map[in
 	return out, nil
 }
 
+// CanManageTeams 回傳設定是否允許使用者建立、修改、刪除團隊：MANAGE_ORGANIZATION_AUTH 為 false 時
+// 只有 superuser（AWX 的 TeamAccess）。對個別組織或團隊的 permission 由呼叫端另外檢查。
+func (s *Service) CanManageTeams(ctx context.Context, u identity.User) (bool, error) {
+	if u.IsSuperuser {
+		return true, nil
+	}
+	return s.setting(ctx, "MANAGE_ORGANIZATION_AUTH")
+}
+
 // CanAddUser 回傳使用者能不能建立使用者（同 DAB 的 AnsibleBaseUserPermissions）：superuser，
 // 或 MANAGE_ORGANIZATION_AUTH 為 true 且是任一組織的管理者（有 change_organization）。
 func (s *Service) CanAddUser(ctx context.Context, u identity.User) (bool, error) {

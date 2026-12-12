@@ -5,11 +5,9 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"slices"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
+	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
@@ -22,14 +20,9 @@ import (
 // Prefix 是 gateway API 的前綴。
 const Prefix = "/api/gateway/v1/"
 
-// DB 是開啟交易的連線（*pgxpool.Pool）。
-type DB interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-}
-
 // Server 提供 gateway API 的 handler。
 type Server struct {
-	DB       DB
+	DB       identityapi.DB
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
@@ -37,11 +30,13 @@ type Server struct {
 	Logger   *slog.Logger
 
 	api *resource.API
+	ops *identityapi.Service
 }
 
 // Register 把 gateway API 掛到 mux。login/、logout/ 由 api 套件與 /api/login/ 共用處理。
 func (s *Server) Register(mux *http.ServeMux) {
 	s.api = resource.GatewayAPI(s.Logger)
+	s.ops = &identityapi.Service{DB: s.DB, Users: s.Users, RBAC: s.RBAC, Sessions: s.Sessions}
 	orgs, teams, users := s.organizations(), s.teams(), s.users()
 	resource.Register(mux, s.api, Prefix, orgs)
 	resource.Register(mux, s.api, Prefix, teams)
@@ -56,89 +51,13 @@ func (s *Server) Register(mux *http.ServeMux) {
 }
 
 // currentUser 回傳發出請求的使用者。endpoint 已經確認請求通過驗證。
-func currentUser(ctx context.Context) identity.User {
-	if id := auth.FromContext(ctx).Identity; id != nil {
-		return id.User
-	}
-	return identity.User{}
-}
+func currentUser(ctx context.Context) identity.User { return identityapi.CurrentUser(ctx) }
 
 // actorID 回傳寫入 created_by／modified_by 的使用者 id。
-func actorID(ctx context.Context) *int64 {
-	u := currentUser(ctx)
-	if u.ID == 0 {
-		return nil
-	}
-	return &u.ID
-}
+func actorID(ctx context.Context) *int64 { return identityapi.ActorID(ctx) }
 
 // userSummary 是 django-ansible-base 的 user_summary_fields。
-type userSummary struct {
-	ID        int64  `json:"id"`
-	Username  string `json:"username"`
-	FirstName string `json:"first_name"`
-	LastName  string `json:"last_name"`
-}
-
-// common 是 CommonModelSerializer 的共同欄位與 summary_fields 需要的使用者摘要。
-type common struct {
-	createdBy, modifiedBy *userSummary
-}
-
-// summaries 查詢 ids 中的使用者摘要。
-func (s *Server) summaries(ctx context.Context, ids []int64) (map[int64]*userSummary, error) {
-	out := map[int64]*userSummary{}
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	if len(ids) == 0 {
-		return out, nil
-	}
-	q := query.New(identity.UserSchema)
-	q.And(idIn(ids))
-	users, err := s.Users.ListUsers(ctx, q, -1, 0)
-	if err != nil {
-		return nil, err
-	}
-	for _, u := range users {
-		out[u.ID] = &userSummary{ID: u.ID, Username: u.Username, FirstName: u.FirstName, LastName: u.LastName}
-	}
-	return out, nil
-}
-
-// withCommon 為一頁的物件查詢 created_by、modified_by 的摘要。
-func (s *Server) withCommon(ctx context.Context, n int, by func(i int) (created, modified *int64)) ([]common, error) {
-	var ids []int64
-	for i := range n {
-		c, m := by(i)
-		for _, p := range []*int64{c, m} {
-			if p != nil {
-				ids = append(ids, *p)
-			}
-		}
-	}
-	sum, err := s.summaries(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]common, n)
-	for i := range n {
-		c, m := by(i)
-		if c != nil {
-			out[i].createdBy = sum[*c]
-		}
-		if m != nil {
-			out[i].modifiedBy = sum[*m]
-		}
-	}
-	return out, nil
-}
-
-// idIn 是 id 在 ids 之中的條件。
-func idIn(ids []int64) query.Cond {
-	return query.SQL(func(arg func(any) string, t string) string {
-		return t + ".id = ANY (" + arg(ids) + "::bigint[])"
-	})
-}
+type userSummary = identityapi.UserSummary
 
 // userURL 回傳使用者的 url；id 為 nil 時回傳空字串。
 func userURL(c *resource.Context, id *int64) string {

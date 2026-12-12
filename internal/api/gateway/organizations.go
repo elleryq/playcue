@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -14,7 +15,7 @@ import (
 // organization 是列表中的組織與它的共同欄位。
 type organization struct {
 	identity.Organization
-	common
+	identityapi.Common
 }
 
 type organizationSummary struct {
@@ -62,7 +63,7 @@ func (s *Server) organizations() *resource.Resource[organization] {
 			if err != nil {
 				return nil, err
 			}
-			cs, err := s.withCommon(ctx, len(items), func(i int) (*int64, *int64) {
+			cs, err := s.ops.WithCommon(ctx, len(items), func(i int) (*int64, *int64) {
 				return items[i].CreatedByID, items[i].ModifiedByID
 			})
 			if err != nil {
@@ -103,7 +104,7 @@ func renderOrganization(c *resource.Context, o organization) any {
 		Related: relatedLinks(c, o.CreatedByID, o.ModifiedByID, map[string]string{
 			"teams": c.URL("organizations", o.ID, "teams"),
 		}),
-		SummaryFields: organizationSummary{ModifiedBy: o.modifiedBy, CreatedBy: o.createdBy},
+		SummaryFields: organizationSummary{ModifiedBy: o.ModifiedBy, CreatedBy: o.CreatedBy},
 		Created:       o.Created, CreatedBy: o.CreatedByID, Modified: o.Modified, ModifiedBy: o.ModifiedByID,
 		Name: o.Name, Description: o.Description,
 	}

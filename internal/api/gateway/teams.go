@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/core"
@@ -16,7 +17,7 @@ import (
 // team 是列表中的團隊、它的共同欄位與所屬組織的摘要。
 type team struct {
 	identity.Team
-	common
+	identityapi.Common
 	org *orgSummary
 }
 
@@ -78,16 +79,26 @@ func (s *Server) teams() *resource.Resource[team] {
 		Create: s.createTeam,
 		Update: s.updateTeam,
 		Delete: func(ctx context.Context, t team) error {
+			if err := s.requireManageTeams(ctx); err != nil {
+				return err
+			}
 			if err := s.require(ctx, rbac.DeleteTeam, rbac.TypeTeam, t.ID); err != nil {
 				return err
 			}
 			return s.Users.DeleteTeam(ctx, t.ID)
 		},
-		// 同 AnsibleBaseObjectPermissions.abstract_create_permission：在任一個組織上有 add_team。
+		// 同 AnsibleBaseObjectPermissions.abstract_create_permission：在任一個組織上有 add_team，
+		// 另外加上 MANAGE_ORGANIZATION_AUTH（見 requireManageTeams）。
 		CanCreate: func(ctx context.Context) (bool, error) {
+			if ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx)); err != nil || !ok {
+				return false, err
+			}
 			return s.RBAC.HasAnywhere(ctx, currentUser(ctx), rbac.AddTeam)
 		},
 		CanUpdate: func(ctx context.Context, t team) (bool, error) {
+			if ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx)); err != nil || !ok {
+				return false, err
+			}
 			return s.RBAC.Has(ctx, currentUser(ctx), rbac.ChangeTeam, &rbac.Object{Type: rbac.TypeTeam, ID: t.ID})
 		},
 	}
@@ -98,7 +109,7 @@ func (s *Server) listTeams(ctx context.Context, q *query.Query, limit, offset in
 	if err != nil {
 		return nil, err
 	}
-	cs, err := s.withCommon(ctx, len(items), func(i int) (*int64, *int64) {
+	cs, err := s.ops.WithCommon(ctx, len(items), func(i int) (*int64, *int64) {
 		return items[i].CreatedByID, items[i].ModifiedByID
 	})
 	if err != nil {
@@ -108,15 +119,13 @@ func (s *Server) listTeams(ctx context.Context, q *query.Query, limit, offset in
 	for i, t := range items {
 		ids[i] = t.OrganizationID
 	}
-	oq := query.New(identity.OrganizationSchema)
-	oq.And(idIn(ids))
-	orgs, err := s.Users.ListOrganizations(ctx, oq, -1, 0)
+	orgs, err := s.ops.Organizations(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
 	names := make(map[int64]*orgSummary, len(orgs))
-	for _, o := range orgs {
-		names[o.ID] = &orgSummary{ID: o.ID, Name: o.Name}
+	for id, o := range orgs {
+		names[id] = &orgSummary{ID: o.ID, Name: o.Name}
 	}
 	out := make([]team, len(items))
 	for i := range items {
@@ -131,7 +140,7 @@ func renderTeam(c *resource.Context, t team) any {
 		Related: relatedLinks(c, t.CreatedByID, t.ModifiedByID, map[string]string{
 			"organization": c.URL("organizations", t.OrganizationID),
 		}),
-		SummaryFields: teamSummary{ModifiedBy: t.modifiedBy, CreatedBy: t.createdBy, Organization: t.org},
+		SummaryFields: teamSummary{ModifiedBy: t.ModifiedBy, CreatedBy: t.CreatedBy, Organization: t.org},
 		Created:       t.Created, CreatedBy: t.CreatedByID, Modified: t.Modified, ModifiedBy: t.ModifiedByID,
 		Name: t.Name, Organization: t.OrganizationID, Description: t.Description,
 	}
@@ -159,6 +168,20 @@ func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity
 	return p.Err()
 }
 
+// requireManageTeams 在 MANAGE_ORGANIZATION_AUTH 為 false 且不是 superuser 時回傳 403。
+// django-ansible-base 只在使用者的寫入檢查這個設定，AWX 也用於團隊；兩套 API 的權限要一致，所以
+// 這裡也檢查（ADR 0028）。在欄位驗證之前檢查，與使用者的建立相同。
+func (s *Server) requireManageTeams(ctx context.Context) error {
+	ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return resource.ErrPermissionDenied
+	}
+	return nil
+}
+
 // requireAddTeam 檢查使用者能在組織中建立團隊（django-ansible-base 的 check_related_permissions：
 // 父物件的欄位需要 add_team），沒有時回 403 與欄位的訊息。
 func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
@@ -173,6 +196,9 @@ func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
 }
 
 func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, error) {
+	if err := s.requireManageTeams(ctx); err != nil {
+		return team{}, err
+	}
 	var t identity.Team
 	if err := s.teamInput(ctx, p, &t); err != nil {
 		return team{}, err
@@ -188,6 +214,9 @@ func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, err
 }
 
 func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) (team, error) {
+	if err := s.requireManageTeams(ctx); err != nil {
+		return team{}, err
+	}
 	if err := s.require(ctx, rbac.ChangeTeam, rbac.TypeTeam, cur.ID); err != nil {
 		return team{}, err
 	}
