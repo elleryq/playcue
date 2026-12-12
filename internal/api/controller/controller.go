@@ -54,16 +54,11 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	resource.Register(mux, s.api, prefix, users)
 	s.registerMe(mux, prefix, users)
 
-	// 成員子端點目前只有 GET；associate／disassociate 見 #69（ADR 0028）。
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }
-	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, user]{
-		Name: "Organization Users List", Parent: orgs, Child: users, Path: "users",
-		Filter: func(o organization) query.Cond { return rbac.DirectUsers(orgObject(o), rbac.OrganizationMember) },
-	})
-	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, user]{
-		Name: "Organization Admins List", Parent: orgs, Child: users, Path: "admins",
-		Filter: func(o organization) query.Cond { return rbac.DirectUsers(orgObject(o), rbac.OrganizationAdmin) },
-	})
+	resource.RegisterSubList(mux, s.api, prefix,
+		memberList(s, "Organization Users List", orgs, users, "users", rbac.OrganizationMember, orgObject))
+	resource.RegisterSubList(mux, s.api, prefix,
+		memberList(s, "Organization Admins List", orgs, users, "admins", rbac.OrganizationAdmin, orgObject))
 	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, team]{
 		Name: "Organization Teams List", Parent: orgs, Child: teams, Path: "teams",
 		Filter: func(o organization) query.Cond { return identity.TeamSchema.Eq("organization", o.ID) },
@@ -72,12 +67,9 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 			return s.canManageTeam(ctx, rbac.AddTeam, orgObject(o))
 		},
 	})
-	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[team, user]{
-		Name: "Team Users List", Parent: teams, Child: users, Path: "users",
-		Filter: func(t team) query.Cond {
-			return rbac.DirectUsers(rbac.Object{Type: rbac.TypeTeam, ID: t.ID}, rbac.TeamMember)
-		},
-	})
+	resource.RegisterSubList(mux, s.api, prefix,
+		memberList(s, "Team Users List", teams, users, "users", rbac.TeamMember,
+			func(t team) rbac.Object { return rbac.Object{Type: rbac.TypeTeam, ID: t.ID} }))
 	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[user, organization]{
 		Name: "User Organizations List", Parent: users, Child: orgs, Path: "organizations",
 		Filter: func(u user) query.Cond {

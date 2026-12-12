@@ -248,27 +248,35 @@ func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User
 		return true, nil
 	}
 	return s.exists(ctx, func(arg argFunc) string {
-		// holds 是 actor 在 e 的物件上擁有 need.permission 的條件：全域指派、在物件本身，
-		// 或在物件的父物件上。
-		var holds strings.Builder
-		holds.WriteString("a.content_type IS NULL OR (a.content_type = e.content_type AND a.object_id = e.object_id)")
-		for _, name := range typeOrder {
-			if t := types[name]; t.parent != "" {
-				holds.WriteString(" OR (e.content_type = " + quote(t.name) + " AND a.content_type = " + quote(t.parent) +
-					" AND a.object_id = (SELECT x." + t.parentColumn + " FROM " + t.table + " x WHERE x.id = e.object_id))")
-			}
-		}
-		// need 是 e 要求 actor 擁有的 permission：角色中的每個 permission，加上 change_<type>。
-		// 全域指派的 content_type 為 NULL，由外層的條件拒絕。
-		return "SELECT 1 WHERE EXISTS (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")" +
-			" AND NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, target.ID) + ") e" +
-			" CROSS JOIN LATERAL (SELECT tp.permission FROM role_definition_permissions tp" +
-			" WHERE tp.role_definition_id = e.role_definition_id" +
-			" UNION SELECT 'change_' || e.content_type) need" +
-			" WHERE e.content_type IS NULL OR NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, actor.ID) + ") a" +
-			" JOIN role_definition_permissions ap ON ap.role_definition_id = a.role_definition_id" +
-			" AND ap.permission = need.permission WHERE " + holds.String() + "))"
+		return coversUserSQL(arg, actor.ID, target.ID) + " AND EXISTS (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")"
 	})
+}
+
+// holdsSQL 回傳 actor 在一個物件上擁有 need.permission 的條件：有一個有效指派的角色包含它，且指派是
+// 全域的、在物件本身，或在物件的父物件上。contentType 與 objectID 是物件的 SQL 運算式。
+func holdsSQL(arg argFunc, actorID int64, contentType, objectID string) string {
+	var on strings.Builder
+	on.WriteString("a.content_type IS NULL OR (a.content_type = " + contentType + " AND a.object_id = " + objectID + ")")
+	for _, name := range typeOrder {
+		if t := types[name]; t.parent != "" {
+			on.WriteString(" OR (" + contentType + " = " + quote(t.name) + " AND a.content_type = " + quote(t.parent) +
+				" AND a.object_id = (SELECT x." + t.parentColumn + " FROM " + t.table + " x WHERE x.id = " + objectID + "))")
+		}
+	}
+	return "EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, actorID) + ") a" +
+		" JOIN role_definition_permissions ap ON ap.role_definition_id = a.role_definition_id" +
+		" AND ap.permission = need.permission WHERE " + on.String() + ")"
+}
+
+// coversUserSQL 是「actor 的權限涵蓋 target 所有的權限」（ADR 0027 第 6 條）時有一列的查詢。
+func coversUserSQL(arg argFunc, actorID, targetID int64) string {
+	// need 是 e 要求 actor 擁有的 permission：角色中的每個 permission，加上 change_<type>。
+	// 全域指派的 content_type 為 NULL，由外層的條件拒絕。
+	return "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, targetID) + ") e" +
+		" CROSS JOIN LATERAL (SELECT tp.permission FROM role_definition_permissions tp" +
+		" WHERE tp.role_definition_id = e.role_definition_id" +
+		" UNION SELECT 'change_' || e.content_type) need" +
+		" WHERE e.content_type IS NULL OR NOT " + holdsSQL(arg, actorID, "e.content_type", "e.object_id") + ")"
 }
 
 // PlatformAuditors 回傳 userIDs 中有 Platform Auditor（內建的全域角色）指派的使用者，
