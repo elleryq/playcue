@@ -47,8 +47,9 @@ type UpdateCheck func(ctx context.Context, rb *rbac.Service, actor, target ident
 
 // Grant 是使用者在物件上的角色：controller API 的成員子端點對應到內建角色的指派（ADR 0029）。
 type Grant struct {
-	Role     rbac.RoleDefinition
-	ObjectID int64
+	Role rbac.RoleDefinition
+	// ObjectID 是角色適用的資源類型的物件；全域角色為 nil。
+	ObjectID *int64
 }
 
 // CreateUser 建立 c 描述的使用者，回傳建立的使用者。grants 在同一個交易中指派給新的使用者，
@@ -88,7 +89,7 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 			}
 		}
 		for _, g := range grants {
-			if _, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, created.ID, &g.ObjectID); err != nil {
+			if _, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, created.ID, g.ObjectID); err != nil {
 				return err
 			}
 		}
@@ -98,15 +99,17 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 }
 
 // SetGrant 指派（on 為 true）或撤銷使用者 targetID 的角色；已經是要求的狀態時不做任何事。
+// 指派時回傳新的或既有的指派。
 //
 // 與 UpdateUser 相同，在交易中依 id 的順序鎖住 target 與 actor 後，以最新的內容呼叫 check 再寫入：
 // 同時指派給同一個使用者的請求依序檢查，插入指派時外鍵的 KEY SHARE 也不會與修改使用者互相等待
 // （ADR 0029）。rb 必須已經 PinSettings。
 //
 // 使用者不存在時回傳 core.ErrNotFound；物件不存在時是 rbac.AssignUser 的 object_id 欄位錯誤。
-func (s *Service) SetGrant(ctx context.Context, rb *rbac.Service, targetID int64, g Grant, on bool, check UpdateCheck) error {
+func (s *Service) SetGrant(ctx context.Context, rb *rbac.Service, targetID int64, g Grant, on bool, check UpdateCheck) (rbac.UserAssignment, error) {
 	actor := CurrentUser(ctx)
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	var out rbac.UserAssignment
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		target, actor, err := lockUsers(ctx, s.Users.WithTx(tx), targetID, actor)
 		if err != nil {
 			return err
@@ -116,15 +119,16 @@ func (s *Service) SetGrant(ctx context.Context, rb *rbac.Service, targetID int64
 			return err
 		}
 		if on {
-			_, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, target.ID, &g.ObjectID)
+			out, err = txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, target.ID, g.ObjectID)
 			return err
 		}
-		err = txRB.UnassignUser(ctx, g.Role.ID, target.ID, &g.ObjectID)
+		err = txRB.UnassignUser(ctx, g.Role.ID, target.ID, g.ObjectID)
 		if errors.Is(err, core.ErrNotFound) {
 			return nil
 		}
 		return err
 	})
+	return out, err
 }
 
 // UpdateUser 對 id 為 targetID 的使用者套用 c。

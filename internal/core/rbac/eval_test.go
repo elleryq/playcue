@@ -522,3 +522,76 @@ func TestPinnedSettingsCoverAllReads(t *testing.T) {
 		}
 	}
 }
+
+func TestVisibleAssignments(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	users := func(u identity.User) []string {
+		t.Helper()
+		c, err := w.rbac.VisibleAssignments(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := query.New(rbac.UserAssignmentSchema)
+		if c != nil {
+			q.And(c)
+		}
+		items, err := w.rbac.ListUserAssignments(ctx, q, -1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[int64]string{}
+		for _, x := range []identity.User{w.auditor, w.adminA, w.memberA, w.inA1, w.adminA2, w.inB1, w.adminB} {
+			names[x.ID] = x.Username
+		}
+		out := make([]string, len(items))
+		for i, a := range items {
+			out[i] = names[a.UserID]
+		}
+		return out
+	}
+	all := []string{"auditor", "adminA", "memberA", "inA1", "adminA2", "inB1", "adminB"}
+	for _, c := range []struct {
+		u    identity.User
+		want []string
+	}{
+		{w.super, all},
+		{w.auditor, all}, // 有全域指派，也看得到全域指派
+		{w.adminA, []string{"adminA", "memberA", "inA1", "adminA2"}},
+		{w.memberA, []string{"adminA", "memberA", "inA1", "adminA2"}}, // Organization Member 有 view_team
+		{w.inA1, []string{"inA1"}},
+		{w.inB1, []string{"adminA", "memberA", "inB1"}}, // 團隊 B1 在 A 上有 view_organization
+		{w.outsider, []string{}},
+	} {
+		if got := users(c.u); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s sees %v, want %v", c.u.Username, got, c.want)
+		}
+	}
+}
+
+func TestSlugs(t *testing.T) {
+	if got := rbac.PermissionSlugs([]string{rbac.AddTeam, rbac.ViewTeam, rbac.ViewOrganization, rbac.ChangeOrganization}); !reflect.DeepEqual(got,
+		[]string{"shared.change_organization", "shared.view_organization", "shared.add_team", "shared.view_team"}) {
+		t.Errorf("PermissionSlugs = %v", got)
+	}
+	for _, ct := range rbac.ContentTypes() {
+		if got, ok := rbac.ParseContentTypeSlug(rbac.ContentTypeSlug(ct)); !ok || got != ct {
+			t.Errorf("content type %s -> %s, %v", ct, got, ok)
+		}
+		for _, p := range rbac.Permissions(ct) {
+			if got, ok := rbac.ParsePermissionSlug(rbac.PermissionSlug(p)); !ok || got != p {
+				t.Errorf("permission %s -> %s, %v", p, got, ok)
+			}
+		}
+	}
+	for _, s := range []string{"", "team", "awx.team", "shared.", "shared.host", "shared.team.x"} {
+		if _, ok := rbac.ParseContentTypeSlug(s); ok {
+			t.Errorf("content type slug %q accepted", s)
+		}
+	}
+	for _, s := range []string{"", "view_team", "awx.view_team", "shared.view_host", "shared.fly_team"} {
+		if _, ok := rbac.ParsePermissionSlug(s); ok {
+			t.Errorf("permission slug %q accepted", s)
+		}
+	}
+}

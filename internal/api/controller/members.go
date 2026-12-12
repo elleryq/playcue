@@ -48,7 +48,7 @@ func (s *Server) grant(ctx context.Context, role string, objectID int64) (identi
 		// 內建角色由 migration 建立，找不到不是請求的問題：不保留 core.ErrNotFound，避免回 404。
 		return identityapi.Grant{}, fmt.Errorf("managed role %s: %v", role, err) //nolint:errorlint // 見上
 	}
-	return identityapi.Grant{Role: rd, ObjectID: objectID}, nil
+	return identityapi.Grant{Role: rd, ObjectID: &objectID}, nil
 }
 
 // setMember 指派（on 為 true）或撤銷使用者的角色。已經是要求的狀態時也成功，同 AWX。
@@ -61,13 +61,13 @@ func (s *Server) setMember(ctx context.Context, role string, objectID int64, u u
 	if err != nil {
 		return err
 	}
-	err = s.ops.SetGrant(ctx, rb, u.ID, g, on, func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
+	_, err = s.ops.SetGrant(ctx, rb, u.ID, g, on, func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error {
 		var ok bool
 		var err error
 		if on {
-			ok, err = rb.CanAssignUser(ctx, actor, target, g.Role, &g.ObjectID)
+			ok, err = rb.CanAssignUser(ctx, actor, target, g.Role, g.ObjectID)
 		} else {
-			ok, err = rb.CanManageAssignment(ctx, actor, g.Role, &g.ObjectID)
+			ok, err = rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
 		}
 		return allowed(ok, err)
 	})
@@ -117,7 +117,7 @@ func canCreateMember(ctx context.Context, rb *rbac.Service, actor identity.User,
 	if ok, err := rb.CanAddUser(ctx, actor); err != nil || !ok {
 		return false, err
 	}
-	return rb.CanManageAssignment(ctx, actor, g.Role, &g.ObjectID)
+	return rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
 }
 
 // parentGone 把指派的 object_id 錯誤轉成 404：物件就是路徑中的父物件，在讀取之後被刪除。

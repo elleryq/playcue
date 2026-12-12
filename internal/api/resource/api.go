@@ -90,6 +90,14 @@ type BadRequestError struct {
 
 func (e *BadRequestError) Error() string { return "bad request: " + e.Detail }
 
+// MessagesError 是 DRF 在 serializer 的驗證以外以字串的 ValidationError 回應的 400：內容是只有訊息的
+// 陣列，例如 ["Role is managed by the system"]。
+type MessagesError struct {
+	Messages []string
+}
+
+func (e *MessagesError) Error() string { return "bad request: " + strings.Join(e.Messages, "; ") }
+
 // ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。
 type ValidationError struct {
 	Fields   map[string][]string
@@ -120,12 +128,15 @@ func NonFieldError(msg string) *ValidationError {
 // 資源可以直接回傳 core 的錯誤。
 func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	ve, isValidation := errors.AsType[*ValidationError](err)
+	me, isMessages := errors.AsType[*MessagesError](err)
 	cve, isCoreValidation := errors.AsType[*core.ValidationError](err)
 	switch {
 	case isValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
 	case isCoreValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, cve.Fields, cve.NonField)
+	case isMessages:
+		render.JSON(w, http.StatusBadRequest, me.Messages)
 	case errors.Is(err, ErrNotFound), errors.Is(err, core.ErrNotFound):
 		render.ObjectNotFound(w, r)
 	case errors.Is(err, core.ErrUnknownActor):

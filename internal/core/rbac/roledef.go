@@ -110,20 +110,33 @@ func (s *Service) CreateRoleDefinition(ctx context.Context, actor *int64, rd Rol
 // 否則修改角色就能繞過 AssignTeam 的檢查；DAB 沒有這項檢查（ADR 0025）。
 // 不存在時回傳 core.ErrNotFound；內建角色回傳 ErrManagedRole。
 func (s *Service) UpdateRoleDefinition(ctx context.Context, actor *int64, rd RoleDefinition) (RoleDefinition, error) {
+	return s.ModifyRoleDefinition(ctx, actor, rd.ID, func(cur *RoleDefinition) error {
+		cur.Name, cur.Description, cur.Permissions = rd.Name, rd.Description, rd.Permissions
+		return nil
+	})
+}
+
+// ModifyRoleDefinition 同 UpdateRoleDefinition，但以 change 修改鎖住後讀到的內容：只修改部分欄位時，
+// 不會以舊的內容蓋掉同時進行的修改。change 回傳錯誤時不寫入，原樣回傳。
+func (s *Service) ModifyRoleDefinition(ctx context.Context, actor *int64, id int64, change func(rd *RoleDefinition) error) (RoleDefinition, error) {
 	var out RoleDefinition
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		// 鎖住角色，與 AssignTeam 互斥。
-		if _, err := q.LockRoleDefinition(ctx, rd.ID); err != nil {
+		if _, err := q.LockRoleDefinition(ctx, id); err != nil {
 			return notFound(err)
 		}
-		cur, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, rd.ID)
+		cur, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, id)
 		if err != nil {
 			return err
 		}
 		if cur.Managed {
 			return ErrManagedRole
 		}
-		rd.ContentType = cur.ContentType
+		rd := cur
+		if err := change(&rd); err != nil {
+			return err
+		}
+		rd.ID, rd.ContentType = cur.ID, cur.ContentType
 		perms, err := validateRoleDefinition(&rd)
 		if err != nil {
 			return err
