@@ -598,9 +598,11 @@ func TestSubLists(t *testing.T) {
 		}
 	}
 
-	// 父物件看不到時 404；成員子端點目前不能寫入（#69）。
+	// 父物件看不到時 404；使用者的組織與團隊列表唯讀，同 AWX。
 	want(t, e.Do(&e.MemberA, http.MethodGet, v2+"organizations/"+id(e.OrgB.ID)+"/users/", nil), http.StatusNotFound)
-	want(t, e.Do(&e.Super, http.MethodPost, org+"users/", map[string]any{"id": e.Outsider.ID}), http.StatusMethodNotAllowed)
+	for _, p := range []string{"organizations/", "admin_of_organizations/", "teams/"} {
+		want(t, e.Do(&e.Super, http.MethodPost, v2+"users/"+id(e.MemberA.ID)+"/"+p, map[string]any{"id": e.OrgB.ID}), http.StatusMethodNotAllowed)
+	}
 }
 
 func TestOptions(t *testing.T) {
@@ -635,7 +637,10 @@ func TestOptions(t *testing.T) {
 		{e.AdminA, org + "teams/", []string{"GET", "POST"}},
 		{e.MemberA, org + "teams/", []string{"GET"}},
 		{e.Auditor, org + "teams/", []string{"GET"}},
-		{e.AdminA, org + "users/", []string{"GET"}},
+		{e.Super, org + "users/", []string{"GET", "POST"}},
+		{e.AdminA, org + "users/", []string{"GET", "POST"}},
+		{e.AdminA, org + "admins/", []string{"GET", "POST"}},
+		{e.MemberA, org + "users/", []string{"GET"}},
 	} {
 		if got := methods(c.u, c.path); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s %s actions = %v, want %v", c.u.Username, c.path, got, c.want)

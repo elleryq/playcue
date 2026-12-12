@@ -45,13 +45,20 @@ type CreateCheck func(ctx context.Context, rb *rbac.Service, actor identity.User
 // UpdateCheck 在交易中以鎖住後的 actor 與 target 重新檢查修改或刪除的權限；rb 是交易中的 rbac。
 type UpdateCheck func(ctx context.Context, rb *rbac.Service, actor, target identity.User) error
 
-// CreateUser 建立 c 描述的使用者，回傳建立的使用者。
+// Grant 是使用者在物件上的角色：controller API 的成員子端點對應到內建角色的指派（ADR 0029）。
+type Grant struct {
+	Role     rbac.RoleDefinition
+	ObjectID int64
+}
+
+// CreateUser 建立 c 描述的使用者，回傳建立的使用者。grants 在同一個交易中指派給新的使用者，
+// 指派的權限也由 check 檢查。
 //
 // 呼叫端先以驗證當下的 actor 檢查（沒有權限時不必計算密碼雜湊）。這裡在交易外計算雜湊，再於
 // 交易中以 FOR SHARE 鎖住 actor、以最新的內容呼叫 check 後寫入：擋住 actor 在這段期間被取消
 // superuser 後仍建立 superuser。FOR SHARE 與寫入 created_by 時外鍵的 KEY SHARE 相容。
 // rb 必須已經 PinSettings。
-func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChanges, check CreateCheck) (identity.User, error) {
+func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChanges, check CreateCheck, grants ...Grant) (identity.User, error) {
 	actor := CurrentUser(ctx)
 	hash, err := s.Users.HashPassword(ctx, deref(c.Password))
 	if err != nil {
@@ -76,11 +83,48 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 			return err
 		}
 		if c.IsAuditor != nil && *c.IsAuditor {
-			return txRB.SetPlatformAuditor(ctx, ActorID(ctx), created.ID, true)
+			if err := txRB.SetPlatformAuditor(ctx, ActorID(ctx), created.ID, true); err != nil {
+				return err
+			}
+		}
+		for _, g := range grants {
+			if _, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, created.ID, &g.ObjectID); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
 	return created, err
+}
+
+// SetGrant 指派（on 為 true）或撤銷使用者 targetID 的角色；已經是要求的狀態時不做任何事。
+//
+// 與 UpdateUser 相同，在交易中依 id 的順序鎖住 target 與 actor 後，以最新的內容呼叫 check 再寫入：
+// 同時指派給同一個使用者的請求依序檢查，插入指派時外鍵的 KEY SHARE 也不會與修改使用者互相等待
+// （ADR 0029）。rb 必須已經 PinSettings。
+//
+// 使用者不存在時回傳 core.ErrNotFound；物件不存在時是 rbac.AssignUser 的 object_id 欄位錯誤。
+func (s *Service) SetGrant(ctx context.Context, rb *rbac.Service, targetID int64, g Grant, on bool, check UpdateCheck) error {
+	actor := CurrentUser(ctx)
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		target, actor, err := lockUsers(ctx, s.Users.WithTx(tx), targetID, actor)
+		if err != nil {
+			return err
+		}
+		txRB := rb.WithTx(tx)
+		if err := check(ctx, txRB, actor, target); err != nil {
+			return err
+		}
+		if on {
+			_, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, target.ID, &g.ObjectID)
+			return err
+		}
+		err = txRB.UnassignUser(ctx, g.Role.ID, target.ID, &g.ObjectID)
+		if errors.Is(err, core.ErrNotFound) {
+			return nil
+		}
+		return err
+	})
 }
 
 // UpdateUser 對 id 為 targetID 的使用者套用 c。
@@ -91,11 +135,12 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 // 同一個交易中刪除使用者其他的 session（ADR 0026）。rb 必須已經 PinSettings：權限計算的設定在
 // 交易外讀好，交易中不再向連線池要連線。
 //
-// 鎖只擋住對 target 與 actor 這兩列的修改與新增指派給他們的角色。以下的變更不會被擋下，
+// 鎖擋住對 target 與 actor 這兩列的修改、新增指派給他們的角色，以及以 SetGrant 撤銷他們的
+// 角色。以下的變更不會被擋下，
 // 在檢查與寫入之間發生時以檢查時的權限為準（時間窗很小，ADR 0027 的後果另外列出團隊的指派）：
-//   - target 所屬團隊的角色指派（role_team_assignments）。
+//   - target 或 actor 所屬團隊的角色指派（role_team_assignments）。
 //   - 以 UpdateRoleDefinition 替 target 或 actor 持有的角色修改 permission。
-//   - actor 自己的指派被撤銷。
+//   - 刪除 target 或 actor 有角色的組織、團隊（trigger 刪除指派），或把團隊移到其他組織。
 //   - 權限計算的設定（MANAGE_ORGANIZATION_AUTH 等）被修改：以交易前讀到的值為準，
 //     等鎖的時間沒有上限，時間窗可能比其他項目長。
 func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int64, c UserChanges, check UpdateCheck) error {

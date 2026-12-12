@@ -42,3 +42,4 @@
 | [0026](0026-gateway-identity-endpoints.md) | gateway API 的身分端點：沿用 django-ansible-base 的表示與權限檢查 | 已採用 |
 | [0027](0027-change-user-permission-coverage.md) | 修改使用者：actor 要擁有 target 的每個 permission | 已採用 |
 | [0028](0028-controller-identity-endpoints.md) | controller API 的身分端點：表示與請求的處理依 AWX，權限與 gateway 相同 | 已採用 |
+| [0029](0029-role-assignment-permission.md) | 指派角色：指派者要擁有角色的每個 permission，組織成員另外檢查對象使用者 | 已採用 |

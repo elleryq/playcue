@@ -493,6 +493,7 @@ func TestPinnedSettingsCoverAllReads(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	rb := pinned.WithTx(tx)
+	member := w.role(rbac.OrganizationMember)
 	checks := map[string]func() error{
 		"CanChangeUser": func() error { _, err := rb.CanChangeUser(ctx, w.adminA, w.memberA); return err },
 		"CanAdministerUser": func() error {
@@ -501,6 +502,14 @@ func TestPinnedSettingsCoverAllReads(t *testing.T) {
 		},
 		"CanManageTeams": func() error {
 			_, err := rb.CanManageTeams(ctx, w.adminA)
+			return err
+		},
+		"CanManageAssignment": func() error {
+			_, err := rb.CanManageAssignment(ctx, w.adminA, member, &w.a.ID)
+			return err
+		},
+		"CanAssignUser": func() error {
+			_, err := rb.CanAssignUser(ctx, w.adminA, w.memberA, member, &w.a.ID)
 			return err
 		},
 		"CanAddUser":   func() error { _, err := rb.CanAddUser(ctx, w.adminA); return err },
