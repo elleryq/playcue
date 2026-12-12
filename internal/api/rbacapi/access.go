@@ -125,7 +125,7 @@ func (s *Server) registerAccess(mux *http.ServeMux, prefix string, k *kind) {
 		Resource: func(r *http.Request) (*resource.Resource[accessActor], error) { return s.accessList(r, k) },
 	})
 	resource.RegisterListView(mux, s.API, prefix, path+"/{type}/{id}/{actor}/{$}", &resource.ListView[assignment]{
-		Name: k.title + " Access Assignment List", Schema: k.schema,
+		Name: k.title + " Access Assignment List", Schema: k.grantSchema,
 		Resource: func(r *http.Request) (*resource.Resource[assignment], error) { return s.accessAssignments(r, k) },
 	})
 }
@@ -245,8 +245,9 @@ func (s *Server) accessAssignments(r *http.Request, k *kind) (*resource.Resource
 	}
 	res := s.assignments(k)
 	res.Create, res.Delete = nil, nil
+	res.Schema = k.grantSchema
 	res.Visible = func(context.Context) (query.Cond, error) {
-		return query.And(k.grants(a), k.schema.Eq(k.field, actor)), nil
+		return query.And(k.grants(a), k.grantSchema.Eq(k.field, actor)), nil
 	}
 	if k.field != "user" {
 		return res, nil

@@ -42,7 +42,7 @@ DAB 的做法有幾個地方需要決定：
   - 使用者：`id`、`url`、`related`、`username`、`is_superuser`、`first_name`、`last_name`、`object_role_assignments`。
   - 團隊：`id`、`url`、`related`、`name`、`organization`、`object_role_assignments`。
   - superuser 一律列出；沒有指派時 `object_role_assignments` 是空的。
-- **篩選與排序只能用列表中輸出的欄位**，其他欄位回 400。DAB 沒有這個限制。
+- **篩選與排序只能用列表中輸出的欄位**，其他欄位回 400。個別對象的指派列表也一樣，而且不能走到關聯的使用者、團隊與角色（例如 `user__email`、`role_definition__name`），只能比對 id。DAB 沒有這些限制。
 - **`type`** 依序判斷，同 DAB：`global`（全域指派）、`team`（團隊上的指派）、`direct`（物件上的指派）、`indirect`（其他）。與 DAB 不同的是，`direct` 只用於這個物件本身的指派；同類型的其他物件上的指派是 `indirect`。
 - **個別對象的指派**使用 `role_user_assignments/`、`role_team_assignments/` 的表示，使用者另外有 `intermediary_roles`：指派在團隊上時，是這個團隊授予權限的角色。
   - 同 DAB，不套用指派的可見範圍。列表已經列出這些指派的角色，這裡說明它們從哪裡來，因此會看到平常看不到的團隊或組織的名稱。
@@ -70,6 +70,6 @@ DAB 的做法有幾個地方需要決定：
 ## 後果
 
 - 看得到物件的人可以知道所有能存取它的人，包括 superuser、Platform Auditor 與經由其他組織的團隊取得權限的人，也會看到那些團隊的名稱。不希望一般成員看到時，要另外決定並新增 ADR。
-- 個別使用者的指派列表可以用 `user__email` 等跨關聯的欄位篩選，與 `role_user_assignments/` 的問題相同，由 #73 一起處理。
+- 這兩個端點不能用來猜出看不到的使用者的 email；`role_user_assignments/` 等既有的端點由 #73 處理。
 - 新增 RBAC 資源時，兩個存取端點自動支援，不需要另外修改。
 - `associate/` 的格式依 DAB 推論，以 collection 的整合測試（#26）確認，有差異時再調整。

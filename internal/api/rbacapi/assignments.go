@@ -111,6 +111,7 @@ type kind struct {
 
 	// 以下給 role_user_access、role_team_access 使用（access.go）。
 	accessSchema *query.Schema
+	grantSchema  *query.Schema // 個別對象的指派可以篩選的欄位
 	accessFields []render.Field
 	listAccess   func(ctx context.Context, q *query.Query, limit, offset int) ([]accessActor, error)
 	countAccess  func(ctx context.Context, q *query.Query) (int64, error)
@@ -152,7 +153,7 @@ func (s *Server) userKind() *kind {
 			j.Related.User, j.SummaryFields.User = c.URL("users", a.targetID), a.target
 			return userAssignmentJSON{assignmentJSON: j, User: a.targetID}
 		},
-		accessSchema: rbac.AccessUserSchema, accessFields: userAccessFields(),
+		accessSchema: rbac.AccessUserSchema, grantSchema: rbac.AccessUserAssignmentSchema, accessFields: userAccessFields(),
 		listAccess: s.listUserAccess, countAccess: s.Ops.RBAC.CountAccessUsers,
 		actors: rbac.Access.Users, grants: rbac.Access.UserAssignments,
 	}
@@ -195,7 +196,7 @@ func (s *Server) teamKind() *kind {
 			j.Related.Team, j.SummaryFields.Team = c.URL("teams", a.targetID), a.target
 			return teamAssignmentJSON{assignmentJSON: j, Team: a.targetID}
 		},
-		accessSchema: rbac.AccessTeamSchema, accessFields: teamAccessFields(),
+		accessSchema: rbac.AccessTeamSchema, grantSchema: rbac.AccessTeamAssignmentSchema, accessFields: teamAccessFields(),
 		listAccess: s.listTeamAccess, countAccess: s.Ops.RBAC.CountAccessTeams,
 		actors: rbac.Access.Teams, grants: rbac.Access.TeamAssignments,
 	}

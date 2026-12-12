@@ -128,7 +128,16 @@ func TestAccessLists(t *testing.T) {
 			if m["count"] != 0.0 {
 				t.Errorf("memberA change = %v", m)
 			}
-			e.do(e.MemberA, http.MethodGet, details+"?user_ansible_id=x", nil, http.StatusBadRequest)
+			for _, q := range []string{
+				"user_ansible_id=x", "user__email__startswith=a", "or__user__last_login__isnull=true", "created_by__email=a",
+				"role_definition__created_by__email=a", "order_by=user__email",
+			} {
+				e.do(e.MemberA, http.MethodGet, details+"?"+q, nil, http.StatusBadRequest)
+			}
+			q := "?order_by=-created&content_type=shared.team&role_definition=" + id(e.role(rbac.TeamMember)) + "&user=" + id(inTB.ID)
+			if m := e.do(e.MemberA, http.MethodGet, details+q, nil, http.StatusOK); m["count"] != 1.0 {
+				t.Errorf("filtered details = %v", m)
+			}
 		})
 	}
 }

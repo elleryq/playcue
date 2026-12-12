@@ -41,24 +41,32 @@ const (
 	teamAssignmentColumns = "{t}.id, {t}.role_definition_id, {t}.team_id, {t}.content_type, {t}.object_id, {t}.created, {t}.created_by_id"
 )
 
-// ListUserAssignments 回傳符合查詢（以 UserAssignmentSchema 組成）的一頁指派。
+// ListUserAssignments 回傳符合查詢（以 UserAssignmentSchema 或 AccessUserAssignmentSchema 組成）的一頁指派。
 func (s *Service) ListUserAssignments(ctx context.Context, q *query.Query, limit, offset int) ([]UserAssignment, error) {
-	return list[UserAssignment](ctx, s.conn, UserAssignmentSchema, q, userAssignmentColumns, limit, offset)
+	return list[UserAssignment](ctx, s.conn, either(q, AccessUserAssignmentSchema, UserAssignmentSchema), q, userAssignmentColumns, limit, offset)
 }
 
 // CountUserAssignments 回傳符合查詢的指派數。
 func (s *Service) CountUserAssignments(ctx context.Context, q *query.Query) (int64, error) {
-	return count(ctx, s.conn, UserAssignmentSchema, q)
+	return count(ctx, s.conn, either(q, AccessUserAssignmentSchema, UserAssignmentSchema), q)
 }
 
-// ListTeamAssignments 回傳符合查詢（以 TeamAssignmentSchema 組成）的一頁指派。
+// ListTeamAssignments 回傳符合查詢（以 TeamAssignmentSchema 或 AccessTeamAssignmentSchema 組成）的一頁指派。
 func (s *Service) ListTeamAssignments(ctx context.Context, q *query.Query, limit, offset int) ([]TeamAssignment, error) {
-	return list[TeamAssignment](ctx, s.conn, TeamAssignmentSchema, q, teamAssignmentColumns, limit, offset)
+	return list[TeamAssignment](ctx, s.conn, either(q, AccessTeamAssignmentSchema, TeamAssignmentSchema), q, teamAssignmentColumns, limit, offset)
 }
 
 // CountTeamAssignments 回傳符合查詢的指派數。
 func (s *Service) CountTeamAssignments(ctx context.Context, q *query.Query) (int64, error) {
-	return count(ctx, s.conn, TeamAssignmentSchema, q)
+	return count(ctx, s.conn, either(q, AccessTeamAssignmentSchema, TeamAssignmentSchema), q)
+}
+
+// either 在 q 以 alt 組成時回傳 alt，否則回傳 schema：兩者是同一個資料表、可以篩選的欄位不同。
+func either(q *query.Query, alt, schema *query.Schema) *query.Schema {
+	if q.Schema() == alt {
+		return alt
+	}
+	return schema
 }
 
 // AssignUser 把角色指派給使用者：objectID 是角色適用的資源類型的物件 id，全域角色為 nil。

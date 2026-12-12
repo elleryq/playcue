@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/render"
@@ -109,8 +108,9 @@ func (h *subHandlers[P, T]) instances(ctx context.Context, p *Payload, parent P,
 	for _, it := range items {
 		byID[h.s.Child.ID(it)] = it
 	}
-	out := make([]T, 0, len(ids))
-	for i, id := range ids {
+	out := make([]T, 0, len(items))
+	seen := make(map[int64]bool, len(items))
+	for _, id := range ids {
 		it, found := byID[id]
 		switch {
 		case !found && on:
@@ -118,7 +118,8 @@ func (h *subHandlers[P, T]) instances(ctx context.Context, p *Payload, parent P,
 			return nil, p.Err()
 		case !found:
 			return nil, FieldError("instances", fmt.Sprintf(`Invalid pk "%d" - object does not exist or is not associated with parent object.`, id))
-		case !slices.Contains(ids[:i], id):
+		case !seen[id]:
+			seen[id] = true
 			out = append(out, it)
 		}
 	}

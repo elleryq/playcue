@@ -3,6 +3,7 @@ package rbac
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/elleryq/playcue/internal/query"
 )
@@ -33,6 +34,29 @@ var (
 		Order:  []string{"name", "id"},
 	}
 )
+
+// AccessUserAssignmentSchema 與 AccessTeamAssignmentSchema 是授予權限的指派的列表可以篩選的欄位。指派的
+// 對象同樣可能是請求者看不到的，所以沒有走到使用者、團隊與角色的關聯（例如 user__email），只能比對 id。
+var (
+	AccessUserAssignmentSchema = accessAssignmentSchema("RoleUserAssignment", "role_user_assignments", "user")
+	AccessTeamAssignmentSchema = accessAssignmentSchema("RoleTeamAssignment", "role_team_assignments", "team")
+)
+
+func accessAssignmentSchema(model, table, actor string) *query.Schema {
+	return &query.Schema{
+		Model: model, Type: strings.ToLower(model), Table: table + " {t}",
+		Fields: []query.Field{
+			{Name: "id", Column: "{t}.id", Type: query.Int},
+			{Name: "role_definition", Column: "{t}.role_definition_id", Type: query.Int},
+			{Name: actor, Column: "{t}." + actor + "_id", Type: query.Int},
+			contentTypeField(),
+			{Name: "object_id", Column: "{t}.object_id", Type: query.Int},
+			{Name: "created", Column: "{t}.created", Type: query.Time},
+			{Name: "created_by", Column: "{t}.created_by_id", Type: query.Int},
+		},
+		Order: []string{"id"},
+	}
+}
 
 // AccessUser 是能存取物件的使用者。
 type AccessUser struct {
@@ -140,11 +164,12 @@ func (a Access) Teams() query.Cond {
 	return query.SQL(func(arg func(any) string, t string) string { return t + ".id IN (" + a.teams(arg) + ")" })
 }
 
-// UserAssignments 是授予權限的使用者指派的條件，加在 UserAssignmentSchema 的查詢上；superuser 沒有
-// 對應的指派。
+// UserAssignments 是授予權限的使用者指派的條件，加在 UserAssignmentSchema 或
+// AccessUserAssignmentSchema 的查詢上；superuser 沒有對應的指派。
 func (a Access) UserAssignments() query.Cond { return query.SQL(a.userGrants) }
 
-// TeamAssignments 是授予權限的團隊指派的條件，加在 TeamAssignmentSchema 的查詢上。
+// TeamAssignments 是授予權限的團隊指派的條件，加在 TeamAssignmentSchema 或
+// AccessTeamAssignmentSchema 的查詢上。
 func (a Access) TeamAssignments() query.Cond { return query.SQL(a.grants) }
 
 // 指派授予權限的方式（DAB 的 object_role_assignments.type）。
