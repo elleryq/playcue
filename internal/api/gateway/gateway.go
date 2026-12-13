@@ -27,6 +27,7 @@ type Server struct {
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
+	Tokens   *auth.Tokens
 	Settings *settings.Store
 	Logger   *slog.Logger
 
@@ -37,7 +38,7 @@ type Server struct {
 // Register 把 gateway API 掛到 mux。login/、logout/ 由 api 套件與 /api/login/ 共用處理。
 func (s *Server) Register(mux *http.ServeMux) {
 	s.api = resource.GatewayAPI(s.Logger)
-	s.ops = &identityapi.Service{DB: s.DB, Users: s.Users, RBAC: s.RBAC, Sessions: s.Sessions}
+	s.ops = &identityapi.Service{DB: s.DB, Users: s.Users, RBAC: s.RBAC, Sessions: s.Sessions, Tokens: s.Tokens}
 	orgs, teams, users := s.organizations(), s.teams(), s.users()
 	resource.Register(mux, s.api, Prefix, orgs)
 	resource.Register(mux, s.api, Prefix, teams)
@@ -48,6 +49,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	})
 	s.registerMembers(mux, orgs, teams, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops}).Register(mux, Prefix)
+	s.registerTokens(mux, users)
 	s.registerMe(mux, users)
 	s.registerSession(mux)
 	s.registerRoot(mux)

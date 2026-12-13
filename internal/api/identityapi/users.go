@@ -76,6 +76,9 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		txRB := rb.WithTx(tx)
 		if err := check(ctx, txRB, actor); err != nil {
 			return err
@@ -146,6 +149,9 @@ func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []i
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		for _, id := range targetIDs {
 			target, err := ids.GetUser(ctx, id)
 			if errors.Is(err, core.ErrNotFound) {
@@ -184,7 +190,8 @@ func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []i
 // 呼叫端先以讀取到的內容檢查權限（沒有權限時不必計算密碼雜湊）。這裡在交易外計算雜湊（argon2
 // 不在等待 semaphore 時占住連線與資料列的鎖），再於交易中鎖住使用者、以最新的內容呼叫 check
 // 後寫入，避免檢查與寫入之間被修改（例如被升為 superuser 或取得新的角色，ADR 0027）。修改密碼時，
-// 同一個交易中刪除使用者其他的 session（ADR 0026）。rb 必須已經 PinSettings：權限計算的設定在
+// 同一個交易中刪除使用者其他的 session（ADR 0026）；修改別人的密碼時也撤銷他所有的 token
+// （ADR 0032）。rb 必須已經 PinSettings：權限計算的設定在
 // 交易外讀好，交易中不再向連線池要連線。
 //
 // 鎖擋住對 target 與 actor 這兩列的修改、新增指派給他們的角色，以及以 SetGrant 撤銷他們的
@@ -210,6 +217,9 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		txRB := rb.WithTx(tx)
 		if err := check(ctx, txRB, actor, target); err != nil {
 			return err
@@ -228,7 +238,14 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err := ids.SetPasswordHash(ctx, ActorID(ctx), target.ID, hash); err != nil {
 			return err
 		}
-		return logoutOtherSessions(ctx, s.Sessions.WithTx(tx), target.ID)
+		if err := logoutOtherSessions(ctx, s.Sessions.WithTx(tx), target.ID); err != nil {
+			return err
+		}
+		if target.ID == actor.ID {
+			return nil // 自己定期換密碼時，CI 等使用的 token 不受影響
+		}
+		_, err = s.Tokens.WithTx(tx).DeleteUser(ctx, target.ID)
+		return err
 	})
 }
 
@@ -240,6 +257,9 @@ func (s *Service) DeleteUser(ctx context.Context, rb *rbac.Service, targetID int
 		ids := s.Users.WithTx(tx)
 		target, actor, err := lockUsers(ctx, ids, targetID, actor)
 		if err != nil {
+			return err
+		}
+		if err := recheck(ctx, tx); err != nil {
 			return err
 		}
 		txRB := rb.WithTx(tx)

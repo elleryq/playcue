@@ -24,6 +24,7 @@ type Options struct {
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
+	Tokens   *auth.Tokens
 	// DB 開啟需要交易的寫入（例如同時修改使用者與密碼）。
 	DB     identityapi.DB
 	Logger *slog.Logger
@@ -38,6 +39,7 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	chain := auth.Chain{
 		// 先看 Authorization header，再看 session cookie（ADR 0024）。
 		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger},
+		&auth.TokenAuth{Tokens: o.Tokens, Users: o.Users, Logger: o.Logger},
 		&auth.SessionAuth{
 			Sessions: o.Sessions, Users: o.Users, Settings: o.Settings, CSRF: csrf,
 			// 查詢剩餘時間不延長 session（ADR 0026）。
@@ -50,13 +52,13 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	c := &controller.Server{
 		Version: o.Version, Node: o.Node, Settings: o.Settings,
-		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Logger: o.Logger,
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Logger: o.Logger,
 	}
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)
 	}
 	g := &gateway.Server{
-		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Settings: o.Settings, Logger: o.Logger,
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Settings: o.Settings, Logger: o.Logger,
 	}
 	g.Register(mux)
 	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, logger: o.Logger}

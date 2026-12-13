@@ -28,6 +28,7 @@ type Server struct {
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
+	Tokens   *auth.Tokens
 	Logger   *slog.Logger
 
 	api *resource.API
@@ -39,7 +40,7 @@ type Server struct {
 func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	if s.api == nil {
 		s.api = resource.ControllerAPI(s.Logger)
-		s.ops = &identityapi.Service{DB: s.DB, Users: s.Users, RBAC: s.RBAC, Sessions: s.Sessions}
+		s.ops = &identityapi.Service{DB: s.DB, Users: s.Users, RBAC: s.RBAC, Sessions: s.Sessions, Tokens: s.Tokens}
 	}
 	endpoint.Register(mux, prefix+"ping/{$}", endpoint.Endpoint{
 		Name:        "Ping",
@@ -54,6 +55,7 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	resource.Register(mux, s.api, prefix, teams)
 	resource.Register(mux, s.api, prefix, users)
 	s.registerMe(mux, prefix, users)
+	s.registerTokens(mux, prefix, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }

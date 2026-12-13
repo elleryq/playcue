@@ -24,14 +24,19 @@ SELECT id FROM users WHERE id = ANY (@ids::bigint[]) ORDER BY id FOR UPDATE;
 SELECT id FROM users WHERE id = @id FOR SHARE;
 
 -- name: SetUserPassword :execrows
-UPDATE users SET password = @password, modified = now(), modified_by_id = @actor_id WHERE id = @id;
+UPDATE users SET password = @password, password_version = password_version + 1, modified = now(), modified_by_id = @actor_id
+WHERE id = @id;
 
 -- name: RehashUserPassword :execrows
 -- 只在密碼沒有被同時修改時寫回（ADR 0023），不更新 modified。
 UPDATE users SET password = @new_password WHERE id = @id AND password = @old_password;
 
 -- name: GetUserPassword :one
-SELECT id, password FROM users WHERE username = @username;
+-- password_version 與雜湊在同一個查詢中讀出：驗證通過的密碼就是這個版本。
+SELECT id, password, password_version FROM users WHERE username = @username;
+
+-- name: GetUserPasswordVersion :one
+SELECT password_version FROM users WHERE id = @id;
 
 -- name: UpdateUserLastLogin :execrows
 UPDATE users SET last_login = now() WHERE id = @id;

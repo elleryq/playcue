@@ -41,7 +41,7 @@ func RegisterListView[T any](mux *http.ServeMux, a *API, prefix, pattern string,
 			if err != nil {
 				return nil, err
 			}
-			if actions := res.actions(a, http.MethodGet, http.MethodPost, false, nil); actions != nil {
+			if actions := res.actions(a, res.Fields, http.MethodGet, http.MethodPost, false, nil); actions != nil {
 				return actions(r)
 			}
 			return nil, nil

@@ -53,7 +53,7 @@ func registerAssociation[P, T any](mux *http.ServeMux, a *API, prefix string, s 
 				if err != nil {
 					return nil, err
 				}
-				return fields.actions(a, http.MethodGet, http.MethodPost, true, func(r *http.Request) (bool, error) {
+				return fields.actions(a, fields.Fields, http.MethodGet, http.MethodPost, true, func(r *http.Request) (bool, error) {
 					return s.Association.Allowed(r.Context(), parent)
 				})(r)
 			},

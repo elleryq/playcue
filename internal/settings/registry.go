@@ -63,6 +63,15 @@ type Definition struct {
 	Min, Max *int64
 	// Choices 限制 String 的值。
 	Choices []string
+	// Check 在型別之後檢查值（傳入的是 Type 對應的 Go 值），例如 Object 的內容；nil 表示不檢查。
+	// 寫入與讀取資料庫中的值都會檢查，所以要接受之後的版本可能加入的內容（例如 Object 的其他 key），
+	// 否則滾動升級或回退時，舊版會把新版寫入的值視為不合格。
+	Check func(v any) error
+	// CheckSet 只在 Store.Set 時、Check 之後檢查，例如拒絕不認得的 key；nil 表示不檢查。
+	CheckSet func(v any) error
+	// NoFallback 為 true 時，資料庫中的值不合格時 Store.Get 回傳錯誤，不改用預設值：給預設值是最寬鬆的
+	// 安全設定使用，避免管理者設定的限制失效後自動放寬。Store.List 仍顯示預設值。
+	NoFallback bool
 }
 
 var keyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -193,6 +202,11 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 	// PostgreSQL 的 jsonb 不接受 \u0000。
 	if containsNUL(v) {
 		return nil, errors.New("null characters are not allowed")
+	}
+	if d.Check != nil {
+		if err := d.Check(v); err != nil {
+			return nil, err
+		}
 	}
 	return v, nil
 }

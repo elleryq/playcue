@@ -1,5 +1,10 @@
 package settings
 
+import (
+	"fmt"
+	"math"
+)
+
 // 內建的分類。
 const (
 	CategorySystem         = "system"
@@ -48,6 +53,20 @@ func NewDefaultRegistry() *Registry {
 			Label:    "Enable HTTP Basic Auth",
 			Help:     "Enable HTTP Basic Auth for the API.",
 		},
+		// token（ADR 0032）。名稱與預設值（1000 年）沿用 AWX；目前只有 ACCESS_TOKEN_EXPIRE_SECONDS。
+		Definition{
+			Key:      "OAUTH2_PROVIDER",
+			Category: CategoryAuthentication,
+			Type:     Object,
+			Default:  map[string]any{AccessTokenExpireSeconds: int64(maxTokenSeconds)},
+			Check:    checkOAuth2Provider,
+			CheckSet: checkOAuth2ProviderKeys,
+			// 預設值（1000 年）是最寬鬆的；設定的限制不能因為值不合格而失效。
+			NoFallback: true,
+			Label:      "OAuth 2 Timeout Settings",
+			Help: "Dictionary for customizing OAuth 2 timeouts, available items are `ACCESS_TOKEN_EXPIRE_SECONDS`, " +
+				"the duration of access tokens in the number of seconds.",
+		},
 		// RBAC 的政策（ADR 0025）。名稱、分類與說明沿用 AWX。
 		Definition{
 			Key:      "ORG_ADMINS_CAN_SEE_ALL_USERS",
@@ -67,4 +86,30 @@ func NewDefaultRegistry() *Registry {
 		},
 	)
 	return r
+}
+
+// AccessTokenExpireSeconds 是 OAUTH2_PROVIDER 中 token 的有效秒數，從建立時起算。
+const AccessTokenExpireSeconds = "ACCESS_TOKEN_EXPIRE_SECONDS"
+
+// maxTokenSeconds 是 token 有效秒數的上限，也是預設值（AWX 的預設值，1000 年）。
+const maxTokenSeconds = 31_536_000_000
+
+// checkOAuth2Provider 檢查 OAUTH2_PROVIDER 的有效秒數是範圍內的整數。其他 key 留給之後的版本，讀取時忽略。
+func checkOAuth2Provider(v any) error {
+	m, _ := v.(map[string]any)
+	n, ok := m[AccessTokenExpireSeconds].(float64)
+	if !ok || n != math.Trunc(n) || n < 1 || n > maxTokenSeconds {
+		return fmt.Errorf("%s must be an integer between 1 and %d", AccessTokenExpireSeconds, maxTokenSeconds)
+	}
+	return nil
+}
+
+// checkOAuth2ProviderKeys 在寫入時拒絕不認得的 key，避免拼錯的設定被默默接受。
+func checkOAuth2ProviderKeys(v any) error {
+	for k := range v.(map[string]any) {
+		if k != AccessTokenExpireSeconds {
+			return fmt.Errorf("invalid key name: %s", k)
+		}
+	}
+	return nil
 }

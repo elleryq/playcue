@@ -32,8 +32,13 @@ const (
 // shutdownTimeout 是收到停止訊號後，等待進行中的 request 完成的時間。
 const shutdownTimeout = 10 * time.Second
 
-// sessionCleanupInterval 是 worker 刪除過期 session 的間隔。
-const sessionCleanupInterval = 10 * time.Minute
+// readTimeout 是讀取整個 request（含內容）的上限。驗證在讀取內容之前，送出請求的人可以停在內容中間，
+// 拖長驗證與處理之間的時間；寫入身分資料前會重新確認憑證（auth.Recheck），其他寫入以這個上限為準
+// （ADR 0032）。
+const readTimeout = time.Minute
+
+// cleanupInterval 是 worker 刪除過期的 session 與 token 的間隔。
+const cleanupInterval = 10 * time.Minute
 
 // ServeCmd 啟動 Playcue 伺服器。
 type ServeCmd struct {
@@ -66,12 +71,15 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		return err
 	}
 
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	sessions := auth.NewSessions(pool, c.SessionCookieSecure)
+	tokens := auth.NewTokens(pool, st)
 	if c.Role == RoleWorker || c.Role == RoleAll {
 		// 定期維護屬於 worker（ADR 0008）。結束前先停止並等待，才關閉連線池。
 		cleanupCtx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
-		wg.Go(func() { sessions.RunCleanup(cleanupCtx, sessionCleanupInterval, logger) })
+		wg.Go(func() { sessions.RunCleanup(cleanupCtx, cleanupInterval, logger) })
+		wg.Go(func() { tokens.RunCleanup(cleanupCtx, cleanupInterval, logger) })
 		defer wg.Wait()
 		defer cancel()
 	}
@@ -86,7 +94,6 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", c.Listen, err)
 	}
-	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	handler := api.NewHandler(api.Options{
 		Version:  resolveVersion(),
 		Node:     node,
@@ -94,6 +101,7 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		Users:    identity.New(pool, password.Default(), logger),
 		RBAC:     rbac.New(pool, st),
 		Sessions: sessions,
+		Tokens:   tokens,
 		DB:       pool,
 		Logger:   logger,
 	})
@@ -117,6 +125,7 @@ func serveHTTP(ctx context.Context, ln net.Listener, handler http.Handler, logge
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       readTimeout,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 		// request 的 context 不可隨停止訊號取消，否則進行中的 request 會立刻失敗。

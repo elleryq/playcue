@@ -181,6 +181,23 @@ func (s *Service) DeleteUser(ctx context.Context, id int64) error {
 // 雜湊的參數與目前的不同時，以這次的密碼重新雜湊並寫回（ADR 0023）。
 // 不更新 last_login，由呼叫端（例如 session 登入）以 RecordLogin 決定。
 func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, error) {
+	u, _, err := s.AuthenticateVersion(ctx, username, pw)
+	return u, err
+}
+
+// PasswordVersion 回傳使用者密碼的版本；不存在時回傳 core.ErrNotFound。在交易中（WithTx）鎖住使用者
+// 之後讀取，才能確定交易結束前不會改變。
+func (s *Service) PasswordVersion(ctx context.Context, id int64) (int64, error) {
+	v, err := s.q.GetUserPasswordVersion(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, core.ErrNotFound
+	}
+	return v, err
+}
+
+// AuthenticateVersion 同 Authenticate，另外回傳驗證通過的密碼的版本（每次修改密碼加 1）。呼叫端在
+// 寫入前以 PasswordVersion 比對，確認密碼在這之間沒有被修改（ADR 0032）。
+func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) (User, int64, error) {
 	var row db.GetUserPasswordRow
 	err := pgx.ErrNoRows
 	// PostgreSQL 的 text 不接受 NUL 與不合法的 UTF-8，查詢會失敗；這種帳號一定不存在，
@@ -189,18 +206,18 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 		row, err = s.q.GetUserPassword(ctx, username)
 	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return User{}, err
+		return User{}, 0, err
 	}
 	if err != nil || row.Password == nil {
 		// 消耗與驗證密碼相同的時間。
 		dummy, derr := s.dummy()
 		if derr != nil {
-			return User{}, derr
+			return User{}, 0, derr
 		}
 		if _, verr := s.hasher.Verify(ctx, pw, dummy); verr != nil {
-			return User{}, verr
+			return User{}, 0, verr
 		}
-		return User{}, ErrInvalidCredentials
+		return User{}, 0, ErrInvalidCredentials
 	}
 
 	ok, err := s.hasher.Verify(ctx, pw, *row.Password)
@@ -209,13 +226,13 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 		if prev, loaded := s.malformed.Swap(row.ID, *row.Password); !loaded || prev != *row.Password {
 			s.logger.ErrorContext(ctx, "stored password hash is malformed", "user_id", row.ID)
 		}
-		return User{}, ErrInvalidCredentials
+		return User{}, 0, ErrInvalidCredentials
 	}
 	if err != nil {
-		return User{}, err
+		return User{}, 0, err
 	}
 	if !ok {
-		return User{}, ErrInvalidCredentials
+		return User{}, 0, ErrInvalidCredentials
 	}
 	if s.hasher.NeedsRehash(*row.Password) {
 		s.rehash(ctx, row.ID, *row.Password, pw)
@@ -223,9 +240,9 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 	u, err := s.GetUser(ctx, row.ID)
 	if errors.Is(err, core.ErrNotFound) {
 		// 驗證之後被刪除。
-		return User{}, ErrInvalidCredentials
+		return User{}, 0, ErrInvalidCredentials
 	}
-	return u, err
+	return u, row.PasswordVersion, err
 }
 
 // validLookupName 回傳 name 是否能當作 PostgreSQL 的 text 參數（合法的 UTF-8、不含 NUL）。

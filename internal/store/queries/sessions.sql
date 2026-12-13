@@ -19,6 +19,10 @@ UPDATE sessions SET expires = now() + make_interval(secs => @age_seconds::bigint
 WHERE key_hash = @key_hash AND expires > now()
 RETURNING expires;
 
+-- name: LockSession :one
+-- 在交易中鎖住還沒有過期的 session 直到交易結束：擋住登出與刪除，但不擋延長（見 auth.Recheck）。
+SELECT 1 FROM sessions WHERE key_hash = @key_hash AND expires > now() FOR KEY SHARE;
+
 -- name: DeleteSession :execrows
 DELETE FROM sessions WHERE key_hash = @key_hash;
 

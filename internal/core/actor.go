@@ -20,6 +20,8 @@ var actorConstraints = map[string]bool{
 	"role_definitions_modified_by_id_fkey":     true,
 	"role_user_assignments_created_by_id_fkey": true,
 	"role_team_assignments_created_by_id_fkey": true,
+	"tokens_created_by_id_fkey":                true,
+	"tokens_modified_by_id_fkey":               true,
 }
 
 // IsActorConstraint 回傳 constraint 是否為 created_by_id／modified_by_id 指向 users 的外鍵。

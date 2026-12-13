@@ -42,7 +42,7 @@ func TestRoot(t *testing.T) {
 		rec := e.Do(nil, http.MethodGet, prefix, nil)
 		m := want(t, rec, http.StatusOK)
 		if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{
-			"ping", "me", "organizations", "users", "teams", "role_definitions", "role_user_assignments", "role_team_assignments",
+			"ping", "me", "organizations", "users", "teams", "tokens", "role_definitions", "role_user_assignments", "role_team_assignments",
 		}) {
 			t.Errorf("%s keys = %v", prefix, got)
 		}
@@ -255,7 +255,7 @@ func TestUsers(t *testing.T) {
 	if m["type"] != "user" || m["password"] != "$encrypted$" || m["is_system_auditor"] != true {
 		t.Errorf("user = %v", m)
 	}
-	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "teams", "organizations", "admin_of_organizations"}) {
+	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "teams", "organizations", "admin_of_organizations", "tokens", "personal_tokens"}) {
 		t.Errorf("related keys = %v", got)
 	}
 

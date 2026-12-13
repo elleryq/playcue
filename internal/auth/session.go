@@ -189,15 +189,20 @@ func (s *Sessions) DeleteExpired(ctx context.Context) (int64, error) {
 // RunCleanup 每隔 interval 刪除過期的 session，直到 ctx 取消（由 worker 角色執行，ADR 0008）。
 // 失敗只記錄，下一輪再試。
 func (s *Sessions) RunCleanup(ctx context.Context, interval time.Duration, logger *slog.Logger) {
+	runCleanup(ctx, interval, logger, "sessions", s.DeleteExpired)
+}
+
+// runCleanup 每隔 interval 呼叫 remove（回傳刪除的數量），直到 ctx 取消；what 是 log 中的名稱。
+func runCleanup(ctx context.Context, interval time.Duration, logger *slog.Logger, what string, remove func(context.Context) (int64, error)) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		n, err := s.DeleteExpired(ctx)
+		n, err := remove(ctx)
 		switch {
 		case err != nil && ctx.Err() == nil:
-			logger.WarnContext(ctx, "delete expired sessions", "error", err)
+			logger.WarnContext(ctx, "delete expired "+what, "error", err)
 		case n > 0:
-			logger.DebugContext(ctx, "deleted expired sessions", "count", n)
+			logger.DebugContext(ctx, "deleted expired "+what, "count", n)
 		}
 		select {
 		case <-ctx.Done():
