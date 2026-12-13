@@ -36,8 +36,8 @@ DELETE FROM tokens WHERE user_id = @user_id;
 SELECT id FROM users WHERE id = @id FOR SHARE;
 
 -- name: LockToken :one
--- 在交易中鎖住 token 直到交易結束：擋住撤銷，但不擋 last_used 的更新（見 auth.Recheck）。
-SELECT id FROM tokens WHERE id = @id FOR KEY SHARE;
+-- 在交易中鎖住還沒有過期的 token 直到交易結束：擋住撤銷與修改 scope（見 auth.Recheck）。
+SELECT scope FROM tokens WHERE id = @id AND expires > now() FOR SHARE;
 
 -- name: DeleteExpiredTokens :execrows
 -- 略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token 的交易互相等待；留到下一輪。

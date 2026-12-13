@@ -562,14 +562,18 @@ func TestRevokedWhileWaiting(t *testing.T) {
 		name, method, revoke string
 		code                 int
 		detail               string
+		left                 int // 之後的 token 數
 	}{
-		{"token revoked", "token", revokeTokens, 401, invalidToken},
-		{"token, user deleted", "token", deleteUser, 401, invalidToken},
-		{"token", "token", notRevoked, 201, ""},
-		{"password reset", "basic", reset, 401, invalidBasic},
-		{"basic", "basic", notRevoked, 201, ""},
-		{"session revoked", "session", logout, 401, notAuthorized},
-		{"session", "session", notRevoked, 201, ""},
+		{"token revoked", "token", revokeTokens, 401, invalidToken, 0},
+		{"token, user deleted", "token", deleteUser, 401, invalidToken, 0},
+		{"token changed to read", "token", "UPDATE tokens SET scope = 'read' WHERE user_id = $1", 401, invalidToken, 1},
+		{"token expired", "token", "UPDATE tokens SET expires = now() WHERE user_id = $1", 401, invalidToken, 1},
+		{"token", "token", notRevoked, 201, "", 2},
+		{"password reset", "basic", reset, 401, invalidBasic, 0},
+		{"basic", "basic", notRevoked, 201, "", 1},
+		{"session revoked", "session", logout, 401, notAuthorized, 0},
+		{"session expired", "session", "UPDATE sessions SET expires = now() WHERE user_id = $1", 401, notAuthorized, 0},
+		{"session", "session", notRevoked, 201, "", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := apitest.New(t)
@@ -590,10 +594,9 @@ func TestRevokedWhileWaiting(t *testing.T) {
 			if c.detail != "" && m["detail"] != c.detail {
 				t.Errorf("detail = %v, want %q", m["detail"], c.detail)
 			}
-			// 撤銷的情境都不會留下 token：原本的被撤銷，也沒有建立新的。
 			var n int
-			if err := e.Pool.QueryRow(t.Context(), "SELECT count(*) FROM tokens").Scan(&n); err != nil || (c.code != http.StatusCreated) != (n == 0) {
-				t.Errorf("tokens = %d, %v", n, err)
+			if err := e.Pool.QueryRow(t.Context(), "SELECT count(*) FROM tokens").Scan(&n); err != nil || n != c.left {
+				t.Errorf("tokens = %d, want %d, %v", n, c.left, err)
 			}
 		})
 	}

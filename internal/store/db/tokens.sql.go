@@ -109,15 +109,15 @@ func (q *Queries) GetValidToken(ctx context.Context, arg GetValidTokenParams) (G
 }
 
 const lockToken = `-- name: LockToken :one
-SELECT id FROM tokens WHERE id = $1 FOR KEY SHARE
+SELECT scope FROM tokens WHERE id = $1 AND expires > now() FOR SHARE
 `
 
-// 在交易中鎖住 token 直到交易結束：擋住撤銷，但不擋 last_used 的更新（見 auth.Recheck）。
-func (q *Queries) LockToken(ctx context.Context, id int64) (int64, error) {
+// 在交易中鎖住還沒有過期的 token 直到交易結束：擋住撤銷與修改 scope（見 auth.Recheck）。
+func (q *Queries) LockToken(ctx context.Context, id int64) (string, error) {
 	row := q.db.QueryRow(ctx, lockToken, id)
-	var id_2 int64
-	err := row.Scan(&id_2)
-	return id_2, err
+	var scope string
+	err := row.Scan(&scope)
+	return scope, err
 }
 
 const lockTokenUser = `-- name: LockTokenUser :one

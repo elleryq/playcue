@@ -114,10 +114,10 @@ func (q *Queries) GetSession(ctx context.Context, arg GetSessionParams) (GetSess
 }
 
 const lockSession = `-- name: LockSession :one
-SELECT 1 FROM sessions WHERE key_hash = $1 FOR KEY SHARE
+SELECT 1 FROM sessions WHERE key_hash = $1 AND expires > now() FOR KEY SHARE
 `
 
-// 在交易中鎖住 session 直到交易結束：擋住登出與刪除，但不擋延長（見 auth.Recheck）。
+// 在交易中鎖住還沒有過期的 session 直到交易結束：擋住登出與刪除，但不擋延長（見 auth.Recheck）。
 func (q *Queries) LockSession(ctx context.Context, keyHash []byte) (int32, error) {
 	row := q.db.QueryRow(ctx, lockSession, keyHash)
 	var column_1 int32

@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -15,7 +17,8 @@ import (
 // 可以在撤銷之後取得新的憑證。
 //
 // 呼叫前要在同一個交易中以 FOR SHARE 以上鎖住使用者，等修改密碼的交易結束，而且之後不會再改變。
-// session 與 token 以 FOR KEY SHARE 鎖到交易結束：撤銷要等寫入完成，撤銷之後看得到寫入的結果。
+// session 與 token 要還沒有過期，鎖到交易結束：撤銷要等寫入完成，撤銷之後看得到寫入的結果。token 以
+// FOR SHARE 鎖住，scope 在交易結束前不會改變，而且要包含 write（呼叫端都是寫入）。
 // 鎖的順序是使用者、session 或 token，與修改密碼時刪除它們相同。
 //
 // 憑證已經無效時回傳 core.ErrUnknownActor：與操作期間使用者被刪除相同，回 401。id 為 nil 或不是
@@ -30,7 +33,11 @@ func Recheck(ctx context.Context, tx pgx.Tx, id *Identity) error {
 	case MethodSession:
 		_, err = q.LockSession(ctx, keyHash(id.Session.Token))
 	case MethodToken:
-		_, err = q.LockToken(ctx, id.Token.ID)
+		var scope string
+		scope, err = q.LockToken(ctx, id.Token.ID)
+		if err == nil && !slices.Contains(strings.Fields(scope), ScopeWrite) {
+			return core.ErrUnknownActor // 驗證之後被改成 read
+		}
 	case MethodBasic:
 		var v int64
 		v, err = q.GetUserPasswordVersion(ctx, id.User.ID)
