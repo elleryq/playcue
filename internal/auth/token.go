@@ -126,21 +126,35 @@ func (t *Tokens) Count(ctx context.Context, q *query.Query) (int64, error) {
 	return store.Count(ctx, t.conn, q)
 }
 
-// Create 為使用者建立 token，回傳它的 id 與值。值只有這一次取得的機會，不可記錄。scope 必須是
-// ParseScope 的結果。使用者就是建立的人；他已經被刪除時回傳 core.ErrUnknownActor。
-func (t *Tokens) Create(ctx context.Context, userID int64, scope, description string) (id int64, value string, err error) {
+// Create 為 owner 的使用者建立 token，回傳它的 id 與值。值只有這一次取得的機會，不可記錄。scope 必須是
+// ParseScope 的結果。使用者就是建立的人。
+//
+// 在交易中先鎖住使用者，再以 Recheck 確認 owner 的憑證還有效：驗證之後密碼被重設或憑證被撤銷時，
+// 不能再取得新的 token。使用者已經被刪除或憑證已經無效時回傳 core.ErrUnknownActor。
+func (t *Tokens) Create(ctx context.Context, owner *Identity, scope, description string) (id int64, value string, err error) {
 	opts, err := t.settings.Object(ctx, "OAUTH2_PROVIDER")
 	if err != nil {
 		return 0, "", err
 	}
 	age, _ := opts[settings.AccessTokenExpireSeconds].(float64) // 由設定的 Check 確認是範圍內的整數
+	userID := owner.User.ID
 	value = TokenPrefix + rand.Text()
-	id, err = t.q.CreateToken(ctx, db.CreateTokenParams{
-		TokenHash: keyHash(value), UserID: userID, Description: description, Scope: scope,
-		AgeSeconds: int64(age), ActorID: &userID,
+	err = pgx.BeginFunc(ctx, t.conn, func(tx pgx.Tx) error {
+		q := t.q.WithTx(tx)
+		if err := lockTokenUser(ctx, q, userID); err != nil {
+			return err
+		}
+		if err := Recheck(ctx, tx, owner); err != nil {
+			return err
+		}
+		id, err = q.CreateToken(ctx, db.CreateTokenParams{
+			TokenHash: keyHash(value), UserID: userID, Description: description, Scope: scope,
+			AgeSeconds: int64(age), ActorID: &userID,
+		})
+		return tokenError(err)
 	})
 	if err != nil {
-		return 0, "", tokenError(err)
+		return 0, "", err
 	}
 	return id, value, nil
 }
@@ -159,9 +173,7 @@ func (t *Tokens) Update(ctx context.Context, actor *int64, id int64, c TokenChan
 	return pgx.BeginFunc(ctx, t.conn, func(tx pgx.Tx) error {
 		q := t.q.WithTx(tx)
 		if actor != nil {
-			if _, err := q.LockTokenActor(ctx, *actor); errors.Is(err, pgx.ErrNoRows) {
-				return core.ErrUnknownActor
-			} else if err != nil {
+			if err := lockTokenUser(ctx, q, *actor); err != nil {
 				return err
 			}
 		}
@@ -187,6 +199,15 @@ func (t *Tokens) DeleteUser(ctx context.Context, userID int64) (int64, error) {
 	return t.q.DeleteUserTokens(ctx, userID)
 }
 
+// lockTokenUser 在交易中以 FOR SHARE 鎖住使用者；不存在時回傳 core.ErrUnknownActor。
+func lockTokenUser(ctx context.Context, q *db.Queries, userID int64) error {
+	_, err := q.LockTokenUser(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return core.ErrUnknownActor
+	}
+	return err
+}
+
 func notFoundIfZero(n int64) error {
 	if n == 0 {
 		return core.ErrNotFound
@@ -194,7 +215,7 @@ func notFoundIfZero(n int64) error {
 	return nil
 }
 
-// tokenError 把使用者已經被刪除的外鍵錯誤轉成 core.ErrUnknownActor。
+// tokenError 把使用者已經被刪除的外鍵錯誤轉成 core.ErrUnknownActor。err 為 nil 時回傳 nil。
 func tokenError(err error) error {
 	if pe, ok := errors.AsType[*pgconn.PgError](err); ok && pe.Code == "23503" &&
 		(pe.ConstraintName == "tokens_user_id_fkey" || core.IsActorConstraint(pe.ConstraintName)) {

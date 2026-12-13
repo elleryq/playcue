@@ -40,7 +40,9 @@ type Server struct {
 	// ListName、DetailName 與 Fields 出現在 OPTIONS 的 metadata。
 	ListName, DetailName string
 	Fields               []render.Field
-	Render               func(c *resource.Context, t Token) any
+	// DetailFields 與 PersonalFields 是詳細頁與 personal_tokens/ 的欄位；nil 時使用 Fields。
+	DetailFields, PersonalFields []render.Field
+	Render                       func(c *resource.Context, t Token) any
 	// AWX 為 true 時依 AWX 的 serializer 取值：description 接受 null，PUT 沒有 description 時設為
 	// 空字串，建立之後 application 唯讀。
 	AWX bool
@@ -68,6 +70,9 @@ func Register[U any](mux *http.ServeMux, s *Server, prefix string, users *resour
 				return c
 			},
 		}
+		if l.personal {
+			sub.Fields = s.PersonalFields
+		}
 		if create {
 			sub.Create = func(ctx context.Context, u U, p *resource.Payload) (Token, error) {
 				// 只能替自己建立。AWX 忽略路徑中的使用者，建立的是發出請求的人的 token（ADR 0032）。
@@ -87,15 +92,16 @@ func Register[U any](mux *http.ServeMux, s *Server, prefix string, users *resour
 func (s *Server) resource() *resource.Resource[Token] {
 	return &resource.Resource[Token]{
 		ListName: s.ListName, DetailName: s.DetailName, Path: "tokens",
-		Schema:  auth.TokenSchema,
-		Fields:  s.Fields,
-		List:    s.list,
-		Count:   s.Tokens.Count,
-		Visible: s.visible,
-		ID:      func(t Token) int64 { return t.ID },
-		Render:  s.Render,
-		Create:  func(ctx context.Context, p *resource.Payload) (Token, error) { return s.create(ctx, p, false) },
-		Update:  s.update,
+		Schema:       auth.TokenSchema,
+		Fields:       s.Fields,
+		DetailFields: s.DetailFields,
+		List:         s.list,
+		Count:        s.Tokens.Count,
+		Visible:      s.visible,
+		ID:           func(t Token) int64 { return t.ID },
+		Render:       s.Render,
+		Create:       func(ctx context.Context, p *resource.Payload) (Token, error) { return s.create(ctx, p, false) },
+		Update:       s.update,
 		Delete: func(ctx context.Context, t Token) error {
 			if !canChange(ctx, t) {
 				return resource.ErrPermissionDenied
@@ -200,7 +206,7 @@ func (s *Server) create(ctx context.Context, p *resource.Payload, personal bool)
 	if c.Description != nil {
 		description = *c.Description
 	}
-	id, value, err := s.Tokens.Create(ctx, identityapi.CurrentUser(ctx).ID, scope, description)
+	id, value, err := s.Tokens.Create(ctx, auth.FromContext(ctx).Identity, scope, description)
 	if err != nil {
 		return Token{}, err
 	}

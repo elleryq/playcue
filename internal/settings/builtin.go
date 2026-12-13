@@ -60,7 +60,10 @@ func NewDefaultRegistry() *Registry {
 			Type:     Object,
 			Default:  map[string]any{AccessTokenExpireSeconds: int64(maxTokenSeconds)},
 			Check:    checkOAuth2Provider,
-			Label:    "OAuth 2 Timeout Settings",
+			CheckSet: checkOAuth2ProviderKeys,
+			// 預設值（1000 年）是最寬鬆的；設定的限制不能因為值不合格而失效。
+			NoFallback: true,
+			Label:      "OAuth 2 Timeout Settings",
 			Help: "Dictionary for customizing OAuth 2 timeouts, available items are `ACCESS_TOKEN_EXPIRE_SECONDS`, " +
 				"the duration of access tokens in the number of seconds.",
 		},
@@ -91,17 +94,22 @@ const AccessTokenExpireSeconds = "ACCESS_TOKEN_EXPIRE_SECONDS"
 // maxTokenSeconds 是 token 有效秒數的上限，也是預設值（AWX 的預設值，1000 年）。
 const maxTokenSeconds = 31_536_000_000
 
-// checkOAuth2Provider 檢查 OAUTH2_PROVIDER 的內容：只接受認得的 key，值是範圍內的整數。
+// checkOAuth2Provider 檢查 OAUTH2_PROVIDER 的有效秒數是範圍內的整數。其他 key 留給之後的版本，讀取時忽略。
 func checkOAuth2Provider(v any) error {
 	m, _ := v.(map[string]any)
-	for k := range m {
-		if k != AccessTokenExpireSeconds {
-			return fmt.Errorf("invalid key name: %s", k)
-		}
-	}
 	n, ok := m[AccessTokenExpireSeconds].(float64)
 	if !ok || n != math.Trunc(n) || n < 1 || n > maxTokenSeconds {
 		return fmt.Errorf("%s must be an integer between 1 and %d", AccessTokenExpireSeconds, maxTokenSeconds)
+	}
+	return nil
+}
+
+// checkOAuth2ProviderKeys 在寫入時拒絕不認得的 key，避免拼錯的設定被默默接受。
+func checkOAuth2ProviderKeys(v any) error {
+	for k := range v.(map[string]any) {
+		if k != AccessTokenExpireSeconds {
+			return fmt.Errorf("invalid key name: %s", k)
+		}
 	}
 	return nil
 }

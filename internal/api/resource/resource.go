@@ -27,6 +27,9 @@ type Resource[T any] struct {
 	Schema *query.Schema
 	// Fields 是 OPTIONS 的 actions 所列的欄位，依 serializer 的欄位順序；nil 表示不輸出 actions。
 	Fields []render.Field
+	// DetailFields 是詳細頁的欄位，給詳細頁的 serializer 與列表不同時使用（例如建立後唯讀的欄位）；
+	// nil 時使用 Fields。
+	DetailFields []render.Field
 
 	// List 回傳符合查詢的一頁資料（limit 小於 0 表示不限制），Count 回傳符合的筆數。
 	// 詳細頁、named URL 與關聯子端點都透過這兩個函式查詢。
@@ -77,7 +80,7 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 		Name:         res.ListName,
 		Description:  res.Description,
 		Handlers:     list,
-		Actions:      res.actions(a, http.MethodGet, http.MethodPost, res.Create != nil, res.canCreate),
+		Actions:      res.actions(a, res.Fields, http.MethodGet, http.MethodPost, res.Create != nil, res.canCreate),
 		OnError:      a.writeError,
 		Types:        []string{res.Schema.Type},
 		SearchFields: res.Schema.Search,
@@ -100,7 +103,7 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 		Name:        res.DetailName,
 		Description: res.Description,
 		Handlers:    detail,
-		Actions:     res.actions(a, http.MethodGet, http.MethodPut, res.Update != nil, res.canUpdate),
+		Actions:     res.actions(a, orFields(res.DetailFields, res.Fields), http.MethodGet, http.MethodPut, res.Update != nil, res.canUpdate),
 		OnError:     a.writeError,
 		Types:       []string{res.Schema.Type},
 	}
@@ -112,10 +115,18 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 
 // actions 回傳 OPTIONS 的 actions。AWX 的格式一定有 GET，SimpleMetadata 只有寫入的方法；
 // 寫入的方法在 canWrite 為 true 且 allowed 回傳 true 時才列出。
-func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
+// orFields 回傳 fields；nil 時回傳 fallback。
+func orFields(fields, fallback []render.Field) []render.Field {
+	if fields == nil {
+		return fallback
+	}
+	return fields
+}
+
+func (res *Resource[T]) actions(a *API, fields []render.Field, read, write string, canWrite bool,
 	allowed func(*http.Request) (bool, error),
 ) func(*http.Request) (any, error) {
-	if res.Fields == nil {
+	if fields == nil {
 		return nil
 	}
 	check := allowed
@@ -135,12 +146,12 @@ func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
 			if err != nil || !ok {
 				return nil, err
 			}
-			return render.SimpleActions{write: res.Fields}, nil
+			return render.SimpleActions{write: fields}, nil
 		}
 	}
-	fields := render.FieldMap(res.Fields)
+	m := render.FieldMap(fields)
 	return func(r *http.Request) (any, error) {
-		a := render.Actions{read: fields}
+		a := render.Actions{read: m}
 		if !canWrite {
 			return a, nil
 		}
@@ -150,7 +161,7 @@ func (res *Resource[T]) actions(a *API, read, write string, canWrite bool,
 			return nil, err
 		}
 		if ok {
-			a[write] = fields
+			a[write] = m
 		}
 		return a, nil
 	}

@@ -28,6 +28,8 @@ type Identity struct {
 	Session *Session
 	// Token 是以 personal access token 驗證時的 token，其他方式為 nil。
 	Token *TokenIdentity
+	// PasswordVersion 是以 Basic 驗證時，通過驗證的密碼的版本（見 Recheck）。
+	PasswordVersion int64
 }
 
 // Allows 回傳這次的驗證能不能送出 method 的請求：以 token 驗證時依它的 scope（ADR 0032），其他方式

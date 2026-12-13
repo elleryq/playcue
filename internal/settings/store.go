@@ -88,6 +88,12 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 	if err != nil {
 		return Value{}, fmt.Errorf("get setting %s: %w", key, err)
 	}
+	if d.NoFallback {
+		if _, err := d.decode(row.Value); err != nil {
+			s.warnInvalid(d.Key, row.Value, err)
+			return Value{}, fmt.Errorf("stored setting %s is invalid: %w", key, err)
+		}
+	}
 	return s.value(d, row), nil
 }
 
@@ -131,6 +137,9 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 			invalid[key] = ErrReadOnly.Error()
 		default:
 			v, err := d.decode(raw)
+			if err == nil && d.CheckSet != nil {
+				err = d.CheckSet(v)
+			}
 			if err != nil {
 				invalid[key] = err.Error()
 				continue

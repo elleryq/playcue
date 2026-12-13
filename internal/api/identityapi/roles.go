@@ -46,6 +46,9 @@ func (s *Service) WithActor(ctx context.Context, rb *rbac.Service, check CreateC
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		txRB := rb.WithTx(tx)
 		if err := check(ctx, txRB, actor); err != nil {
 			return err

@@ -30,9 +30,14 @@ DELETE FROM tokens WHERE id = @id;
 -- name: DeleteUserTokens :execrows
 DELETE FROM tokens WHERE user_id = @user_id;
 
--- name: LockTokenActor :one
--- 修改 token 之前先鎖住 modified_by 的使用者，鎖的順序才會是使用者、token（見 Tokens.Update）。
-SELECT id FROM users WHERE id = @id FOR KEY SHARE;
+-- name: LockTokenUser :one
+-- 建立、修改 token 之前先鎖住使用者，鎖的順序才會是使用者、token（見 Tokens.Create、Tokens.Update）。
+-- FOR SHARE 也擋住修改密碼，Basic 的 password_version 在交易結束前不會改變。
+SELECT id FROM users WHERE id = @id FOR SHARE;
+
+-- name: LockToken :one
+-- 在交易中鎖住 token 直到交易結束：擋住撤銷，但不擋 last_used 的更新（見 auth.Recheck）。
+SELECT id FROM tokens WHERE id = @id FOR KEY SHARE;
 
 -- name: DeleteExpiredTokens :execrows
 -- 略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token 的交易互相等待；留到下一輪。

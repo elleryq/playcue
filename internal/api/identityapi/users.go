@@ -76,6 +76,9 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		txRB := rb.WithTx(tx)
 		if err := check(ctx, txRB, actor); err != nil {
 			return err
@@ -146,6 +149,9 @@ func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []i
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		for _, id := range targetIDs {
 			target, err := ids.GetUser(ctx, id)
 			if errors.Is(err, core.ErrNotFound) {
@@ -211,6 +217,9 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err != nil {
 			return err
 		}
+		if err := recheck(ctx, tx); err != nil {
+			return err
+		}
 		txRB := rb.WithTx(tx)
 		if err := check(ctx, txRB, actor, target); err != nil {
 			return err
@@ -248,6 +257,9 @@ func (s *Service) DeleteUser(ctx context.Context, rb *rbac.Service, targetID int
 		ids := s.Users.WithTx(tx)
 		target, actor, err := lockUsers(ctx, ids, targetID, actor)
 		if err != nil {
+			return err
+		}
+		if err := recheck(ctx, tx); err != nil {
 			return err
 		}
 		txRB := rb.WithTx(tx)

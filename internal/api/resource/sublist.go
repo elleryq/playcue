@@ -36,6 +36,8 @@ type SubList[P, T any] struct {
 	// CanCreate 決定 OPTIONS 是否列出 POST 的 actions：使用者能不能在 parent 之下建立子物件。
 	// nil 時使用 Child.CanCreate。實際的權限檢查在 Create 中。
 	CanCreate func(ctx context.Context, parent P) (bool, error)
+	// Fields 是 OPTIONS 的 actions 所列的欄位，給與子資源的 serializer 不同時使用；nil 時使用 Child.Fields。
+	Fields []render.Field
 	// Association 不是 nil 時提供 associate/ 與 disassociate/（django-ansible-base 的格式）。
 	Association *Association[P, T]
 }
@@ -87,7 +89,7 @@ func (s *SubList[P, T]) actions(a *API) func(*http.Request) (any, error) {
 		if s.CanCreate != nil {
 			allowed = func(r *http.Request) (bool, error) { return s.CanCreate(r.Context(), parent) }
 		}
-		child := s.Child.actions(a, http.MethodGet, http.MethodPost, s.Create != nil, allowed)
+		child := s.Child.actions(a, orFields(s.Fields, s.Child.Fields), http.MethodGet, http.MethodPost, s.Create != nil, allowed)
 		if child == nil {
 			return nil, nil
 		}

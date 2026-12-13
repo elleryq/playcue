@@ -1,8 +1,11 @@
 package tokenapi_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"regexp"
 	"strings"
@@ -378,6 +381,15 @@ func TestExpiry(t *testing.T) {
 	if d := expires(); d < 59*time.Minute || d > 61*time.Minute {
 		t.Errorf("expires in %v", d)
 	}
+	// 之後的版本加入的 key 不影響讀取（滾動升級、回退）。
+	exec(t, e, `UPDATE settings SET value = '{"ACCESS_TOKEN_EXPIRE_SECONDS": 3600, "REFRESH_TOKEN_EXPIRE_SECONDS": 60}' WHERE key = 'OAUTH2_PROVIDER'`)
+	if d := expires(); d < 59*time.Minute || d > 61*time.Minute {
+		t.Errorf("with a key of a later version: expires in %v", d)
+	}
+	// 有效秒數不合格時不能建立，不退回預設的 1000 年。
+	exec(t, e, `UPDATE settings SET value = '{"ACCESS_TOKEN_EXPIRE_SECONDS": 0}' WHERE key = 'OAUTH2_PROVIDER'`)
+	want(t, e.Do(&e.MemberA, http.MethodPost, v1+"tokens/", obj{}), http.StatusInternalServerError)
+	exec(t, e, `DELETE FROM settings WHERE key = 'OAUTH2_PROVIDER'`)
 	for _, v := range []any{obj{}, obj{"ACCESS_TOKEN_EXPIRE_SECONDS": 0}, obj{"ACCESS_TOKEN_EXPIRE_SECONDS": 1.5},
 		obj{"ACCESS_TOKEN_EXPIRE_SECONDS": "1"}, obj{"ACCESS_TOKEN_EXPIRE_SECONDS": 1e12}, obj{"ACCESS_TOKEN_EXPIRE_SECONDS": 60, "X": 1}} {
 		if err := e.Settings.Set(t.Context(), map[string]json.RawMessage{"OAUTH2_PROVIDER": apitest.MustJSON(t, v)}); err == nil {
@@ -420,7 +432,7 @@ func TestLastUsedAndCleanup(t *testing.T) {
 	}
 	use()
 	// 使用者已經不存在時不是 500。
-	if _, _, err := tokens.Create(t.Context(), 99999, "read", ""); err == nil || !strings.Contains(err.Error(), "actor") {
+	if _, _, err := tokens.Create(t.Context(), &auth.Identity{User: identity.User{ID: 99999}}, "read", ""); err == nil || !strings.Contains(err.Error(), "actor") {
 		t.Errorf("Create for a missing user: %v", err)
 	}
 }
@@ -490,4 +502,154 @@ func TestUpdateLockOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(t, e.Await(done), http.StatusNotFound)
+}
+
+// sessionCookie 以 gateway 的 login/ 登入，回傳 Cookie header。
+func sessionCookie(t *testing.T, e *env, u identity.User) string {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, v1+"login/",
+		strings.NewReader(url.Values{"username": {u.Username}, "password": {apitest.Password}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	e.H.ServeHTTP(rec, req)
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.CookieName {
+			return "Cookie: " + c.Name + "=" + c.Value
+		}
+	}
+	t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	return ""
+}
+
+// whileLocked 在另一個交易中鎖住使用者，送出請求並等它等待這個鎖，再執行 revoke 後 commit：模擬請求
+// 通過驗證之後、寫入之前，憑證被撤銷（例如卡在請求內容中間的請求）。
+func whileLocked(t *testing.T, e *env, userID int64, send func() <-chan *httptest.ResponseRecorder, revoke string) *httptest.ResponseRecorder {
+	t.Helper()
+	tx, err := e.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck // commit 之後沒有作用
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", userID); err != nil {
+		t.Fatal(err)
+	}
+	done := send()
+	e.WaitForLockWaiters(1)
+	if revoke != "" {
+		if _, err := tx.Exec(t.Context(), revoke, userID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return e.Await(done)
+}
+
+// 憑證在驗證之後被撤銷時，不能再建立 token 或修改使用者（ADR 0032）。
+func TestRevokedWhileWaiting(t *testing.T) {
+	const (
+		reset         = "UPDATE users SET password_version = password_version + 1 WHERE id = $1"
+		revokeTokens  = "DELETE FROM tokens WHERE user_id = $1"
+		logout        = "DELETE FROM sessions WHERE user_id = $1"
+		deleteUser    = "DELETE FROM users WHERE id = $1"
+		notRevoked    = ""
+		invalidToken  = "Invalid token."
+		invalidBasic  = "Invalid username/password."
+		notAuthorized = "Authentication credentials were not provided."
+	)
+	for _, c := range []struct {
+		name, method, revoke string
+		code                 int
+		detail               string
+	}{
+		{"token revoked", "token", revokeTokens, 401, invalidToken},
+		{"token, user deleted", "token", deleteUser, 401, invalidToken},
+		{"token", "token", notRevoked, 201, ""},
+		{"password reset", "basic", reset, 401, invalidBasic},
+		{"basic", "basic", notRevoked, 201, ""},
+		{"session revoked", "session", logout, 401, notAuthorized},
+		{"session", "session", notRevoked, 201, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := apitest.New(t)
+			var u *identity.User
+			var headers []string
+			switch c.method {
+			case "token":
+				headers = []string{bearer(create(t, e, e.MemberA, v1, obj{}))}
+			case "basic":
+				u = &e.MemberA
+			case "session":
+				headers = []string{sessionCookie(t, e, e.MemberA)}
+			}
+			rec := whileLocked(t, e, e.MemberA.ID, func() <-chan *httptest.ResponseRecorder {
+				return e.Async(u, http.MethodPost, v1+"tokens/", obj{}, headers...)
+			}, c.revoke)
+			m := want(t, rec, c.code)
+			if c.detail != "" && m["detail"] != c.detail {
+				t.Errorf("detail = %v, want %q", m["detail"], c.detail)
+			}
+			// 撤銷的情境都不會留下 token：原本的被撤銷，也沒有建立新的。
+			var n int
+			if err := e.Pool.QueryRow(t.Context(), "SELECT count(*) FROM tokens").Scan(&n); err != nil || (c.code != http.StatusCreated) != (n == 0) {
+				t.Errorf("tokens = %d, %v", n, err)
+			}
+		})
+	}
+
+	// 修改自己的密碼也一樣：管理者重設之後，卡住的請求不能把密碼改回去。
+	e := apitest.New(t)
+	rec := whileLocked(t, e, e.MemberA.ID, func() <-chan *httptest.ResponseRecorder {
+		return e.Async(&e.MemberA, http.MethodPatch, v1+"users/"+id(e.MemberA.ID)+"/", obj{"password": "Attacker-pw-1"})
+	}, reset)
+	want(t, rec, http.StatusUnauthorized)
+	if _, err := e.IDs.Authenticate(t.Context(), "memberA", "Attacker-pw-1"); err == nil {
+		t.Error("the password was changed after the reset")
+	}
+}
+
+// 清理過期的 token 時略過其他交易鎖住的，不等待。
+func TestCleanupSkipsLocked(t *testing.T) {
+	e := apitest.New(t)
+	a, b := create(t, e, e.MemberA, v1, obj{}), create(t, e, e.MemberA, v1, obj{})
+	exec(t, e, "UPDATE tokens SET expires = now()")
+	tx, err := e.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck // 只用來鎖住
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM tokens WHERE id = $1 FOR UPDATE", a["id"]); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if n, err := auth.NewTokens(e.Pool, e.Settings).DeleteExpired(ctx); n != 1 || err != nil {
+		t.Errorf("DeleteExpired = %d, %v", n, err)
+	}
+	var left []int64
+	if err := tx.QueryRow(t.Context(), "SELECT array_agg(id) FROM tokens").Scan(&left); err != nil || len(left) != 1 || float64(left[0]) != a["id"] {
+		t.Errorf("tokens left = %v (deleted %v), %v", left, b["id"], err)
+	}
+}
+
+// controller API 的詳細頁與 personal_tokens/ 的 application 是唯讀，同 AWX。
+func TestApplicationReadOnly(t *testing.T) {
+	e := apitest.New(t)
+	tok := create(t, e, e.MemberA, v2, obj{})
+	sub := v2 + "users/" + id(e.MemberA.ID) + "/"
+	for _, c := range []struct {
+		path, method string
+		listed       bool
+	}{
+		{v2 + "tokens/", "POST", true}, {sub + "tokens/", "POST", true},
+		{tok["url"].(string), "PUT", false}, {sub + "personal_tokens/", "POST", false},
+		{v1 + "tokens/", "POST", true}, {v1 + "tokens/" + id(int64(tok["id"].(float64))) + "/", "PUT", true},
+	} {
+		m := want(t, e.Do(&e.MemberA, http.MethodOptions, c.path, nil), http.StatusOK)
+		fields, _ := m["actions"].(obj)[c.method].(obj)
+		if fields == nil || (fields["application"] != nil) != c.listed {
+			t.Errorf("OPTIONS %s %s: application listed = %t, want %t", c.path, c.method, !c.listed, c.listed)
+		}
+	}
 }

@@ -32,6 +32,11 @@ const (
 // shutdownTimeout 是收到停止訊號後，等待進行中的 request 完成的時間。
 const shutdownTimeout = 10 * time.Second
 
+// readTimeout 是讀取整個 request（含內容）的上限。驗證在讀取內容之前，送出請求的人可以停在內容中間，
+// 拖長驗證與處理之間的時間；寫入身分資料前會重新確認憑證（auth.Recheck），其他寫入以這個上限為準
+// （ADR 0032）。
+const readTimeout = time.Minute
+
 // cleanupInterval 是 worker 刪除過期的 session 與 token 的間隔。
 const cleanupInterval = 10 * time.Minute
 
@@ -120,6 +125,7 @@ func serveHTTP(ctx context.Context, ln net.Listener, handler http.Handler, logge
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       readTimeout,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 		// request 的 context 不可隨停止訊號取消，否則進行中的 request 會立刻失敗。

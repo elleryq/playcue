@@ -175,19 +175,32 @@ func (q *Queries) DeleteUser(ctx context.Context, id int64) (int64, error) {
 }
 
 const getUserPassword = `-- name: GetUserPassword :one
-SELECT id, password FROM users WHERE username = $1
+SELECT id, password, password_version FROM users WHERE username = $1
 `
 
 type GetUserPasswordRow struct {
-	ID       int64
-	Password *string
+	ID              int64
+	Password        *string
+	PasswordVersion int64
 }
 
+// password_version 與雜湊在同一個查詢中讀出：驗證通過的密碼就是這個版本。
 func (q *Queries) GetUserPassword(ctx context.Context, username string) (GetUserPasswordRow, error) {
 	row := q.db.QueryRow(ctx, getUserPassword, username)
 	var i GetUserPasswordRow
-	err := row.Scan(&i.ID, &i.Password)
+	err := row.Scan(&i.ID, &i.Password, &i.PasswordVersion)
 	return i, err
+}
+
+const getUserPasswordVersion = `-- name: GetUserPasswordVersion :one
+SELECT password_version FROM users WHERE id = $1
+`
+
+func (q *Queries) GetUserPasswordVersion(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, getUserPasswordVersion, id)
+	var password_version int64
+	err := row.Scan(&password_version)
+	return password_version, err
 }
 
 const lockUsers = `-- name: LockUsers :many
@@ -236,7 +249,8 @@ func (q *Queries) RehashUserPassword(ctx context.Context, arg RehashUserPassword
 }
 
 const setUserPassword = `-- name: SetUserPassword :execrows
-UPDATE users SET password = $1, modified = now(), modified_by_id = $2 WHERE id = $3
+UPDATE users SET password = $1, password_version = password_version + 1, modified = now(), modified_by_id = $2
+WHERE id = $3
 `
 
 type SetUserPasswordParams struct {

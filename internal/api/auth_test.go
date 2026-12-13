@@ -380,7 +380,7 @@ func TestHeaderBeforeSession(t *testing.T) {
 func TestTokenBeforeSession(t *testing.T) {
 	e := newAuthEnv(t)
 	cookie := e.login(t)
-	_, value, err := auth.NewTokens(e.pool, e.settings).Create(t.Context(), e.alice.ID, auth.ScopeWrite, "")
+	_, value, err := auth.NewTokens(e.pool, e.settings).Create(t.Context(), &auth.Identity{User: e.alice}, auth.ScopeWrite, "")
 	if err != nil {
 		t.Fatal(err)
 	}

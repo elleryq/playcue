@@ -97,16 +97,17 @@ type Token struct {
 }
 
 type User struct {
-	ID           int64
-	Username     string
-	Email        string
-	FirstName    string
-	LastName     string
-	Password     *string
-	IsSuperuser  bool
-	LastLogin    *time.Time
-	Created      time.Time
-	Modified     time.Time
-	CreatedByID  *int64
-	ModifiedByID *int64
+	ID              int64
+	Username        string
+	Email           string
+	FirstName       string
+	LastName        string
+	Password        *string
+	IsSuperuser     bool
+	LastLogin       *time.Time
+	Created         time.Time
+	Modified        time.Time
+	CreatedByID     *int64
+	ModifiedByID    *int64
+	PasswordVersion int64
 }

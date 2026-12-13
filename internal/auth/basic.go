@@ -38,7 +38,7 @@ func (b *Basic) Authenticate(r *http.Request) (*Identity, error) {
 	if perr != nil {
 		return nil, perr
 	}
-	u, err := b.Users.Authenticate(ctx, username, pw)
+	u, version, err := b.Users.AuthenticateVersion(ctx, username, pw)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
 		logFailure(r, b.Logger, MethodBasic, username)
 		return nil, ErrInvalidCredentials
@@ -46,7 +46,7 @@ func (b *Basic) Authenticate(r *http.Request) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{User: u, Method: MethodBasic}, nil
+	return &Identity{User: u, Method: MethodBasic, PasswordVersion: version}, nil
 }
 
 // parseBasic 解析 Authorization header 以空白分開的欄位（第一個是 "Basic"）。

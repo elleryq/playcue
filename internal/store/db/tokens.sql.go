@@ -108,13 +108,26 @@ func (q *Queries) GetValidToken(ctx context.Context, arg GetValidTokenParams) (G
 	return i, err
 }
 
-const lockTokenActor = `-- name: LockTokenActor :one
-SELECT id FROM users WHERE id = $1 FOR KEY SHARE
+const lockToken = `-- name: LockToken :one
+SELECT id FROM tokens WHERE id = $1 FOR KEY SHARE
 `
 
-// 修改 token 之前先鎖住 modified_by 的使用者，鎖的順序才會是使用者、token（見 Tokens.Update）。
-func (q *Queries) LockTokenActor(ctx context.Context, id int64) (int64, error) {
-	row := q.db.QueryRow(ctx, lockTokenActor, id)
+// 在交易中鎖住 token 直到交易結束：擋住撤銷，但不擋 last_used 的更新（見 auth.Recheck）。
+func (q *Queries) LockToken(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockToken, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const lockTokenUser = `-- name: LockTokenUser :one
+SELECT id FROM users WHERE id = $1 FOR SHARE
+`
+
+// 建立、修改 token 之前先鎖住使用者，鎖的順序才會是使用者、token（見 Tokens.Create、Tokens.Update）。
+// FOR SHARE 也擋住修改密碼，Basic 的 password_version 在交易結束前不會改變。
+func (q *Queries) LockTokenUser(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockTokenUser, id)
 	var id_2 int64
 	err := row.Scan(&id_2)
 	return id_2, err

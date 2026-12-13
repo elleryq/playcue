@@ -37,7 +37,9 @@ type tokenJSON struct {
 const tokenScopeHelp = "Allowed scopes, further restricts user's permissions. " +
 	"Must be a simple space-separated string with allowed scopes ['read', 'write']."
 
-func tokenFields() []render.Field {
+// tokenFields 是 OAuth2TokenSerializer 的欄位；application 是否唯讀由 appReadOnly 決定。AWX 的
+// OAuth2TokenDetailSerializer（詳細頁）與 UserPersonalTokenSerializer（personal_tokens/）把它列為唯讀。
+func tokenFields(appReadOnly bool) []render.Field {
 	return append(commonFields("o_auth2_access_token", "Access Token", true),
 		field("description", render.FieldInfo{
 			Type: "string", Label: "Description", HelpText: "Optional description of this access token.",
@@ -48,7 +50,7 @@ func tokenFields() []render.Field {
 		}),
 		field("token", render.FieldInfo{Type: "string", ReadOnly: true, Label: "Token", Filterable: new(false)}),
 		field("refresh_token", render.FieldInfo{Type: "string", ReadOnly: true, Label: "Refresh token", Filterable: new(false)}),
-		field("application", render.FieldInfo{Type: "id", Label: "Application", Filterable: new(true)}),
+		field("application", render.FieldInfo{Type: "id", ReadOnly: appReadOnly, Label: "Application", Filterable: new(true)}),
 		field("expires", render.FieldInfo{Type: "datetime", ReadOnly: true, Label: "Expires", Filterable: new(true)}),
 		field("scope", render.FieldInfo{
 			Type: "string", Label: "Scope", HelpText: tokenScopeHelp, Filterable: new(true), HasDefault: true, Default: "write",
@@ -61,7 +63,8 @@ func (s *Server) registerTokens(mux *http.ServeMux, prefix string, users *resour
 	tokenapi.Register(mux, &tokenapi.Server{
 		API: s.api, Ops: s.ops, Tokens: s.Tokens,
 		ListName: "OAuth2 Tokens", DetailName: "OAuth Token Detail",
-		Fields: tokenFields(), Render: renderToken, AWX: true,
+		Fields: tokenFields(false), DetailFields: tokenFields(true), PersonalFields: tokenFields(true),
+		Render: renderToken, AWX: true,
 	}, prefix, users, func(u user) int64 { return u.ID }, true)
 }
 

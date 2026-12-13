@@ -39,7 +39,9 @@ token 的值與儲存方式：
 
 - **值**是 `playcue_pat_` 加上 `crypto/rand` 的 `rand.Text()`（base32，至少 128 位元）。只在建立的回應中出現一次，之後的回應是遮蔽的字串（controller API `************`，gateway API `$encrypted$`，各同上游）。
 - **`tokens` 表**存 SHA-256、使用者、scope、說明、到期時間與最後使用時間。`application_id` 目前都是 NULL，加入 OAuth2 application 時再加外鍵。
-- **有效期間**由設定 `OAUTH2_PROVIDER` 的 `ACCESS_TOKEN_EXPIRE_SECONDS` 決定，建立時計算，之後修改設定不影響既有的 token。預設 1000 年，同 AWX，也是上限。AWX 的其他 key 屬於 OAuth2 application，目前不接受。
+- **有效期間**由設定 `OAUTH2_PROVIDER` 的 `ACCESS_TOKEN_EXPIRE_SECONDS` 決定，建立時計算，之後修改設定不影響既有的 token。預設 1000 年，同 AWX，也是上限。
+  - AWX 的其他 key 屬於 OAuth2 application，目前寫入時拒絕；讀取時忽略，之後的版本加入 key 時，滾動升級或回退中的舊版仍讀得到有效秒數。
+  - 資料庫中的有效秒數不合格時，建立 token 失敗（500），不改用預設值：預設值是最寬鬆的，退回去會讓管理者設定的限制失效。
 - **`last_used`** 最多每分鐘更新一次，避免每個請求都寫入資料庫。
 - worker 每 10 分鐘刪除過期的 token，與 session 相同。
 
@@ -52,6 +54,16 @@ token 的值與儲存方式：
 | C | 一律撤銷 | 最安全 | 每次換密碼都要重建 CI 的 token |
 
 採用 B。撤銷與修改密碼在同一個交易中，不論原本的密碼是否相同。controller API 沒有修改密碼的請求（`password` 是空字串或 `$encrypted$`）不撤銷。
+
+### 驗證之後撤銷的憑證
+
+驗證在讀取請求內容之前。送出請求的人可以停在內容中間，等管理者重設密碼或撤銷 token 之後再送完；不處理的話，這個請求仍以原本的憑證建立 token，或把密碼改回去。
+
+- **寫入前重新確認憑證**：建立 token，以及經過 `identityapi` 的身分寫入（使用者、角色、角色的指派），在交易中鎖住使用者之後確認這次請求的憑證還有效，無效時回 401（與操作期間使用者被刪除相同）：
+  - token、session：資料列還在，以 `FOR KEY SHARE` 鎖到交易結束，撤銷要等寫入完成。
+  - Basic：密碼的版本沒有改變。`users.password_version` 每次修改密碼加 1（重新雜湊同一個密碼不算），驗證時與雜湊在同一個查詢中讀出。
+  - 鎖的順序是使用者、session 或 token，與修改密碼時刪除它們相同。
+- **讀取請求的上限**：`http.Server.ReadTimeout` 為 1 分鐘。其他寫入（例如修改組織）不重新確認，撤銷之後最多再完成 1 分鐘內開始的請求。
 
 ### 驗證
 
@@ -77,7 +89,7 @@ token 的值與儲存方式：
 - **只能替自己建立**。對其他使用者的子端點 POST 回 403，superuser 也一樣。AWX 會忽略路徑中的使用者，建立發出請求的人的 token，容易誤會。
 - `personal_tokens/` 列出路徑中的使用者的 token；AWX 一律列出發出請求的人的。
 - **PUT 沒有 `scope` 時保留原本的值**。設回預設值會讓 `read` 的 token 變成 `write`。
-- `application` 只接受 null，其他值的錯誤是物件不存在。`refresh_token` 一律是 null。
+- `application` 只接受 null，其他值的錯誤是物件不存在。controller API 的詳細頁與 `personal_tokens/` 忽略它，OPTIONS 也列為唯讀，同 AWX。`refresh_token` 一律是 null。
 - 還沒有 application 時不提供 `authorized_tokens/`。
 
 ## 後果
@@ -85,8 +97,9 @@ token 的值與儲存方式：
 - 讀得到資料庫或備份的人不能使用其中的 token。遺失 token 的值時只能重新建立。
 - 預設的有效期間等於不會過期。需要限制時由管理者修改設定。
 - **自己修改密碼不會撤銷 token**（session 會）。因為外洩而自己換密碼時，要另外撤銷 token。刪除使用者時 token 一併刪除。
-- 管理者重設密碼的同時，該使用者已經通過驗證的請求仍可能在之後建立 token。時間窗很短，但處理外洩的帳號時，重設後要再確認一次他的 `tokens/`。
-- 鎖的順序是使用者、token：修改 token 前先以 `FOR KEY SHARE` 鎖住 actor。
+- 重設密碼或撤銷 token 之後，不能再以原本的憑證取得新的 token 或修改身分資料。其他寫入在 1 分鐘內仍可能完成。
+- 讀取整個請求超過 1 分鐘的客戶端會失敗。目前的請求內容上限是 10 MiB，之後有上傳大檔案的端點時要另外決定。
+- 鎖的順序是使用者、token：建立與修改 token 前先以 `FOR SHARE` 鎖住使用者。建立 token 與身分寫入多一次查詢。
 - `write` 的 token 可以再建立其他 token，所以撤銷外洩的 token 之後，要檢查同一個使用者的其他 token。
 - 每個帶 token 的請求多兩次查詢（token 與使用者）。
 - LDAP、OIDC 的使用者能不能建立 token（AWX 的 `ALLOW_OAUTH2_FOR_EXTERNAL_USERS`），在加入這些驗證方式時決定。
