@@ -59,7 +59,9 @@ make image                     # 以 deploy/container/Containerfile 建置映像
 
   升級 receptor 時要跑這個測試。
 
-CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat` 並行，通過後跑 `build`。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
+- `test/compat/collections/`：以 `ansible.platform` 與 `awx.awx` collection（GPL-3.0，只在測試時安裝到 `.cache/collections`，版本固定在 `requirements.yml`）對實際的 playcue 做相容測試，Basic 與 token 各跑一次（`awx.awx` 以 Basic 換 token 後都用 token，controller API 的 Basic 另外以 `uri` 檢查）。修改之後以相同的參數再執行一次確認沒有變更，權限不足的檢查要讓只有被測的那一項會擋（例如 read token 用 superuser 的）。`run.sh` 讀取 `PLAYCUE_COMPAT_URL`／`_USERNAME`／`_PASSWORD`（已啟動的 playcue 與 superuser），本機的執行方式見該目錄的 README。修改身分、RBAC、token 端點的行為時要跑這個測試。
+
+CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat`、`collection-compat` 並行，通過後跑 `build`。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。`collection-compat` 建置並啟動 playcue（PostgreSQL service）後執行 `test/compat/collections/run.sh`，playcue 的 log 保留為 artifact。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
 ## 程式結構
 
@@ -149,6 +151,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - receptor 的 log hook 是全域的，只註冊一次，以 atomic 指標切換 logger；`Config.Logger` 為 nil 時不輸出（不用 `slog.Default()`）。
     - 只有這個套件可以 import receptor 的套件，由 `.golangci.yml` 的 depguard 規則檢查。
   - `executortest/`：在本機執行 `ansible-runner worker` 的 `Local`，只用於測試，不可接到 serve（ADR 0004）。worker 的 stdout／stderr 寫到檔案（不用 pipe，避免被繼承 fd 的子行程拖住 `Wait`），並自成 process group，Release 與取消逾時時結束整個 group。單元測試以測試執行檔本身當假的 worker（`TestMain` 加上 `PLAYCUE_FAKE_WORKER`）。
+- `test/compat/collections/`：collection 相容測試的 playbook（見「建置與測試」），不是 Go 套件。
 - `test/poc/receptor/`：內嵌 receptor 套件的 PoC（ADR 0021），是獨立的 Go module（有自己的 `go.mod`，以 `replace` 引用本 repo），不在 `./...`、lint 與 CI 內。執行方式見該目錄的 README。正式的執行器是 `internal/executor/receptor`。
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
