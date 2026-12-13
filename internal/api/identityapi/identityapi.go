@@ -28,6 +28,7 @@ type Service struct {
 	Users    *identity.Service
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
+	Tokens   *auth.Tokens
 }
 
 // CurrentUser 回傳發出請求的使用者。endpoint 已經確認請求通過驗證；沒有驗證時回傳零值。

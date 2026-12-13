@@ -43,6 +43,16 @@ token 的值與儲存方式：
 - **`last_used`** 最多每分鐘更新一次，避免每個請求都寫入資料庫。
 - worker 每 10 分鐘刪除過期的 token，與 session 相同。
 
+### 修改密碼時的 token
+
+| 選項 | 做法 | 優點 | 缺點 |
+| --- | --- | --- | --- |
+| A | 不撤銷，同 AWX | 換密碼不影響 CI | 帳號外洩時，重設密碼擋不住已經建立的 token |
+| B | 管理者重設別人的密碼時撤銷他所有的 token，自己修改時不撤銷 | 處理外洩的帳號時一次完成；定期換密碼不影響 CI | 使用者只是忘記密碼時，也要重新建立 token |
+| C | 一律撤銷 | 最安全 | 每次換密碼都要重建 CI 的 token |
+
+採用 B。撤銷與修改密碼在同一個交易中，不論原本的密碼是否相同。controller API 沒有修改密碼的請求（`password` 是空字串或 `$encrypted$`）不撤銷。
+
 ### 驗證
 
 - 順序是 Basic、token、session。token 不檢查 CSRF、不建立 session、不更新使用者的 `last_login`。
@@ -74,7 +84,9 @@ token 的值與儲存方式：
 
 - 讀得到資料庫或備份的人不能使用其中的 token。遺失 token 的值時只能重新建立。
 - 預設的有效期間等於不會過期。需要限制時由管理者修改設定。
-- **修改密碼不會撤銷 token**，同 AWX（session 會）。帳號外洩時要另外撤銷它的 token。刪除使用者時 token 一併刪除。
+- **自己修改密碼不會撤銷 token**（session 會）。因為外洩而自己換密碼時，要另外撤銷 token。刪除使用者時 token 一併刪除。
+- 管理者重設密碼的同時，該使用者已經通過驗證的請求仍可能在之後建立 token。時間窗很短，但處理外洩的帳號時，重設後要再確認一次他的 `tokens/`。
+- 鎖的順序是使用者、token：修改 token 前先以 `FOR KEY SHARE` 鎖住 actor。
 - `write` 的 token 可以再建立其他 token，所以撤銷外洩的 token 之後，要檢查同一個使用者的其他 token。
 - 每個帶 token 的請求多兩次查詢（token 與使用者）。
 - LDAP、OIDC 的使用者能不能建立 token（AWX 的 `ALLOW_OAUTH2_FOR_EXTERNAL_USERS`），在加入這些驗證方式時決定。

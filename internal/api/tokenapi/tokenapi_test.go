@@ -424,3 +424,70 @@ func TestLastUsedAndCleanup(t *testing.T) {
 		t.Errorf("Create for a missing user: %v", err)
 	}
 }
+
+// 管理者重設別人的密碼時撤銷他所有的 token；自己修改、沒有修改密碼或請求失敗時不撤銷。
+func TestPasswordReset(t *testing.T) {
+	for _, prefix := range []string{v2, v1} {
+		t.Run(prefix, func(t *testing.T) {
+			e := apitest.New(t)
+			mine, other := create(t, e, e.MemberA, prefix, obj{}), create(t, e, e.Super, prefix, obj{})
+			create(t, e, e.MemberA, prefix, obj{"scope": "read"})
+			url := prefix + "users/" + id(e.MemberA.ID) + "/"
+			status := func(m obj) int {
+				return e.Do(nil, http.MethodGet, prefix+"me/", nil, bearer(m)).Code
+			}
+			for _, c := range []struct {
+				u    identity.User
+				body obj
+				code int
+			}{
+				{e.MemberA, obj{"password": "Changed-pw-1"}, http.StatusOK},
+				{e.Super, obj{"first_name": "x"}, http.StatusOK},
+				{e.Super, obj{"password": "$encrypted$"}, http.StatusOK},
+				{e.Super, obj{"password": "Changed-pw-2", "username": ""}, http.StatusBadRequest},
+				{e.Auditor, obj{"password": "Changed-pw-2"}, http.StatusForbidden},
+			} {
+				if prefix == v1 && c.body["password"] == "$encrypted$" {
+					continue // 只有 controller API 以它表示不修改
+				}
+				want(t, e.Do(&c.u, http.MethodPatch, url, c.body), c.code)
+				if got := status(mine); got != http.StatusOK {
+					t.Fatalf("%s %v: token = %d", c.u.Username, c.body, got)
+				}
+			}
+			want(t, e.Do(&e.Super, http.MethodPatch, url, obj{"password": "Changed-pw-3"}), http.StatusOK)
+			if got := status(mine); got != http.StatusUnauthorized {
+				t.Errorf("token after a reset = %d", got)
+			}
+			if got := status(other); got != http.StatusOK {
+				t.Errorf("token of the administrator = %d", got)
+			}
+			if got := ids(want(t, e.Do(&e.Super, http.MethodGet, url+"tokens/", nil), http.StatusOK)); len(got) != 0 {
+				t.Errorf("tokens after a reset = %v", got)
+			}
+		})
+	}
+}
+
+// 修改 token 時先鎖住使用者：等待使用者的鎖時不能已經鎖住 token，否則會與重設密碼的交易 deadlock。
+func TestUpdateLockOrder(t *testing.T) {
+	e := apitest.New(t)
+	tok := create(t, e, e.MemberA, v1, obj{})
+	tx, err := e.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context()) //nolint:errcheck // commit 之後沒有作用
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM users WHERE id = ANY ($1) ORDER BY id FOR UPDATE", []int64{e.MemberA.ID, e.Super.ID}); err != nil {
+		t.Fatal(err)
+	}
+	done := e.Async(&e.Super, http.MethodPatch, tok["url"].(string), obj{"description": "x"})
+	e.WaitForLockWaiters(1)
+	if _, err := auth.NewTokens(e.Pool, e.Settings).WithTx(tx).DeleteUser(t.Context(), e.MemberA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want(t, e.Await(done), http.StatusNotFound)
+}

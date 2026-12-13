@@ -93,16 +93,27 @@ func ParseScope(s string) (string, bool) {
 	return strings.Join(words, " "), len(words) > 0
 }
 
+// TokenDB 是 Tokens 使用的連線：*pgxpool.Pool 或 pgx.Tx。
+type TokenDB interface {
+	db.DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
 // Tokens 存取存在 PostgreSQL 的 personal access token。可以同時在多個 goroutine 中使用。
 type Tokens struct {
-	conn     db.DBTX
+	conn     TokenDB
 	q        *db.Queries
 	settings *settings.Store
 }
 
 // NewTokens 建立 Tokens。st 提供有效期間（OAUTH2_PROVIDER），只在建立 token 時使用。
-func NewTokens(conn db.DBTX, st *settings.Store) *Tokens {
+func NewTokens(conn TokenDB, st *settings.Store) *Tokens {
 	return &Tokens{conn: conn, q: db.New(conn), settings: st}
+}
+
+// WithTx 回傳在交易 tx 中執行的 Tokens，例如重設密碼與撤銷 token 在同一個交易中。
+func (t *Tokens) WithTx(tx pgx.Tx) *Tokens {
+	return &Tokens{conn: tx, q: t.q.WithTx(tx), settings: t.settings}
 }
 
 // List 回傳符合查詢（以 TokenSchema 組成）的一頁 token，含還沒有刪除的過期 token。
@@ -140,13 +151,26 @@ type TokenChanges struct {
 	Scope       *string // ParseScope 的結果
 }
 
-// Update 修改 token。不存在時回傳 core.ErrNotFound。
+// Update 修改 token。不存在時回傳 core.ErrNotFound；actor 已經被刪除時回傳 core.ErrUnknownActor。
+//
+// 先鎖住 actor 再修改 token：重設密碼的交易先鎖住使用者（含 actor）、再刪除 token，順序相反時
+// modified_by 的外鍵檢查會與它 deadlock。
 func (t *Tokens) Update(ctx context.Context, actor *int64, id int64, c TokenChanges) error {
-	n, err := t.q.UpdateToken(ctx, db.UpdateTokenParams{ID: id, Description: c.Description, Scope: c.Scope, ActorID: actor})
-	if err != nil {
-		return tokenError(err)
-	}
-	return notFoundIfZero(n)
+	return pgx.BeginFunc(ctx, t.conn, func(tx pgx.Tx) error {
+		q := t.q.WithTx(tx)
+		if actor != nil {
+			if _, err := q.LockTokenActor(ctx, *actor); errors.Is(err, pgx.ErrNoRows) {
+				return core.ErrUnknownActor
+			} else if err != nil {
+				return err
+			}
+		}
+		n, err := q.UpdateToken(ctx, db.UpdateTokenParams{ID: id, Description: c.Description, Scope: c.Scope, ActorID: actor})
+		if err != nil {
+			return tokenError(err)
+		}
+		return notFoundIfZero(n)
+	})
 }
 
 // Delete 刪除（撤銷）token。不存在時回傳 core.ErrNotFound。
@@ -156,6 +180,11 @@ func (t *Tokens) Delete(ctx context.Context, id int64) error {
 		return err
 	}
 	return notFoundIfZero(n)
+}
+
+// DeleteUser 刪除（撤銷）使用者所有的 token，回傳刪除的數量。在交易中要先鎖住使用者。
+func (t *Tokens) DeleteUser(ctx context.Context, userID int64) (int64, error) {
+	return t.q.DeleteUserTokens(ctx, userID)
 }
 
 func notFoundIfZero(n int64) error {

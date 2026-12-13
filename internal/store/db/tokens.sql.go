@@ -41,9 +41,10 @@ func (q *Queries) CreateToken(ctx context.Context, arg CreateTokenParams) (int64
 }
 
 const deleteExpiredTokens = `-- name: DeleteExpiredTokens :execrows
-DELETE FROM tokens WHERE expires <= now()
+DELETE FROM tokens WHERE id IN (SELECT t.id FROM tokens t WHERE t.expires <= now() FOR UPDATE SKIP LOCKED)
 `
 
+// 略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token 的交易互相等待；留到下一輪。
 func (q *Queries) DeleteExpiredTokens(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteExpiredTokens)
 	if err != nil {
@@ -58,6 +59,18 @@ DELETE FROM tokens WHERE id = $1
 
 func (q *Queries) DeleteToken(ctx context.Context, id int64) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteToken, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteUserTokens = `-- name: DeleteUserTokens :execrows
+DELETE FROM tokens WHERE user_id = $1
+`
+
+func (q *Queries) DeleteUserTokens(ctx context.Context, userID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteUserTokens, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -93,6 +106,18 @@ func (q *Queries) GetValidToken(ctx context.Context, arg GetValidTokenParams) (G
 		&i.Stale,
 	)
 	return i, err
+}
+
+const lockTokenActor = `-- name: LockTokenActor :one
+SELECT id FROM users WHERE id = $1 FOR KEY SHARE
+`
+
+// 修改 token 之前先鎖住 modified_by 的使用者，鎖的順序才會是使用者、token（見 Tokens.Update）。
+func (q *Queries) LockTokenActor(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockTokenActor, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
 }
 
 const touchToken = `-- name: TouchToken :exec

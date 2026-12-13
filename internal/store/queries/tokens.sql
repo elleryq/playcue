@@ -27,5 +27,13 @@ WHERE id = @id;
 -- name: DeleteToken :execrows
 DELETE FROM tokens WHERE id = @id;
 
+-- name: DeleteUserTokens :execrows
+DELETE FROM tokens WHERE user_id = @user_id;
+
+-- name: LockTokenActor :one
+-- 修改 token 之前先鎖住 modified_by 的使用者，鎖的順序才會是使用者、token（見 Tokens.Update）。
+SELECT id FROM users WHERE id = @id FOR KEY SHARE;
+
 -- name: DeleteExpiredTokens :execrows
-DELETE FROM tokens WHERE expires <= now();
+-- 略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token 的交易互相等待；留到下一輪。
+DELETE FROM tokens WHERE id IN (SELECT t.id FROM tokens t WHERE t.expires <= now() FOR UPDATE SKIP LOCKED);
