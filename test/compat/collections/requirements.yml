@@ -1,0 +1,10 @@
+---
+# 相容測試使用的 collection（GPL-3.0）。只在測試時安裝到 .cache/，不放進 repo。
+# 升級時一併確認測試的內容（見 README.md）。
+collections:
+  # 不在公開的 Galaxy 上，從 GitHub 的 tag 安裝。
+  - name: https://github.com/ansible/ansible.platform.git
+    type: git
+    version: v2.7.20260930
+  - name: awx.awx
+    version: 24.6.1

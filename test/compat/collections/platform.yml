@@ -1,0 +1,545 @@
+---
+# ansible.platform 的身分與 RBAC 模組對 gateway API 的相容測試（#26）。
+#
+# 連線資訊由環境變數提供（見 run.sh）；-e auth=basic|token 選擇驗證方式，token 時以 superuser 的 Basic 先建立 token。
+- name: 準備
+  hosts: localhost
+  gather_facts: false
+  vars:
+    auth: basic
+  tasks:
+    - name: 檢查參數
+      ansible.builtin.assert:
+        that:
+          - auth in ['basic', 'token']
+          - lookup('ansible.builtin.env', 'PLAYCUE_COMPAT_URL') != ''
+          - lookup('ansible.builtin.env', 'PLAYCUE_COMPAT_USERNAME') != ''
+          - lookup('ansible.builtin.env', 'PLAYCUE_COMPAT_PASSWORD') != ''
+        quiet: true
+
+    - name: 測試物件的名稱前綴（每次執行都不同，重複執行不會互相影響）與連線資訊
+      ansible.builtin.set_fact:
+        playcue_url: "{{ lookup('ansible.builtin.env', 'PLAYCUE_COMPAT_URL') }}"
+        playcue_admin_username: "{{ lookup('ansible.builtin.env', 'PLAYCUE_COMPAT_USERNAME') }}"
+        playcue_admin_password: "{{ lookup('ansible.builtin.env', 'PLAYCUE_COMPAT_PASSWORD') }}"
+        p: "plat-{{ auth }}-{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_lowercase', 'digits'], length=6) }}"
+        plain_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=20) }}"
+
+    - name: 以 Basic 建立 superuser 的 token
+      ansible.platform.token:
+        aap_hostname: "{{ playcue_url }}"
+        aap_username: "{{ playcue_admin_username }}"
+        aap_password: "{{ playcue_admin_password }}"
+        description: "{{ p }} admin"
+        scope: [write]
+      register: admin_token
+      when: auth == 'token'
+
+    - name: 連線設定
+      ansible.builtin.set_fact:
+        admin_auth: >-
+          {{ {'aap_token': admin_token.ansible_facts.aap_token.token} if auth == 'token'
+             else {'aap_username': playcue_admin_username, 'aap_password': playcue_admin_password} }}
+
+- name: superuser 的操作
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    group/ansible.platform.gateway:
+      aap_hostname: "{{ playcue_url }}"
+      aap_username: "{{ admin_auth.aap_username | default(omit) }}"
+      aap_password: "{{ admin_auth.aap_password | default(omit) }}"
+      aap_token: "{{ admin_auth.aap_token | default(omit) }}"
+  tasks:
+    # organization
+    - name: 建立組織
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        description: first
+      register: r
+    - name: 再次建立組織（沒有變更）
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        description: first
+      register: r2
+    - name: 修改組織
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        description: second
+      register: r3
+    - name: 建立第二個組織並改名
+      ansible.platform.organization:
+        name: "{{ p }}-org2-old"
+      register: r4
+    - name: 改名
+      ansible.platform.organization:
+        name: "{{ p }}-org2-old"
+        new_name: "{{ p }}-org2"
+      register: r5
+    - name: 組織已存在
+      ansible.platform.organization:
+        name: "{{ p }}-org2"
+        state: exists
+      register: r6
+    - name: 檢查組織
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r2 is not changed
+          - r3 is changed
+          - r5 is changed
+          - r6 is not changed
+          - r.id == r3.id
+          - r4.id == r5.id
+    - name: 記住組織的 id
+      ansible.builtin.set_fact:
+        org_id: "{{ r.id }}"
+        org2_id: "{{ r4.id }}"
+
+    # team
+    - name: 建立團隊
+      ansible.platform.team:
+        name: "{{ p }}-team"
+        organization: "{{ p }}-org"
+      register: r
+    - name: 再次建立團隊（沒有變更）
+      ansible.platform.team:
+        name: "{{ p }}-team"
+        organization: "{{ p }}-org"
+      register: r2
+    - name: 修改團隊
+      ansible.platform.team:
+        name: "{{ p }}-team"
+        organization: "{{ p }}-org"
+        description: changed
+      register: r3
+    - name: 建立第二個團隊
+      ansible.platform.team:
+        name: "{{ p }}-team2"
+        organization: "{{ p }}-org"
+      register: r4
+    - name: 改名並移到第二個組織
+      ansible.platform.team:
+        name: "{{ p }}-team2"
+        organization: "{{ p }}-org"
+        new_name: "{{ p }}-team3"
+        new_organization: "{{ p }}-org2"
+      register: r5
+    - name: 移動後的團隊（沒有變更）
+      ansible.platform.team:
+        name: "{{ p }}-team3"
+        organization: "{{ p }}-org2"
+      register: r6
+    - name: 檢查團隊
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r2 is not changed
+          - r3 is changed
+          - r5 is changed
+          - r6 is not changed
+          - r4.team.id == r6.team.id
+    - name: 記住團隊的 id
+      ansible.builtin.set_fact:
+        team_id: "{{ r.id }}"
+
+    # user
+    - name: 建立使用者
+      ansible.platform.user:
+        username: "{{ p }}-user"
+        password: "{{ plain_password }}"
+        email: "{{ p }}@example.com"
+        first_name: First
+      register: r
+    - name: 再次建立使用者（不更新密碼，沒有變更）
+      ansible.platform.user:
+        username: "{{ p }}-user"
+        password: "{{ plain_password }}"
+        update_secrets: false
+        email: "{{ p }}@example.com"
+        first_name: First
+      register: r2
+    - name: 修改使用者
+      ansible.platform.user:
+        username: "{{ p }}-user"
+        first_name: Second
+        last_name: Last
+      register: r3
+    - name: 建立 superuser
+      ansible.platform.user:
+        username: "{{ p }}-super"
+        is_superuser: true
+      register: r4
+    - name: 檢查使用者
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r2 is not changed
+          - r3 is changed
+          - r4 is changed
+          - r.id == r3.id
+
+    # role_definition
+    - name: 建立角色
+      ansible.platform.role_definition:
+        name: "{{ p }}-role"
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+      register: r
+    - name: 再次建立角色（沒有變更）
+      ansible.platform.role_definition:
+        name: "{{ p }}-role"
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+      register: r2
+    - name: 修改角色
+      ansible.platform.role_definition:
+        name: "{{ p }}-role"
+        content_type: shared.organization
+        description: changed
+        permissions: [shared.view_organization, shared.member_organization]
+      register: r3
+    - name: 建立指派給團隊的角色（團隊不能指派含 member_organization 的角色）
+      ansible.platform.role_definition:
+        name: "{{ p }}-viewer"
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+    - name: 建立要刪除的角色
+      ansible.platform.role_definition:
+        name: "{{ p }}-role-tmp"
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+    - name: 刪除角色
+      ansible.platform.role_definition:
+        name: "{{ p }}-role-tmp"
+        # 模組在刪除時也要求這兩個參數。
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+        state: absent
+      register: r4
+    - name: 再次刪除角色（沒有變更）
+      ansible.platform.role_definition:
+        name: "{{ p }}-role-tmp"
+        # 模組在刪除時也要求這兩個參數。
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+        state: absent
+      register: r5
+    - name: 檢查角色
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r2 is not changed
+          - r3 is changed
+          - r4 is changed
+          - r5 is not changed
+
+    # role_user_assignment
+    - name: 指派組織的成員
+      ansible.platform.role_user_assignment:
+        role_definition: Organization Member
+        user: "{{ p }}-user"
+        object_id: "{{ org_id }}"
+      register: r
+    - name: 再次指派（沒有變更）
+      ansible.platform.role_user_assignment:
+        role_definition: Organization Member
+        user: "{{ p }}-user"
+        object_id: "{{ org_id }}"
+      register: r2
+    - name: 一次指派多個物件
+      ansible.platform.role_user_assignment:
+        role_definition: "{{ p }}-role"
+        user: "{{ p }}-user"
+        object_ids: ["{{ org_id }}", "{{ org2_id }}"]
+      register: r3
+    - name: 指派全域角色
+      ansible.platform.role_user_assignment:
+        role_definition: Platform Auditor
+        user: "{{ p }}-user"
+      register: r4
+    - name: 撤銷全域角色
+      ansible.platform.role_user_assignment:
+        role_definition: Platform Auditor
+        user: "{{ p }}-user"
+        state: absent
+      register: r5
+    - name: 再次撤銷（沒有變更）
+      ansible.platform.role_user_assignment:
+        role_definition: Platform Auditor
+        user: "{{ p }}-user"
+        state: absent
+      register: r6
+    - name: 檢查使用者的指派
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r2 is not changed
+          - r3 is changed
+          - r4 is changed
+          - r5 is changed
+          - r6 is not changed
+    - name: 以 API 確認組織的成員
+      ansible.builtin.uri:
+        url: "{{ playcue_url }}/api/gateway/v1/organizations/{{ org_id }}/users/?username={{ p }}-user"
+        headers: "{{ api_headers }}"
+        force_basic_auth: "{{ auth == 'basic' }}"
+        url_username: "{{ admin_auth.aap_username | default(omit) }}"
+        url_password: "{{ admin_auth.aap_password | default(omit) }}"
+      vars:
+        api_headers: "{{ {'Authorization': 'Bearer ' + admin_auth.aap_token} if auth == 'token' else {} }}"
+      register: members
+    - name: 檢查組織的成員
+      ansible.builtin.assert:
+        that: members.json.count == 1
+
+    # role_team_assignment
+    - name: 指派團隊的角色
+      ansible.platform.role_team_assignment:
+        role_definition: "{{ p }}-viewer"
+        team: "{{ p }}-team"
+        object_id: "{{ org_id }}"
+      register: r
+    - name: 再次指派（沒有變更）
+      ansible.platform.role_team_assignment:
+        role_definition: "{{ p }}-viewer"
+        team: "{{ p }}-team"
+        object_id: "{{ org_id }}"
+      register: r2
+    - name: 撤銷團隊的角色
+      ansible.platform.role_team_assignment:
+        role_definition: "{{ p }}-viewer"
+        team: "{{ p }}-team"
+        object_id: "{{ org_id }}"
+        state: absent
+      register: r3
+    - name: 再次撤銷（沒有變更）
+      ansible.platform.role_team_assignment:
+        role_definition: "{{ p }}-viewer"
+        team: "{{ p }}-team"
+        object_id: "{{ org_id }}"
+        state: absent
+      register: r4
+    - name: 檢查團隊的指派
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r2 is not changed
+          - r3 is changed
+          - r4 is not changed
+
+    # token
+    - name: 建立 token
+      ansible.platform.token:
+        description: "{{ p }} temp"
+        scope: [read]
+      register: r
+    - name: 以 token 讀取
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        state: exists
+        aap_token: "{{ r.ansible_facts.aap_token.token }}"
+        aap_username: ""
+        aap_password: ""
+      register: r2
+    - name: 以 existing_token_id 刪除 token
+      ansible.platform.token:
+        existing_token_id: "{{ r.ansible_facts.aap_token.id }}"
+        state: absent
+      register: r3
+    # state: exists 不論錯誤都回報不存在，因此以修改確認。
+    - name: 刪除後的 token 不能使用
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        aap_token: "{{ r.ansible_facts.aap_token.token }}"
+        aap_username: ""
+        aap_password: ""
+      register: r4
+      failed_when: r4 is not failed or '401' not in r4.msg
+    - name: 檢查 token
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r.ansible_facts.aap_token.token is match('playcue_pat_')
+          - r2.exists
+          - r3 is changed
+
+    # 權限不足的使用者
+    - name: 建立權限不足的使用者
+      ansible.platform.user:
+        username: "{{ p }}-plain"
+        password: "{{ plain_password }}"
+
+    - name: 讓這個使用者成為組織的成員（看得到組織，但沒有修改的權限）
+      ansible.platform.role_user_assignment:
+        role_definition: Organization Member
+        user: "{{ p }}-plain"
+        object_id: "{{ org_id }}"
+
+    - name: 以 Basic 建立權限不足的使用者的 token
+      ansible.platform.token:
+        aap_username: "{{ p }}-plain"
+        aap_password: "{{ plain_password }}"
+        aap_token: "{{ omit }}"
+        description: "{{ p }} plain"
+        scope: [write]
+      register: plain_token
+      when: auth == 'token'
+
+    - name: 以 Basic 建立權限不足的使用者的 read token
+      ansible.platform.token:
+        aap_username: "{{ p }}-plain"
+        aap_password: "{{ plain_password }}"
+        aap_token: "{{ omit }}"
+        description: "{{ p }} plain read"
+        scope: [read]
+      register: plain_read_token
+
+    - name: 權限不足的使用者的連線設定
+      ansible.builtin.set_fact:
+        plain_auth: >-
+          {{ {'aap_token': plain_token.ansible_facts.aap_token.token} if auth == 'token'
+             else {'aap_username': p + '-plain', 'aap_password': plain_password} }}
+
+- name: 權限不足時的錯誤
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    group/ansible.platform.gateway:
+      aap_hostname: "{{ playcue_url }}"
+      aap_username: "{{ plain_auth.aap_username | default(omit) }}"
+      aap_password: "{{ plain_auth.aap_password | default(omit) }}"
+      aap_token: "{{ plain_auth.aap_token | default(omit) }}"
+  tasks:
+    - name: 建立組織
+      ansible.platform.organization:
+        name: "{{ p }}-denied"
+      register: r
+      failed_when: r is not failed or '403' not in r.msg
+
+    - name: 修改只能檢視的組織
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        description: denied
+      register: r
+      failed_when: r is not failed or '403' not in r.msg or ('organizations/%s/' % org_id) not in r.msg
+
+    - name: 在只能檢視的組織建立團隊
+      ansible.platform.team:
+        name: "{{ p }}-denied"
+        organization: "{{ p }}-org"
+      register: r
+      failed_when: r is not failed or '403' not in r.msg
+
+    - name: 修改看不到的團隊
+      ansible.platform.team:
+        name: "{{ p }}-team3"
+        organization: "{{ p }}-org2"
+      register: r
+      # 看不到第二個組織，以名稱找不到。
+      failed_when: r is not failed or 'not found' not in r.msg
+
+    - name: 修改 superuser 建立的使用者
+      ansible.platform.user:
+        username: "{{ p }}-user"
+        first_name: Denied
+      register: r
+      failed_when: r is not failed or '403' not in r.msg
+
+    - name: 建立角色
+      ansible.platform.role_definition:
+        name: "{{ p }}-denied"
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+      register: r
+      failed_when: r is not failed or '403' not in r.msg
+
+    - name: 指派全域角色
+      ansible.platform.role_user_assignment:
+        role_definition: Platform Auditor
+        user: "{{ p }}-plain"
+      register: r
+      failed_when: r is not failed or '403' not in r.msg
+
+    - name: read token 不能寫入
+      ansible.platform.organization:
+        name: "{{ p }}-denied"
+        aap_token: "{{ plain_read_token.ansible_facts.aap_token.token }}"
+        aap_username: ""
+        aap_password: ""
+      register: r
+      failed_when: r is not failed or '403' not in r.msg
+
+- name: 清除
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    group/ansible.platform.gateway:
+      aap_hostname: "{{ playcue_url }}"
+      aap_username: "{{ admin_auth.aap_username | default(omit) }}"
+      aap_password: "{{ admin_auth.aap_password | default(omit) }}"
+      aap_token: "{{ admin_auth.aap_token | default(omit) }}"
+  tasks:
+    - name: 刪除使用者
+      ansible.platform.user:
+        username: "{{ item }}"
+        state: absent
+      loop: ["{{ p }}-user", "{{ p }}-super", "{{ p }}-plain"]
+      register: r
+    - name: 再次刪除使用者（沒有變更）
+      ansible.platform.user:
+        username: "{{ p }}-user"
+        state: absent
+      register: r2
+    - name: 刪除團隊
+      ansible.platform.team:
+        name: "{{ item.name }}"
+        organization: "{{ item.org }}"
+        state: absent
+      loop:
+        - {name: "{{ p }}-team", org: "{{ p }}-org"}
+        - {name: "{{ p }}-team3", org: "{{ p }}-org2"}
+      register: r3
+    - name: 再次刪除團隊（沒有變更）
+      ansible.platform.team:
+        name: "{{ p }}-team"
+        organization: "{{ p }}-org"
+        state: absent
+      register: r4
+    - name: 刪除角色
+      ansible.platform.role_definition:
+        name: "{{ item }}"
+        # 模組在刪除時也要求這兩個參數。
+        content_type: shared.organization
+        permissions: [shared.view_organization]
+        state: absent
+      loop: ["{{ p }}-role", "{{ p }}-viewer"]
+      register: r5
+    - name: 刪除組織
+      ansible.platform.organization:
+        name: "{{ item }}"
+        state: absent
+      loop: ["{{ p }}-org", "{{ p }}-org2"]
+      register: r6
+    - name: 再次刪除組織（沒有變更）
+      ansible.platform.organization:
+        name: "{{ p }}-org"
+        state: absent
+      register: r7
+    - name: 檢查刪除
+      ansible.builtin.assert:
+        that:
+          - r is changed
+          - r.results | select('changed') | length == 3
+          - r2 is not changed
+          - r3.results | select('changed') | length == 2
+          - r4 is not changed
+          - r5.results | select('changed') | length == 2
+          - r6.results | select('changed') | length == 2
+          - r7 is not changed
+
+    - name: 刪除 superuser 的 token
+      ansible.platform.token:
+        existing_token: "{{ admin_token.ansible_facts.aap_token }}"
+        state: absent
+      when: auth == 'token'
