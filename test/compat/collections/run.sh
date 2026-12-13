@@ -17,6 +17,13 @@ set -eu
 dir=$(cd "$(dirname "$0")" && pwd)
 collections=${PLAYCUE_COMPAT_COLLECTIONS:-$dir/../../../.cache/collections}
 
+# 模組會從這些環境變數與 ~/.tower_cli.cfg 讀取連線資訊；playbook 以空字串明確指定不使用的驗證方式，
+# 這裡也清除環境變數，避免測到其他的 playcue 或改用其他的帳號。
+unset CONTROLLER_HOST CONTROLLER_USERNAME CONTROLLER_PASSWORD CONTROLLER_OAUTH_TOKEN \
+	TOWER_HOST TOWER_USERNAME TOWER_PASSWORD TOWER_OAUTH_TOKEN \
+	AAP_HOSTNAME AAP_USERNAME AAP_PASSWORD AAP_TOKEN \
+	GATEWAY_HOSTNAME GATEWAY_USERNAME GATEWAY_PASSWORD GATEWAY_API_TOKEN
+
 export ANSIBLE_COLLECTIONS_PATH="$collections"
 export ANSIBLE_CONFIG="$dir/ansible.cfg"
 

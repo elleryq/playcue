@@ -7,12 +7,20 @@
 | `platform.yml` | `ansible.platform` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token` |
 | `awx.yml` | `awx.awx` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token` |
 
-每個 playbook 以 Basic 與 token 各執行一次，確認建立、重複執行沒有變更、修改、刪除，以及權限不足時的錯誤（沒有權限的寫入、read token 的寫入）。測試物件的名稱帶有隨機的前綴，結束時刪除，可以對同一個 playcue 重複執行。
+每個 playbook 以 Basic 與 token 各執行一次。每個模組確認：
+
+- 建立、重複執行沒有變更、修改、刪除（`token` 每次執行都建立新的 token，沒有冪等可言）。
+- 修改之後以相同的參數再執行一次，確認沒有變更：模組以送出前的差異決定 `changed`，再執行一次才能確認 playcue 確實寫入。
+- 權限不足：組織的成員（看得到組織，但不能修改）建立、修改、刪除與指派時回 403；read token 寫入回 403（以 superuser 的 read token 修改它有權限的組織，只有 scope 會擋）；撤銷的 token 回 401；看不到別人的 token。
+
+`awx.awx` 有帳號密碼時，先以 Basic 對 `tokens/` 換一個 token，之後的請求都用這個 token，所以模組只有建立 token 那一個請求是 Basic。controller API 其他端點的 Basic 驗證在 `awx.yml` 中另外以 `uri` 檢查。
+
+測試物件的名稱帶有隨機的前綴，可以對同一個 playcue 重複執行。成功時在最後刪除；中途失敗時以 `rescue` 盡量刪除測試物件與 token，再以原本的錯誤結束。
 
 ## collection
 
 - 兩個 collection 都是 GPL-3.0，只在測試時安裝到 `.cache/collections`，不放進 repo。
-- `ansible.platform` 不在公開的 Galaxy 上，從 GitHub 的 tag 安裝；它需要 Python 的 `requests`。
+- `ansible.platform` 不在公開的 Galaxy 上，從 GitHub 以 commit 安裝（tag 可以被移動），每次執行都重新安裝；它需要 Python 的 `requests`。
 - 版本固定在 `requirements.yml`。升級時重新執行這裡的測試，模組的參數或行為有變化時一併修改 playbook；ansible-core 與 `requests` 的版本在 `.gitlab-ci.yml`。
 
 ## 在本機執行
@@ -37,8 +45,12 @@ test/compat/collections/run.sh            # 全部
 test/compat/collections/run.sh platform   # 只跑 ansible.platform
 ```
 
+`run.sh` 會清除模組讀取的 `CONTROLLER_*`、`TOWER_*`、`AAP_*`、`GATEWAY_*` 環境變數。`uri` 的 `headers` 中有 token，以 `-vvv` 執行 playbook 時會出現在輸出中。
+
 ## 已知的 collection 行為
 
-- `ansible.platform` 的 `state: exists` 遇到任何錯誤（包含 401）都回報不存在而不失敗，因此確認憑證失效時改用修改。
+- `ansible.platform` 的 `state: exists` 遇到任何錯誤（包含 401）都回報不存在而不失敗，所以以回傳的 `exists` 與 id 檢查；確認憑證失效時改用修改。
+- `awx.awx` 的 `state: exists` 找不到時會建立。
 - `ansible.platform` 的 `role_definition` 在 `state: absent` 時也要求 `content_type` 與 `permissions`。
-- `ansible.platform` 的 `team` 沒有變更時，id 只在 `team.id` 中。
+- `ansible.platform` 的 `organization`、`team`、`user` 沒有變更時，id 只在 `organization.id`、`team.id`、`user.id` 中。
+- 兩個 collection 刪除看不到的 token（404）時都視為已經不存在，不會失敗。

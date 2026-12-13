@@ -2,11 +2,16 @@
 # awx.awx 的身分與 RBAC 模組對 controller API 的相容測試（#26）。
 #
 # 連線資訊由環境變數提供（見 run.sh）；-e auth=basic|token 選擇驗證方式，token 時以 superuser 的 Basic 先建立 token。
-- name: 準備
+# awx.awx 有帳號密碼時，先以 Basic 對 tokens/ 換一個 token，之後的請求都用這個 token（結束時刪除），
+# 所以模組只有建立 token 那一個請求是 Basic；其他端點的 Basic 驗證另外以 uri 檢查。
+# 修改之後以相同的參數再執行一次並確認沒有變更：模組以送出前的差異決定 changed，再執行一次才能確認 playcue 確實寫入。
+- name: awx.awx 相容測試
   hosts: localhost
   gather_facts: false
   vars:
     auth: basic
+    # 模組的錯誤訊息：You don't have permission to POST to /api/v2/... (HTTP 403).
+    forbidden: '\(HTTP 403\)\.$'
   tasks:
     - name: 檢查參數
       ansible.builtin.assert:
@@ -25,468 +30,676 @@
         p: "awx-{{ auth }}-{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_lowercase', 'digits'], length=6) }}"
         plain_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=20) }}"
 
-    - name: 以 Basic 建立 superuser 的 token
-      awx.awx.token:
-        controller_host: "{{ playcue_url }}"
-        controller_username: "{{ playcue_admin_username }}"
-        controller_password: "{{ playcue_admin_password }}"
-        description: "{{ p }} admin"
-        scope: write
-      register: admin_token
-      when: auth == 'token'
+    - name: 測試
+      block:
+        - name: 以 Basic 建立 superuser 的 token
+          awx.awx.token:
+            controller_host: "{{ playcue_url }}"
+            controller_username: "{{ playcue_admin_username }}"
+            controller_password: "{{ playcue_admin_password }}"
+            description: "{{ p }} admin"
+            scope: write
+          register: admin_token
+          when: auth == 'token'
 
-    - name: 連線設定
-      ansible.builtin.set_fact:
-        admin_auth: >-
-          {{ {'controller_oauthtoken': admin_token.ansible_facts.controller_token.token} if auth == 'token'
-             else {'controller_username': playcue_admin_username, 'controller_password': playcue_admin_password} }}
+        # 不使用的驗證方式設為空字串而不是省略，避免模組改用環境變數或設定檔中的帳號密碼。
+        - name: 連線設定
+          ansible.builtin.set_fact:
+            admin_auth: >-
+              {{ {'controller_username': '', 'controller_password': '', 'controller_oauthtoken': admin_token.ansible_facts.controller_token.token} if auth == 'token'
+                 else {'controller_username': playcue_admin_username, 'controller_password': playcue_admin_password, 'controller_oauthtoken': ''} }}
 
-- name: superuser 的操作
-  hosts: localhost
-  gather_facts: false
-  module_defaults:
-    group/awx.awx.controller:
-      controller_host: "{{ playcue_url }}"
-      controller_username: "{{ admin_auth.controller_username | default(omit) }}"
-      controller_password: "{{ admin_auth.controller_password | default(omit) }}"
-      controller_oauthtoken: "{{ admin_auth.controller_oauthtoken | default(omit) }}"
-  tasks:
-    # organization
-    - name: 建立組織
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        description: first
-        max_hosts: 5
-      register: r
-    - name: 再次建立組織（沒有變更）
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        description: first
-        max_hosts: 5
-      register: r2
-    - name: 修改組織
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        description: second
-        max_hosts: 10
-      register: r3
-    - name: 建立第二個組織
-      awx.awx.organization:
-        name: "{{ p }}-org2-old"
-      register: r4
-    - name: 改名
-      awx.awx.organization:
-        name: "{{ p }}-org2-old"
-        new_name: "{{ p }}-org2"
-      register: r5
-    - name: 組織已存在
-      awx.awx.organization:
-        name: "{{ p }}-org2"
-        state: exists
-      register: r6
-    - name: 檢查組織
-      ansible.builtin.assert:
-        that:
-          - r is changed
-          - r2 is not changed
-          - r3 is changed
-          - r5 is changed
-          - r6 is not changed
-          - r.id == r3.id
-          - r4.id == r6.id
-    - name: 記住組織的 id
-      ansible.builtin.set_fact:
-        org_id: "{{ r.id }}"
+        - name: superuser 的操作
+          module_defaults: &admin
+            group/awx.awx.controller:
+              controller_host: "{{ playcue_url }}"
+              controller_username: "{{ admin_auth.controller_username }}"
+              controller_password: "{{ admin_auth.controller_password }}"
+              controller_oauthtoken: "{{ admin_auth.controller_oauthtoken }}"
+          block:
+            # organization
+            - name: 建立組織
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: first
+                max_hosts: 5
+              register: r
+            - name: 再次建立組織（沒有變更）
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: first
+                max_hosts: 5
+              register: r2
+            - name: 修改組織
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: second
+                max_hosts: 10
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: second
+                max_hosts: 10
+              register: r4
+            - name: 建立第二個組織
+              awx.awx.organization:
+                name: "{{ p }}-org2-old"
+              register: r5
+            - name: 改名
+              awx.awx.organization:
+                name: "{{ p }}-org2-old"
+                new_name: "{{ p }}-org2"
+              register: r6
+            # awx.awx 的 state: exists 找不到時會建立，因此以 id 確認是同一個組織。
+            - name: 組織已存在
+              awx.awx.organization:
+                name: "{{ p }}-org2"
+                state: exists
+              register: r7
+            - name: 檢查組織
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r6 is changed
+                  - r7 is not changed
+                  - r.id == r3.id
+                  - r5.id == r7.id
+            - name: 記住組織的 id
+              ansible.builtin.set_fact:
+                org_id: "{{ r.id }}"
 
-    # team
-    - name: 建立團隊
-      awx.awx.team:
-        name: "{{ p }}-team"
-        organization: "{{ p }}-org"
-      register: r
-    - name: 再次建立團隊（沒有變更）
-      awx.awx.team:
-        name: "{{ p }}-team"
-        organization: "{{ p }}-org"
-      register: r2
-    - name: 修改團隊
-      awx.awx.team:
-        name: "{{ p }}-team"
-        organization: "{{ p }}-org"
-        description: changed
-      register: r3
-    - name: 改名
-      awx.awx.team:
-        name: "{{ p }}-team"
-        organization: "{{ p }}-org"
-        new_name: "{{ p }}-team2"
-      register: r4
-    - name: 改名後的團隊（沒有變更）
-      awx.awx.team:
-        name: "{{ p }}-team2"
-        organization: "{{ p }}-org"
-        description: changed
-      register: r5
-    - name: 檢查團隊
-      ansible.builtin.assert:
-        that:
-          - r is changed
-          - r2 is not changed
-          - r3 is changed
-          - r4 is changed
-          - r5 is not changed
-          - r.id == r5.id
+            # team
+            - name: 建立團隊
+              awx.awx.team:
+                name: "{{ p }}-team"
+                organization: "{{ p }}-org"
+              register: r
+            - name: 再次建立團隊（沒有變更）
+              awx.awx.team:
+                name: "{{ p }}-team"
+                organization: "{{ p }}-org"
+              register: r2
+            - name: 修改團隊
+              awx.awx.team:
+                name: "{{ p }}-team"
+                organization: "{{ p }}-org"
+                description: changed
+              register: r3
+            - name: 改名
+              awx.awx.team:
+                name: "{{ p }}-team"
+                organization: "{{ p }}-org"
+                new_name: "{{ p }}-team2"
+              register: r4
+            - name: 改名後的團隊（沒有變更）
+              awx.awx.team:
+                name: "{{ p }}-team2"
+                organization: "{{ p }}-org"
+                description: changed
+              register: r5
+            - name: 檢查團隊
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is changed
+                  - r5 is not changed
+                  - r.id == r5.id
 
-    # user
-    - name: 建立使用者
-      awx.awx.user:
-        username: "{{ p }}-user"
-        password: "{{ plain_password }}"
-        email: "{{ p }}@example.com"
-        first_name: First
-      register: r
-    - name: 再次建立使用者（不更新密碼，沒有變更）
-      awx.awx.user:
-        username: "{{ p }}-user"
-        password: "{{ plain_password }}"
-        update_secrets: false
-        email: "{{ p }}@example.com"
-        first_name: First
-      register: r2
-    - name: 修改使用者
-      awx.awx.user:
-        username: "{{ p }}-user"
-        first_name: Second
-        is_system_auditor: true
-      register: r3
-    - name: 再次設定 system auditor（沒有變更）
-      awx.awx.user:
-        username: "{{ p }}-user"
-        is_system_auditor: true
-      register: r4
-    - name: 取消 system auditor 並改名
-      awx.awx.user:
-        username: "{{ p }}-user"
-        new_username: "{{ p }}-user2"
-        is_system_auditor: false
-      register: r5
-    - name: 在組織中建立使用者
-      awx.awx.user:
-        username: "{{ p }}-member"
-        password: "{{ plain_password }}"
-        organization: "{{ p }}-org"
-      register: r6
-    - name: 檢查使用者
-      ansible.builtin.assert:
-        that:
-          - r is changed
-          - r2 is not changed
-          - r3 is changed
-          - r4 is not changed
-          - r5 is changed
-          - r6 is changed
-          - r.id == r5.id
-    - name: 以 API 確認組織的成員
-      ansible.builtin.uri:
-        url: "{{ playcue_url }}/api/v2/organizations/{{ org_id }}/users/?username={{ p }}-member"
-        headers: "{{ {'Authorization': 'Bearer ' + admin_auth.controller_oauthtoken} if auth == 'token' else {} }}"
-        force_basic_auth: "{{ auth == 'basic' }}"
-        url_username: "{{ admin_auth.controller_username | default(omit) }}"
-        url_password: "{{ admin_auth.controller_password | default(omit) }}"
-      register: members
-    - name: 檢查組織的成員
-      ansible.builtin.assert:
-        that: members.json.count == 1
+            # user
+            - name: 建立使用者
+              awx.awx.user:
+                username: "{{ p }}-user"
+                password: "{{ plain_password }}"
+                email: "{{ p }}@example.com"
+                first_name: First
+              register: r
+            - name: 再次建立使用者（不更新密碼，沒有變更）
+              awx.awx.user:
+                username: "{{ p }}-user"
+                password: "{{ plain_password }}"
+                update_secrets: false
+                email: "{{ p }}@example.com"
+                first_name: First
+              register: r2
+            - name: 修改使用者
+              awx.awx.user:
+                username: "{{ p }}-user"
+                first_name: Second
+                is_system_auditor: true
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.user:
+                username: "{{ p }}-user"
+                first_name: Second
+                is_system_auditor: true
+              register: r4
+            - name: 取消 system auditor 並改名
+              awx.awx.user:
+                username: "{{ p }}-user"
+                new_username: "{{ p }}-user2"
+                is_system_auditor: false
+              register: r5
+            - name: 改名後再次執行（沒有變更）
+              awx.awx.user:
+                username: "{{ p }}-user2"
+                is_system_auditor: false
+              register: r6
+            - name: 在組織中建立使用者
+              awx.awx.user:
+                username: "{{ p }}-member"
+                password: "{{ plain_password }}"
+                organization: "{{ p }}-org"
+              register: r7
+            - name: 檢查使用者
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r5 is changed
+                  - r6 is not changed
+                  - r7 is changed
+                  - r.id == r5.id
+            - name: 以 API 確認組織的成員
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/organizations/{{ org_id }}/users/?username={{ p }}-member"
+                headers: "{{ {'Authorization': 'Bearer ' + admin_auth.controller_oauthtoken} if auth == 'token' else {} }}"
+                force_basic_auth: "{{ auth == 'basic' }}"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password if auth == 'basic' else omit }}"
+              register: members
+            - name: 檢查組織的成員
+              ansible.builtin.assert:
+                that: members.json.count == 1
 
-    # role_definition 與指派（controller API 也提供 DAB 的 RBAC 端點）
-    - name: 建立角色
-      awx.awx.role_definition:
-        name: "{{ p }}-role"
-        content_type: shared.organization
-        permissions: [shared.view_organization]
-      register: r
-    - name: 再次建立角色（沒有變更）
-      awx.awx.role_definition:
-        name: "{{ p }}-role"
-        content_type: shared.organization
-        permissions: [shared.view_organization]
-      register: r2
-    - name: 指派給使用者
-      awx.awx.role_user_assignment:
-        role_definition: "{{ p }}-role"
-        user: "{{ p }}-user2"
-        object_id: "{{ org_id }}"
-      register: r3
-    - name: 再次指派給使用者（沒有變更）
-      awx.awx.role_user_assignment:
-        role_definition: "{{ p }}-role"
-        user: "{{ p }}-user2"
-        object_id: "{{ org_id }}"
-      register: r4
-    - name: 指派給團隊
-      awx.awx.role_team_assignment:
-        role_definition: "{{ p }}-role"
-        team: "{{ p }}-team2"
-        object_id: "{{ org_id }}"
-      register: r5
-    - name: 撤銷使用者的指派
-      awx.awx.role_user_assignment:
-        role_definition: "{{ p }}-role"
-        user: "{{ p }}-user2"
-        object_id: "{{ org_id }}"
-        state: absent
-      register: r6
-    - name: 撤銷團隊的指派
-      awx.awx.role_team_assignment:
-        role_definition: "{{ p }}-role"
-        team: "{{ p }}-team2"
-        object_id: "{{ org_id }}"
-        state: absent
-      register: r7
-    - name: 刪除角色
-      awx.awx.role_definition:
-        name: "{{ p }}-role"
-        content_type: shared.organization
-        permissions: [shared.view_organization]
-        state: absent
-      register: r8
-    - name: 檢查角色
-      ansible.builtin.assert:
-        that:
-          - r is changed
-          - r2 is not changed
-          - r3 is changed
-          - r4 is not changed
-          - r5 is changed
-          - r6 is changed
-          - r7 is changed
-          - r8 is changed
+            # role_definition 與指派（controller API 也提供 DAB 的 RBAC 端點）
+            - name: 建立角色
+              awx.awx.role_definition:
+                name: "{{ p }}-role"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+              register: r
+            - name: 再次建立角色（沒有變更）
+              awx.awx.role_definition:
+                name: "{{ p }}-role"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+              register: r2
+            - name: 修改角色
+              awx.awx.role_definition:
+                name: "{{ p }}-role"
+                content_type: shared.organization
+                description: changed
+                permissions: [shared.view_organization, shared.change_organization]
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.role_definition:
+                name: "{{ p }}-role"
+                content_type: shared.organization
+                description: changed
+                permissions: [shared.view_organization, shared.change_organization]
+              register: r4
+            - name: 指派給使用者
+              awx.awx.role_user_assignment:
+                role_definition: "{{ p }}-role"
+                user: "{{ p }}-user2"
+                object_id: "{{ org_id }}"
+              register: r5
+            - name: 再次指派給使用者（沒有變更）
+              awx.awx.role_user_assignment:
+                role_definition: "{{ p }}-role"
+                user: "{{ p }}-user2"
+                object_id: "{{ org_id }}"
+              register: r6
+            - name: 指派給團隊
+              awx.awx.role_team_assignment:
+                role_definition: "{{ p }}-role"
+                team: "{{ p }}-team2"
+                object_id: "{{ org_id }}"
+              register: r7
+            - name: 再次指派給團隊（沒有變更）
+              awx.awx.role_team_assignment:
+                role_definition: "{{ p }}-role"
+                team: "{{ p }}-team2"
+                object_id: "{{ org_id }}"
+              register: r8
+            - name: 撤銷使用者的指派
+              awx.awx.role_user_assignment:
+                role_definition: "{{ p }}-role"
+                user: "{{ p }}-user2"
+                object_id: "{{ org_id }}"
+                state: absent
+              register: r9
+            - name: 撤銷團隊的指派
+              awx.awx.role_team_assignment:
+                role_definition: "{{ p }}-role"
+                team: "{{ p }}-team2"
+                object_id: "{{ org_id }}"
+                state: absent
+              register: r10
+            - name: 再次撤銷團隊的指派（沒有變更）
+              awx.awx.role_team_assignment:
+                role_definition: "{{ p }}-role"
+                team: "{{ p }}-team2"
+                object_id: "{{ org_id }}"
+                state: absent
+              register: r11
+            - name: 建立要刪除的角色
+              awx.awx.role_definition:
+                name: "{{ p }}-role-tmp"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+            - name: 刪除角色
+              awx.awx.role_definition:
+                name: "{{ p }}-role-tmp"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+                state: absent
+              register: r12
+            - name: 檢查角色
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r5 is changed
+                  - r6 is not changed
+                  - r7 is changed
+                  - r8 is not changed
+                  - r9 is changed
+                  - r10 is changed
+                  - r11 is not changed
+                  - r12 is changed
 
-    # token
-    - name: 建立 token
-      awx.awx.token:
-        description: "{{ p }} temp"
-        scope: read
-      register: r
-    - name: 以 token 讀取
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        state: exists
-        controller_oauthtoken: "{{ r.ansible_facts.controller_token.token }}"
-        controller_username: ""
-        controller_password: ""
-      register: r2
-    - name: 以 existing_token_id 刪除 token
-      awx.awx.token:
-        existing_token_id: "{{ r.ansible_facts.controller_token.id }}"
-        state: absent
-      register: r3
-    - name: 刪除後的 token 不能使用
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        state: exists
-        controller_oauthtoken: "{{ r.ansible_facts.controller_token.token }}"
-        controller_username: ""
-        controller_password: ""
-      register: r4
-      failed_when: r4 is not failed or '401' not in r4.msg
-    - name: 檢查 token
-      ansible.builtin.assert:
-        that:
-          - r is changed
-          - r.ansible_facts.controller_token.token is match('playcue_pat_')
-          - r2 is not changed
-          - r3 is changed
+            # token
+            - name: 建立 read token
+              awx.awx.token:
+                description: "{{ p }} read"
+                scope: read
+              register: read_token
+            - name: 以 read token 讀取
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                state: exists
+                controller_oauthtoken: "{{ read_token.ansible_facts.controller_token.token }}"
+                controller_username: ""
+                controller_password: ""
+              register: r2
+            # superuser 可以修改這個組織，只有 token 的 scope 會擋。
+            - name: read token 不能寫入
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: by-read-token
+                controller_oauthtoken: "{{ read_token.ansible_facts.controller_token.token }}"
+                controller_username: ""
+                controller_password: ""
+              register: r3
+              failed_when: r3 is not failed or r3.msg is not search(forbidden)
+            - name: 以 existing_token_id 刪除 token
+              awx.awx.token:
+                existing_token_id: "{{ read_token.ansible_facts.controller_token.id }}"
+                state: absent
+              register: r4
+            - name: 刪除後的 token 不能使用
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                state: exists
+                controller_oauthtoken: "{{ read_token.ansible_facts.controller_token.token }}"
+                controller_username: ""
+                controller_password: ""
+              register: r5
+              failed_when: r5 is not failed or r5.msg is not search('\(HTTP 401\)\.$')
+            - name: 組織沒有被 read token 修改（沒有變更）
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: second
+              register: r6
+            - name: 建立給權限不足的使用者刪除的 token
+              awx.awx.token:
+                description: "{{ p }} kept"
+                scope: read
+              register: kept_token
+            - name: 檢查 token
+              ansible.builtin.assert:
+                that:
+                  - read_token is changed
+                  - read_token.ansible_facts.controller_token.token is match('playcue_pat_')
+                  - r2 is not changed
+                  - r4 is changed
+                  - r6 is not changed
 
-    # 權限不足的使用者：組織的成員，看得到組織但不能修改
-    - name: 建立權限不足的使用者
-      awx.awx.user:
-        username: "{{ p }}-plain"
-        password: "{{ plain_password }}"
-        organization: "{{ p }}-org"
+            # 權限不足的使用者：組織的成員，看得到組織但不能修改
+            - name: 建立權限不足的使用者
+              awx.awx.user:
+                username: "{{ p }}-plain"
+                password: "{{ plain_password }}"
+                organization: "{{ p }}-org"
+            - name: 以 Basic 建立權限不足的使用者的 token
+              awx.awx.token:
+                controller_username: "{{ p }}-plain"
+                controller_password: "{{ plain_password }}"
+                controller_oauthtoken: ""
+                description: "{{ p }} plain"
+                scope: write
+              register: plain_token
+              when: auth == 'token'
+            - name: 權限不足的使用者的連線設定
+              ansible.builtin.set_fact:
+                plain_auth: >-
+                  {{ {'controller_username': '', 'controller_password': '', 'controller_oauthtoken': plain_token.ansible_facts.controller_token.token} if auth == 'token'
+                     else {'controller_username': p + '-plain', 'controller_password': plain_password, 'controller_oauthtoken': ''} }}
 
-    - name: 以 Basic 建立權限不足的使用者的 token
-      awx.awx.token:
-        controller_username: "{{ p }}-plain"
-        controller_password: "{{ plain_password }}"
-        controller_oauthtoken: "{{ omit }}"
-        description: "{{ p }} plain"
-        scope: write
-      register: plain_token
-      when: auth == 'token'
+            - name: 建立組織的管理者
+              awx.awx.user:
+                username: "{{ p }}-orgadmin"
+                password: "{{ plain_password }}"
+            - name: 指派組織的管理者
+              awx.awx.role_user_assignment:
+                role_definition: Organization Admin
+                user: "{{ p }}-orgadmin"
+                object_id: "{{ org_id }}"
 
-    - name: 以 Basic 建立權限不足的使用者的 read token
-      awx.awx.token:
-        controller_username: "{{ p }}-plain"
-        controller_password: "{{ plain_password }}"
-        controller_oauthtoken: "{{ omit }}"
-        description: "{{ p }} plain read"
-        scope: read
-      register: plain_read_token
+        # awx.awx 的模組以 token 存取，這裡直接以 Basic 呼叫 controller API。
+        - name: controller API 的 Basic 驗證
+          when: auth == 'basic'
+          block:
+            - name: superuser 以 Basic 修改組織
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/organizations/{{ org_id }}/"
+                method: PATCH
+                body_format: json
+                body: {description: basic}
+                force_basic_auth: true
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password }}"
+              register: r
+            - name: 權限不足的使用者以 Basic 修改組織
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/organizations/{{ org_id }}/"
+                method: PATCH
+                body_format: json
+                body: {description: denied}
+                force_basic_auth: true
+                url_username: "{{ p }}-plain"
+                url_password: "{{ plain_password }}"
+                status_code: 403
+            - name: 錯誤的密碼
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/organizations/{{ org_id }}/"
+                force_basic_auth: true
+                url_username: "{{ p }}-plain"
+                url_password: "{{ plain_password }}-wrong"
+                status_code: 401
+            - name: 以 Basic 讀取組織
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/organizations/{{ org_id }}/"
+                force_basic_auth: true
+                url_username: "{{ p }}-plain"
+                url_password: "{{ plain_password }}"
+              register: r2
+            - name: 檢查 Basic 驗證
+              ansible.builtin.assert:
+                that:
+                  - r.json.description == 'basic'
+                  - r2.json.description == 'basic'
 
-    - name: 權限不足的使用者的連線設定
-      ansible.builtin.set_fact:
-        plain_auth: >-
-          {{ {'controller_oauthtoken': plain_token.ansible_facts.controller_token.token} if auth == 'token'
-             else {'controller_username': p + '-plain', 'controller_password': plain_password} }}
+        - name: 權限不足時的錯誤
+          module_defaults:
+            group/awx.awx.controller:
+              controller_host: "{{ playcue_url }}"
+              controller_username: "{{ plain_auth.controller_username }}"
+              controller_password: "{{ plain_auth.controller_password }}"
+              controller_oauthtoken: "{{ plain_auth.controller_oauthtoken }}"
+          block:
+            - name: 建立組織
+              awx.awx.organization:
+                name: "{{ p }}-denied"
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 修改只能檢視的組織
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                description: denied
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden) or ('organizations/%s/' % org_id) not in r.msg
+            - name: 刪除只能檢視的組織
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                state: absent
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 在只能檢視的組織建立團隊
+              awx.awx.team:
+                name: "{{ p }}-denied"
+                organization: "{{ p }}-org"
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 刪除團隊
+              awx.awx.team:
+                name: "{{ p }}-team2"
+                organization: "{{ p }}-org"
+                state: absent
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 建立使用者
+              awx.awx.user:
+                username: "{{ p }}-denied"
+                password: "{{ plain_password }}"
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 修改其他使用者
+              awx.awx.user:
+                username: "{{ p }}-member"
+                first_name: Denied
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 刪除其他使用者
+              awx.awx.user:
+                username: "{{ p }}-member"
+                state: absent
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 建立角色
+              awx.awx.role_definition:
+                name: "{{ p }}-denied"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 刪除角色
+              awx.awx.role_definition:
+                name: "{{ p }}-role"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+                state: absent
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 指派組織的管理者給自己
+              awx.awx.role_user_assignment:
+                role_definition: Organization Admin
+                user: "{{ p }}-plain"
+                object_id: "{{ org_id }}"
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 指派團隊的角色
+              awx.awx.role_team_assignment:
+                role_definition: "{{ p }}-role"
+                team: "{{ p }}-team2"
+                object_id: "{{ org_id }}"
+              register: r
+              failed_when: r is not failed or r.msg is not search(forbidden)
+            - name: 刪除其他使用者的 token
+              awx.awx.token:
+                existing_token_id: "{{ kept_token.ansible_facts.controller_token.id }}"
+                state: absent
+              register: r
+              # 看不到別人的 token，模組視為已經不存在；清除時確認 token 還在（r8 is changed）。
+              failed_when: r is failed or r is changed
 
-    - name: 建立組織的管理者
-      awx.awx.user:
-        username: "{{ p }}-orgadmin"
-        password: "{{ plain_password }}"
-    - name: 指派組織的管理者
-      awx.awx.role_user_assignment:
-        role_definition: Organization Admin
-        user: "{{ p }}-orgadmin"
-        object_id: "{{ org_id }}"
+        - name: 組織的管理者
+          module_defaults:
+            group/awx.awx.controller:
+              controller_host: "{{ playcue_url }}"
+              controller_username: "{{ p }}-orgadmin"
+              controller_password: "{{ plain_password }}"
+              controller_oauthtoken: ""
+          block:
+            - name: 在管理的組織中建立使用者
+              awx.awx.user:
+                username: "{{ p }}-byadmin"
+                password: "{{ plain_password }}"
+                organization: "{{ p }}-org"
+              register: r
+            - name: 不指定組織時不能建立使用者（POST users/ 只有 superuser 可以）
+              awx.awx.user:
+                username: "{{ p }}-byadmin2"
+                password: "{{ plain_password }}"
+              register: r2
+              failed_when: r2 is not failed or r2.msg is not search(forbidden)
+            - name: 在管理的組織中建立團隊
+              awx.awx.team:
+                name: "{{ p }}-byadmin"
+                organization: "{{ p }}-org"
+              register: r3
+            - name: 檢查組織的管理者
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r3 is changed
 
-- name: 權限不足時的錯誤
-  hosts: localhost
-  gather_facts: false
-  module_defaults:
-    group/awx.awx.controller:
-      controller_host: "{{ playcue_url }}"
-      controller_username: "{{ plain_auth.controller_username | default(omit) }}"
-      controller_password: "{{ plain_auth.controller_password | default(omit) }}"
-      controller_oauthtoken: "{{ plain_auth.controller_oauthtoken | default(omit) }}"
-  tasks:
-    - name: 建立組織
-      awx.awx.organization:
-        name: "{{ p }}-denied"
-      register: r
-      failed_when: r is not failed or '403' not in r.msg
+        - name: 清除
+          module_defaults: *admin
+          block:
+            - name: 刪除使用者
+              awx.awx.user:
+                username: "{{ item }}"
+                state: absent
+              loop: ["{{ p }}-user2", "{{ p }}-member", "{{ p }}-plain", "{{ p }}-orgadmin", "{{ p }}-byadmin"]
+              register: r
+            - name: 再次刪除使用者（沒有變更）
+              awx.awx.user:
+                username: "{{ p }}-user2"
+                state: absent
+              register: r2
+            - name: 刪除團隊
+              awx.awx.team:
+                name: "{{ item }}"
+                organization: "{{ p }}-org"
+                state: absent
+              loop: ["{{ p }}-team2", "{{ p }}-byadmin"]
+              register: r3
+            - name: 再次刪除團隊（沒有變更）
+              awx.awx.team:
+                name: "{{ p }}-team2"
+                organization: "{{ p }}-org"
+                state: absent
+              register: r4
+            - name: 刪除角色
+              awx.awx.role_definition:
+                name: "{{ p }}-role"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+                state: absent
+              register: r5
+            - name: 刪除組織
+              awx.awx.organization:
+                name: "{{ item }}"
+                state: absent
+              loop: ["{{ p }}-org", "{{ p }}-org2"]
+              register: r6
+            - name: 再次刪除組織（沒有變更）
+              awx.awx.organization:
+                name: "{{ p }}-org"
+                state: absent
+              register: r7
+            - name: 刪除 token
+              awx.awx.token:
+                existing_token_id: "{{ kept_token.ansible_facts.controller_token.id }}"
+                state: absent
+              register: r8
+            - name: 檢查刪除
+              ansible.builtin.assert:
+                that:
+                  - r.results | select('changed') | length == 5
+                  - r2 is not changed
+                  - r3.results | select('changed') | length == 2
+                  - r4 is not changed
+                  - r5 is changed
+                  - r6.results | select('changed') | length == 2
+                  - r7 is not changed
+                  - r8 is changed
 
-    - name: 修改只能檢視的組織
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        description: denied
-      register: r
-      failed_when: r is not failed or '403' not in r.msg
+      rescue:
+        # 中途失敗時盡量清除，避免留下測試使用者；superuser 的 token 在 always 中刪除。
+        - name: 失敗時清除
+          when: admin_auth is defined
+          module_defaults: *admin
+          ignore_errors: true
+          block:
+            - name: 刪除使用者（失敗時）
+              awx.awx.user:
+                username: "{{ item }}"
+                state: absent
+              loop:
+                - "{{ p }}-user"
+                - "{{ p }}-user2"
+                - "{{ p }}-member"
+                - "{{ p }}-plain"
+                - "{{ p }}-orgadmin"
+                - "{{ p }}-byadmin"
+                - "{{ p }}-byadmin2"
+                - "{{ p }}-denied"
+            - name: 刪除團隊（失敗時）
+              awx.awx.team:
+                name: "{{ item }}"
+                organization: "{{ p }}-org"
+                state: absent
+              loop: ["{{ p }}-team", "{{ p }}-team2", "{{ p }}-byadmin", "{{ p }}-denied"]
+            - name: 刪除角色（失敗時）
+              awx.awx.role_definition:
+                name: "{{ item }}"
+                content_type: shared.organization
+                permissions: [shared.view_organization]
+                state: absent
+              loop: ["{{ p }}-role", "{{ p }}-role-tmp", "{{ p }}-denied"]
+            # state: absent 找不到時不會建立。
+            - name: 刪除組織（失敗時）
+              awx.awx.organization:
+                name: "{{ item }}"
+                state: absent
+              loop: ["{{ p }}-org", "{{ p }}-org2", "{{ p }}-org2-old", "{{ p }}-denied"]
 
-    - name: 在只能檢視的組織建立團隊
-      awx.awx.team:
-        name: "{{ p }}-denied"
-        organization: "{{ p }}-org"
-      register: r
-      failed_when: r is not failed or '403' not in r.msg
+            - name: 刪除 token（失敗時）
+              awx.awx.token:
+                existing_token_id: "{{ kept_token.ansible_facts.controller_token.id }}"
+                state: absent
+              when: kept_token is defined
 
-    - name: 建立使用者
-      awx.awx.user:
-        username: "{{ p }}-denied"
-        password: "{{ plain_password }}"
-      register: r
-      failed_when: r is not failed or '403' not in r.msg
+            - name: 刪除 read token（失敗時）
+              awx.awx.token:
+                existing_token_id: "{{ read_token.ansible_facts.controller_token.id }}"
+                state: absent
+              when: read_token is defined
 
-    - name: 修改其他使用者
-      awx.awx.user:
-        username: "{{ p }}-member"
-        first_name: Denied
-      register: r
-      failed_when: r is not failed or '403' not in r.msg
+        - name: 以原本的錯誤結束
+          ansible.builtin.fail:
+            msg: "失敗的 task：{{ ansible_failed_task.name }}：{{ ansible_failed_result.msg | default('') }}"
 
-    - name: read token 不能寫入
-      awx.awx.organization:
-        name: "{{ p }}-denied"
-        controller_oauthtoken: "{{ plain_read_token.ansible_facts.controller_token.token }}"
-        controller_username: ""
-        controller_password: ""
-      register: r
-      failed_when: r is not failed or '403' not in r.msg
-
-- name: 組織的管理者
-  hosts: localhost
-  gather_facts: false
-  module_defaults:
-    group/awx.awx.controller:
-      controller_host: "{{ playcue_url }}"
-      controller_username: "{{ p }}-orgadmin"
-      controller_password: "{{ plain_password }}"
-  tasks:
-    - name: 在管理的組織中建立使用者
-      awx.awx.user:
-        username: "{{ p }}-byadmin"
-        password: "{{ plain_password }}"
-        organization: "{{ p }}-org"
-      register: r
-    - name: 不指定組織時不能建立使用者（POST users/ 只有 superuser 可以）
-      awx.awx.user:
-        username: "{{ p }}-byadmin2"
-        password: "{{ plain_password }}"
-      register: r2
-      failed_when: r2 is not failed or '403' not in r2.msg
-    - name: 在管理的組織中建立團隊
-      awx.awx.team:
-        name: "{{ p }}-byadmin"
-        organization: "{{ p }}-org"
-      register: r3
-    - name: 檢查組織的管理者
-      ansible.builtin.assert:
-        that:
-          - r is changed
-          - r3 is changed
-
-- name: 清除
-  hosts: localhost
-  gather_facts: false
-  module_defaults:
-    group/awx.awx.controller:
-      controller_host: "{{ playcue_url }}"
-      controller_username: "{{ admin_auth.controller_username | default(omit) }}"
-      controller_password: "{{ admin_auth.controller_password | default(omit) }}"
-      controller_oauthtoken: "{{ admin_auth.controller_oauthtoken | default(omit) }}"
-  tasks:
-    - name: 刪除使用者
-      awx.awx.user:
-        username: "{{ item }}"
-        state: absent
-      loop:
-        - "{{ p }}-user2"
-        - "{{ p }}-member"
-        - "{{ p }}-plain"
-        - "{{ p }}-orgadmin"
-        - "{{ p }}-byadmin"
-      register: r
-    - name: 再次刪除使用者（沒有變更）
-      awx.awx.user:
-        username: "{{ p }}-user2"
-        state: absent
-      register: r2
-    - name: 刪除團隊
-      awx.awx.team:
-        name: "{{ item }}"
-        organization: "{{ p }}-org"
-        state: absent
-      loop: ["{{ p }}-team2", "{{ p }}-byadmin"]
-      register: r3
-    - name: 再次刪除團隊（沒有變更）
-      awx.awx.team:
-        name: "{{ p }}-team2"
-        organization: "{{ p }}-org"
-        state: absent
-      register: r4
-    - name: 刪除組織
-      awx.awx.organization:
-        name: "{{ item }}"
-        state: absent
-      loop: ["{{ p }}-org", "{{ p }}-org2"]
-      register: r5
-    - name: 再次刪除組織（沒有變更）
-      awx.awx.organization:
-        name: "{{ p }}-org"
-        state: absent
-      register: r6
-    - name: 檢查刪除
-      ansible.builtin.assert:
-        that:
-          - r.results | select('changed') | length == 5
-          - r2 is not changed
-          - r3.results | select('changed') | length == 2
-          - r4 is not changed
-          - r5.results | select('changed') | length == 2
-          - r6 is not changed
-
-    - name: 刪除 superuser 的 token
-      awx.awx.token:
-        existing_token: "{{ admin_token.ansible_facts.controller_token }}"
-        state: absent
-      when: auth == 'token'
+      always:
+        - name: 刪除 superuser 的 token
+          awx.awx.token:
+            controller_host: "{{ playcue_url }}"
+            controller_username: "{{ playcue_admin_username }}"
+            controller_password: "{{ playcue_admin_password }}"
+            controller_oauthtoken: ""
+            existing_token_id: "{{ admin_token.ansible_facts.controller_token.id }}"
+            state: absent
+          when: auth == 'token' and admin_token is changed
