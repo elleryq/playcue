@@ -79,7 +79,6 @@ func (s *Service) LockTeam(ctx context.Context, id int64, orgID *int64) (Team, e
 		_, err := s.q.KeyShareOrganization(ctx, *orgID)
 		switch err = notFound(err); {
 		case errors.Is(err, core.ErrNotFound):
-			// 團隊可能隨著組織一起被刪除，這時回報團隊不存在。
 			orgErr = core.FieldError("organization", invalidPK(*orgID))
 		case err != nil:
 			return Team{}, err
@@ -89,6 +88,8 @@ func (s *Service) LockTeam(ctx context.Context, id int64, orgID *int64) (Team, e
 	if err != nil {
 		return Team{}, notFound(err)
 	}
+	// 鎖住團隊的錯誤優先於組織不存在，所以到這裡才回傳 orgErr：團隊可能隨著組織一起被刪除，這時要回報
+	// 團隊不存在，而不是欄位錯誤。
 	if orgErr != nil {
 		return Team{}, orgErr
 	}
