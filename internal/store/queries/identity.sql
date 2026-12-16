@@ -49,6 +49,16 @@ INSERT INTO organizations (name, description, max_hosts, created_by_id, modified
 VALUES (@name, @description, @max_hosts, @actor_id, @actor_id)
 RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id;
 
+-- name: LockOrganization :one
+-- 在交易中鎖住組織並回傳最新的內容，直到交易結束。用 FOR UPDATE 而不是 FOR NO KEY UPDATE：之後修改
+-- 名稱時不必升級鎖，避免與先以 KEY SHARE 鎖住組織、再鎖住使用者的角色指派互相等待（ADR 0031）。
+SELECT id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
+FROM organizations WHERE id = @id FOR UPDATE;
+
+-- name: KeyShareOrganization :one
+-- 在交易中擋住組織被刪除，給把團隊移到組織前使用，見 identity.LockTeam。
+SELECT id FROM organizations WHERE id = @id FOR KEY SHARE;
+
 -- name: UpdateOrganization :one
 UPDATE organizations
 SET name = @name, description = @description, max_hosts = @max_hosts, modified = now(), modified_by_id = @actor_id
@@ -62,6 +72,11 @@ DELETE FROM organizations WHERE id = @id;
 INSERT INTO teams (name, description, organization_id, created_by_id, modified_by_id)
 VALUES (@name, @description, @organization_id, @actor_id, @actor_id)
 RETURNING id, name, description, organization_id, created, modified, created_by_id, modified_by_id;
+
+-- name: LockTeam :one
+-- 在交易中鎖住團隊並回傳最新的內容，同 LockOrganization。
+SELECT id, name, description, organization_id, created, modified, created_by_id, modified_by_id
+FROM teams WHERE id = @id FOR UPDATE;
 
 -- name: UpdateTeam :one
 UPDATE teams

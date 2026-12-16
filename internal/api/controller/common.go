@@ -102,7 +102,12 @@ func field(name string, info render.FieldInfo) render.Field {
 
 // require 回傳使用者對物件沒有 perm 時的 403。物件已經通過可見範圍（看得到）。
 func (s *Server) require(ctx context.Context, perm, typ string, id int64) error {
-	ok, err := s.RBAC.Has(ctx, currentUser(ctx), perm, &rbac.Object{Type: typ, ID: id})
+	return requireAs(ctx, s.RBAC, currentUser(ctx), perm, typ, id)
+}
+
+// requireAs 同 require，以 rb 檢查 actor，給交易中的重新檢查使用。
+func requireAs(ctx context.Context, rb *rbac.Service, actor identity.User, perm, typ string, id int64) error {
+	ok, err := rb.Has(ctx, actor, perm, &rbac.Object{Type: typ, ID: id})
 	if err != nil {
 		return err
 	}

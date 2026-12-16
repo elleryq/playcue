@@ -203,6 +203,63 @@ func (q *Queries) GetUserPasswordVersion(ctx context.Context, id int64) (int64, 
 	return password_version, err
 }
 
+const keyShareOrganization = `-- name: KeyShareOrganization :one
+SELECT id FROM organizations WHERE id = $1 FOR KEY SHARE
+`
+
+// 在交易中擋住組織被刪除，給把團隊移到組織前使用，見 identity.LockTeam。
+func (q *Queries) KeyShareOrganization(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, keyShareOrganization, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const lockOrganization = `-- name: LockOrganization :one
+SELECT id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
+FROM organizations WHERE id = $1 FOR UPDATE
+`
+
+// 在交易中鎖住組織並回傳最新的內容，直到交易結束。用 FOR UPDATE 而不是 FOR NO KEY UPDATE：之後修改
+// 名稱時不必升級鎖，避免與先以 KEY SHARE 鎖住組織、再鎖住使用者的角色指派互相等待（ADR 0031）。
+func (q *Queries) LockOrganization(ctx context.Context, id int64) (Organization, error) {
+	row := q.db.QueryRow(ctx, lockOrganization, id)
+	var i Organization
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Description,
+		&i.MaxHosts,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
+}
+
+const lockTeam = `-- name: LockTeam :one
+SELECT id, name, description, organization_id, created, modified, created_by_id, modified_by_id
+FROM teams WHERE id = $1 FOR UPDATE
+`
+
+// 在交易中鎖住團隊並回傳最新的內容，同 LockOrganization。
+func (q *Queries) LockTeam(ctx context.Context, id int64) (Team, error) {
+	row := q.db.QueryRow(ctx, lockTeam, id)
+	var i Team
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Description,
+		&i.OrganizationID,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
+}
+
 const lockUsers = `-- name: LockUsers :many
 SELECT id FROM users WHERE id = ANY ($1::bigint[]) ORDER BY id FOR UPDATE
 `
