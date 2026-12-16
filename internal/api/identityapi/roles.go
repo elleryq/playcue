@@ -37,16 +37,9 @@ func (s *Service) SetTeamGrant(ctx context.Context, rb *rbac.Service, teamID int
 // 否則修改角色的交易鎖住角色後寫入 modified_by（外鍵的 KEY SHARE）等待使用者，同時指派這個角色的交易
 // 鎖住使用者後等待角色，會 deadlock（ADR 0030）。
 func (s *Service) WithActor(ctx context.Context, rb *rbac.Service, check CreateCheck, fn func(rb *rbac.Service) error) error {
-	id := CurrentUser(ctx).ID
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		actor, err := s.Users.WithTx(tx).ShareLockUser(ctx, id)
-		if errors.Is(err, core.ErrNotFound) {
-			return identity.ErrUnknownActor
-		}
+		actor, err := s.shareActor(ctx, tx)
 		if err != nil {
-			return err
-		}
-		if err := recheck(ctx, tx); err != nil {
 			return err
 		}
 		txRB := rb.WithTx(tx)
@@ -55,6 +48,19 @@ func (s *Service) WithActor(ctx context.Context, rb *rbac.Service, check CreateC
 		}
 		return fn(txRB)
 	})
+}
+
+// shareActor 在交易中以 FOR SHARE 鎖住 actor 並確認請求的憑證還有效，回傳 actor 最新的內容。actor 已被
+// 刪除時回傳 identity.ErrUnknownActor。
+func (s *Service) shareActor(ctx context.Context, tx pgx.Tx) (identity.User, error) {
+	actor, err := s.Users.WithTx(tx).ShareLockUser(ctx, CurrentUser(ctx).ID)
+	if errors.Is(err, core.ErrNotFound) {
+		err = identity.ErrUnknownActor
+	}
+	if err != nil {
+		return identity.User{}, err
+	}
+	return actor, recheck(ctx, tx)
 }
 
 // ManagedGrant 回傳物件上的內建角色 role，給成員子端點使用（組織的 users/ 是 Organization Member 等）。

@@ -145,16 +145,17 @@ func renderTeam(c *resource.Context, t team) any {
 	}
 }
 
-// teamInput 從請求內容取出團隊的欄位。沒有出現的欄位在 PATCH 時保留 t 原本的值，建立與 PUT 時
+// teamInput 從請求內容取出要修改的團隊欄位。沒有出現的欄位在 PATCH 時不修改，建立與 PUT 時
 // description 設為預設值（空字串）。組織不存在時是欄位錯誤（PrimaryKeyRelatedField）。
-func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity.Team) error {
+func (s *Server) teamInput(ctx context.Context, p *resource.Payload) (identityapi.TeamChanges, error) {
+	var c identityapi.TeamChanges
 	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: maxResourceName, NullAsEmpty: true}); ok {
-		t.Name = v
+		c.Name = &v
 	}
 	if v, ok := p.String("description", resource.StringField{AllowBlank: true, NullAsEmpty: true}); ok {
-		t.Description = v
+		c.Description = &v
 	} else if !p.Partial && !p.Has("description") {
-		t.Description = ""
+		c.Description = new("")
 	}
 	if id, ok := p.Ref("organization", resource.RefField{Required: true}); ok && id != nil {
 		_, err := s.Users.GetOrganization(ctx, *id)
@@ -162,12 +163,12 @@ func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity
 		case errors.Is(err, core.ErrNotFound):
 			p.RefNotFound("organization", *id)
 		case err != nil:
-			return err
+			return c, err
 		default:
-			t.OrganizationID = *id
+			c.OrganizationID = id
 		}
 	}
-	return p.Err()
+	return c, p.Err()
 }
 
 // canAddAnyTeam 是 AWX TeamAccess.can_add 在沒有資料時（OPTIONS 與空的 POST）的判斷：看得到任一個
@@ -179,11 +180,16 @@ func (s *Server) canAddAnyTeam(ctx context.Context) (bool, error) {
 // canManageTeam 回傳使用者能不能寫入團隊：MANAGE_ORGANIZATION_AUTH 為 false 時只有 superuser
 // （AWX 的 TeamAccess），否則需要 obj 上的 perm。建立時 obj 是組織，perm 是 add_team。
 func (s *Server) canManageTeam(ctx context.Context, perm string, obj rbac.Object) (bool, error) {
-	ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx))
+	return canManageTeamAs(ctx, s.RBAC, currentUser(ctx), perm, obj)
+}
+
+// canManageTeamAs 同 canManageTeam，以 rb 檢查 actor，給交易中的重新檢查使用。
+func canManageTeamAs(ctx context.Context, rb *rbac.Service, actor identity.User, perm string, obj rbac.Object) (bool, error) {
+	ok, err := rb.CanManageTeams(ctx, actor)
 	if err != nil || !ok {
 		return false, err
 	}
-	return s.RBAC.Has(ctx, currentUser(ctx), perm, &obj)
+	return rb.Has(ctx, actor, perm, &obj)
 }
 
 // requireTeam 在 canManageTeam 為 false 時回傳 403。
@@ -252,10 +258,11 @@ func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, err
 	if err := s.checkTeamCreate(ctx, p); err != nil {
 		return team{}, err
 	}
-	var t identity.Team
-	if err := s.teamInput(ctx, p, &t); err != nil {
+	c, err := s.teamInput(ctx, p)
+	if err != nil {
 		return team{}, err
 	}
+	t := c.Apply(identity.Team{})
 	// 以欄位驗證後的組織再檢查一次（superuser 不受影響）。
 	if err := s.requireAddTeam(ctx, t.OrganizationID); err != nil {
 		return team{}, err
@@ -270,11 +277,11 @@ func (s *Server) createOrganizationTeam(ctx context.Context, parent organization
 		return team{}, err
 	}
 	p.Set("organization", parent.ID)
-	var t identity.Team
-	if err := s.teamInput(ctx, p, &t); err != nil {
+	c, err := s.teamInput(ctx, p)
+	if err != nil {
 		return team{}, err
 	}
-	return s.insertTeam(ctx, t)
+	return s.insertTeam(ctx, c.Apply(identity.Team{}))
 }
 
 func (s *Server) insertTeam(ctx context.Context, t identity.Team) (team, error) {
@@ -286,7 +293,8 @@ func (s *Server) insertTeam(ctx context.Context, t identity.Team) (team, error) 
 }
 
 // updateTeam 修改團隊。與 AWX 的 TeamAccess.can_change 相同，非 superuser 不能把團隊移到其他組織
-// （以請求的原始內容判斷），之後需要 change_team 與 MANAGE_ORGANIZATION_AUTH。
+// （以請求的原始內容判斷），之後需要 change_team 與 MANAGE_ORGANIZATION_AUTH。寫入時由 identityapi 在交易中
+// 鎖住團隊、以最新的內容重新檢查，只寫入請求中的欄位。
 func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) (team, error) {
 	if !currentUser(ctx).IsSuperuser {
 		if v, ok := rawValue(p, "organization"); ok {
@@ -298,15 +306,26 @@ func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) 
 	if err := s.requireTeam(ctx, rbac.ChangeTeam, rbac.Object{Type: rbac.TypeTeam, ID: cur.ID}); err != nil {
 		return team{}, err
 	}
-	t := cur.Team
-	if err := s.teamInput(ctx, p, &t); err != nil {
+	c, err := s.teamInput(ctx, p)
+	if err != nil {
 		return team{}, err
 	}
-	if t.OrganizationID != cur.OrganizationID && !currentUser(ctx).IsSuperuser {
-		// 欄位驗證接受的值前面都已經比對過；以解析後的值再確認一次。
-		return team{}, &resource.PermissionError{Detail: msgTeamOrgChange}
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return team{}, err
 	}
-	if _, err := s.Users.UpdateTeam(ctx, actorID(ctx), t); err != nil {
+	err = s.ops.UpdateTeam(ctx, rb, cur.ID, c, func(ctx context.Context, rb *rbac.Service, actor identity.User, cur identity.Team) error {
+		// 以解析後的值與團隊目前的組織比對：等鎖期間團隊可能被移到其他組織。
+		if c.Apply(cur).OrganizationID != cur.OrganizationID && !actor.IsSuperuser {
+			return &resource.PermissionError{Detail: msgTeamOrgChange}
+		}
+		ok, err := canManageTeamAs(ctx, rb, actor, rbac.ChangeTeam, rbac.Object{Type: rbac.TypeTeam, ID: cur.ID})
+		if err == nil && !ok {
+			err = resource.ErrPermissionDenied
+		}
+		return err
+	})
+	if err != nil {
 		return team{}, err
 	}
 	return reload(ctx, s.teams(), cur.ID)

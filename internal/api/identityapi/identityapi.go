@@ -1,6 +1,6 @@
 // Package identityapi 是身分資源（使用者、組織、團隊）在 controller API 與 gateway API 共用的
 // 讀寫流程（ADR 0028）：發出請求的使用者、created_by／modified_by 的使用者摘要，以及使用者
-// 的寫入（交易中鎖住後重新檢查、密碼雜湊、session、Platform Auditor 的指派）。
+// 的寫入（交易中鎖住後重新檢查、密碼雜湊、session、Platform Auditor 的指派）與組織、團隊的修改。
 //
 // 表示、欄位的取值、錯誤訊息與檢查順序由各 API 負責，以檢查函式傳入這裡的流程。
 package identityapi

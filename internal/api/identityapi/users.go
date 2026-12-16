@@ -25,18 +25,11 @@ type UserChanges struct {
 
 // Apply 回傳套用變更後的 u（不含密碼與 Platform Auditor，兩者另外寫入）。
 func (c UserChanges) Apply(u identity.User) identity.User {
-	set := func(dst *string, v *string) {
-		if v != nil {
-			*dst = *v
-		}
-	}
-	set(&u.Username, c.Username)
-	set(&u.Email, c.Email)
-	set(&u.FirstName, c.FirstName)
-	set(&u.LastName, c.LastName)
-	if c.IsSuperuser != nil {
-		u.IsSuperuser = *c.IsSuperuser
-	}
+	setIf(&u.Username, c.Username)
+	setIf(&u.Email, c.Email)
+	setIf(&u.FirstName, c.FirstName)
+	setIf(&u.LastName, c.LastName)
+	setIf(&u.IsSuperuser, c.IsSuperuser)
 	return u
 }
 
@@ -61,7 +54,6 @@ type Grant struct {
 // superuser 後仍建立 superuser。FOR SHARE 與寫入 created_by 時外鍵的 KEY SHARE 相容。
 // rb 必須已經 PinSettings。
 func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChanges, check CreateCheck, grants ...Grant) (identity.User, error) {
-	actor := CurrentUser(ctx)
 	hash, err := s.Users.HashPassword(ctx, deref(c.Password))
 	if err != nil {
 		return identity.User{}, err
@@ -69,14 +61,8 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 	var created identity.User
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
-		actor, err := ids.ShareLockUser(ctx, actor.ID)
-		if errors.Is(err, core.ErrNotFound) {
-			return identity.ErrUnknownActor
-		}
+		actor, err := s.shareActor(ctx, tx)
 		if err != nil {
-			return err
-		}
-		if err := recheck(ctx, tx); err != nil {
 			return err
 		}
 		txRB := rb.WithTx(tx)

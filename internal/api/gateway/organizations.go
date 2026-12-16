@@ -112,15 +112,16 @@ func renderOrganization(c *resource.Context, o organization) any {
 	}
 }
 
-// organizationInput 從請求內容取出組織的欄位，沒有出現的欄位保留 o 原本的值。
-func organizationInput(p *resource.Payload, o *identity.Organization) error {
+// organizationInput 從請求內容取出要修改的組織欄位，沒有出現的欄位不修改。
+func organizationInput(p *resource.Payload) (identityapi.OrganizationChanges, error) {
+	var c identityapi.OrganizationChanges
 	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: 512}); ok {
-		o.Name = v
+		c.Name = &v
 	}
 	if v, ok := p.String("description", resource.StringField{AllowBlank: true}); ok {
-		o.Description = v
+		c.Description = &v
 	}
-	return p.Err()
+	return c, p.Err()
 }
 
 func (s *Server) createOrganization(ctx context.Context, p *resource.Payload) (organization, error) {
@@ -132,26 +133,35 @@ func (s *Server) createOrganization(ctx context.Context, p *resource.Payload) (o
 	if !ok {
 		return organization{}, resource.ErrPermissionDenied
 	}
-	var o identity.Organization
-	if err := organizationInput(p, &o); err != nil {
+	c, err := organizationInput(p)
+	if err != nil {
 		return organization{}, err
 	}
-	created, err := s.Users.CreateOrganization(ctx, actorID(ctx), o)
+	created, err := s.Users.CreateOrganization(ctx, actorID(ctx), c.Apply(identity.Organization{}))
 	if err != nil {
 		return organization{}, err
 	}
 	return s.reloadOrganization(ctx, created.ID)
 }
 
+// updateOrganization 修改組織。先以讀取到的 cur 檢查，再由 identityapi 在交易中鎖住組織、重新檢查後，
+// 只寫入請求中的欄位。
 func (s *Server) updateOrganization(ctx context.Context, cur organization, p *resource.Payload) (organization, error) {
 	if err := s.require(ctx, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID); err != nil {
 		return organization{}, err
 	}
-	o := cur.Organization
-	if err := organizationInput(p, &o); err != nil {
+	c, err := organizationInput(p)
+	if err != nil {
 		return organization{}, err
 	}
-	if _, err := s.Users.UpdateOrganization(ctx, actorID(ctx), o); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return organization{}, err
+	}
+	err = s.ops.UpdateOrganization(ctx, rb, cur.ID, c, func(ctx context.Context, rb *rbac.Service, actor identity.User, cur identity.Organization) error {
+		return requireAs(ctx, rb, actor, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID)
+	})
+	if err != nil {
 		return organization{}, err
 	}
 	return s.reloadOrganization(ctx, cur.ID)
@@ -165,7 +175,12 @@ func (s *Server) reloadOrganization(ctx context.Context, id int64) (organization
 // require 回傳使用者對物件沒有 perm 時的錯誤。物件已經通過可見範圍（看得到），
 // 所以沒有權限是 403（AnsibleBaseObjectPermissions.has_object_permission）。
 func (s *Server) require(ctx context.Context, perm, typ string, id int64) error {
-	ok, err := s.RBAC.Has(ctx, currentUser(ctx), perm, &rbac.Object{Type: typ, ID: id})
+	return requireAs(ctx, s.RBAC, currentUser(ctx), perm, typ, id)
+}
+
+// requireAs 同 require，以 rb 檢查 actor，給交易中的重新檢查使用。
+func requireAs(ctx context.Context, rb *rbac.Service, actor identity.User, perm, typ string, id int64) error {
+	ok, err := rb.Has(ctx, actor, perm, &rbac.Object{Type: typ, ID: id})
 	if err != nil {
 		return err
 	}

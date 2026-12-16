@@ -60,6 +60,16 @@ func (s *Service) CreateOrganization(ctx context.Context, actor *int64, o Organi
 	return Organization(row), nil
 }
 
+// LockOrganization 在交易中（以 WithTx 取得的 Service）鎖住組織並回傳最新的內容，直到交易結束；不存在
+// 時回傳 core.ErrNotFound。要同時鎖住使用者時，先鎖組織（ADR 0031）。
+func (s *Service) LockOrganization(ctx context.Context, id int64) (Organization, error) {
+	row, err := s.q.LockOrganization(ctx, id)
+	if err != nil {
+		return Organization{}, notFound(err)
+	}
+	return Organization(row), nil
+}
+
 // UpdateOrganization 以 o 的內容更新 id 為 o.ID 的組織。不存在時回傳 core.ErrNotFound。
 func (s *Service) UpdateOrganization(ctx context.Context, actor *int64, o Organization) (Organization, error) {
 	if err := validateOrganization(&o); err != nil {

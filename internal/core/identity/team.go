@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/elleryq/playcue/internal/core"
@@ -63,6 +64,34 @@ func (s *Service) CreateTeam(ctx context.Context, actor *int64, t Team) (Team, e
 	})
 	if err != nil {
 		return Team{}, constraintError(err, teamConstraints(&t))
+	}
+	return Team(row), nil
+}
+
+// LockTeam 在交易中（以 WithTx 取得的 Service）鎖住團隊並回傳最新的內容，直到交易結束；不存在時回傳
+// core.ErrNotFound。要同時鎖住使用者時，先鎖團隊（ADR 0031）。
+//
+// orgID 是之後要寫入的組織（nil 表示不修改），先於團隊以 FOR KEY SHARE 鎖住，與刪除組織（先鎖組織，再
+// cascade 刪除團隊）的順序相同。組織不存在時回傳 organization 的欄位錯誤。
+func (s *Service) LockTeam(ctx context.Context, id int64, orgID *int64) (Team, error) {
+	var orgErr error
+	if orgID != nil {
+		_, err := s.q.KeyShareOrganization(ctx, *orgID)
+		switch err = notFound(err); {
+		case errors.Is(err, core.ErrNotFound):
+			orgErr = core.FieldError("organization", invalidPK(*orgID))
+		case err != nil:
+			return Team{}, err
+		}
+	}
+	row, err := s.q.LockTeam(ctx, id)
+	if err != nil {
+		return Team{}, notFound(err)
+	}
+	// 鎖住團隊的錯誤優先於組織不存在，所以到這裡才回傳 orgErr：團隊可能隨著組織一起被刪除，這時要回報
+	// 團隊不存在，而不是欄位錯誤。
+	if orgErr != nil {
+		return Team{}, orgErr
 	}
 	return Team(row), nil
 }

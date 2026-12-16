@@ -8,6 +8,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -139,40 +140,42 @@ func renderOrganization(c *resource.Context, o organization) any {
 	}
 }
 
-// organizationInput 從請求內容取出組織的欄位。沒有出現的欄位在 PATCH 時保留 o 原本的值；建立與
-// PUT 時，有預設值的欄位（description、max_hosts）與 AWX 相同設為預設值（AWX 的 BaseSerializer
-// 把模型的預設值傳給欄位）。欄位本身沒有錯時，再依 AWX OrganizationSerializer.validate 檢查
-// 只有 superuser 能修改的 max_hosts（非欄位錯誤）。
-func organizationInput(ctx context.Context, p *resource.Payload, o *identity.Organization, creating bool) error {
+// organizationInput 從請求內容取出要修改的組織欄位。沒有出現的欄位在 PATCH 時不修改；建立與 PUT 時，
+// 有預設值的欄位（description、max_hosts）與 AWX 相同設為預設值（AWX 的 BaseSerializer 把模型的預設值
+// 傳給欄位）。max_hosts 的權限另外以 checkMaxHosts 檢查。
+func organizationInput(p *resource.Payload) (identityapi.OrganizationChanges, error) {
+	var c identityapi.OrganizationChanges
 	useDefault := func(name string) bool { return !p.Partial && !p.Has(name) }
 	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: maxResourceName, NullAsEmpty: true}); ok {
-		o.Name = v
+		c.Name = &v
 	}
 	if v, ok := p.String("description", resource.StringField{AllowBlank: true, NullAsEmpty: true}); ok {
-		o.Description = v
+		c.Description = &v
 	} else if useDefault("description") {
-		o.Description = ""
+		c.Description = new("")
 	}
-	cur := o.MaxHosts
-	maxHosts, hasMaxHosts := p.Int("max_hosts", resource.IntField{Min: new(int64(0)), Max: new(int64(math.MaxInt32))})
-	if !hasMaxHosts && useDefault("max_hosts") {
-		maxHosts, hasMaxHosts = 0, true
-	}
-	if hasMaxHosts {
-		o.MaxHosts = int32(maxHosts)
+	if v, ok := p.Int("max_hosts", resource.IntField{Min: new(int64(0)), Max: new(int64(math.MaxInt32))}); ok {
+		c.MaxHosts = new(int32(v)) //nolint:gosec // 上面的 Max 已限制在 int32 的範圍
+	} else if useDefault("max_hosts") {
+		c.MaxHosts = new(int32(0))
 	}
 	// 目前沒有 execution environment：null 可以接受，任何 id 都不存在。
 	if id, ok := p.Ref("default_environment", resource.RefField{AllowNull: true}); ok && id != nil {
 		p.RefNotFound("default_environment", *id)
 	}
-	if err := p.Err(); err != nil {
-		return err
+	return c, p.Err()
+}
+
+// checkMaxHosts 依 AWX OrganizationSerializer.validate 檢查只有 superuser 能修改的 max_hosts（非欄位
+// 錯誤），在欄位本身沒有錯之後呼叫。AWX 比較的是請求的值與物件目前的值；建立時物件不存在（cur 為
+// nil），送出任何值都算修改。
+func checkMaxHosts(actor identity.User, c identityapi.OrganizationChanges, cur *identity.Organization) error {
+	if actor.IsSuperuser || c.MaxHosts == nil || cur != nil && *c.MaxHosts == cur.MaxHosts {
+		return nil
 	}
-	// AWX 比較的是請求的值與物件目前的值；建立時物件不存在（None），送出任何值都算修改。
-	if hasMaxHosts && (creating || o.MaxHosts != cur) && !currentUser(ctx).IsSuperuser {
-		p.AddNonFieldError(msgMaxHosts)
-	}
-	return p.Err()
+	ve := &core.ValidationError{}
+	ve.AddNonField(msgMaxHosts)
+	return ve
 }
 
 func (s *Server) createOrganization(ctx context.Context, p *resource.Payload) (organization, error) {
@@ -184,26 +187,45 @@ func (s *Server) createOrganization(ctx context.Context, p *resource.Payload) (o
 	if !ok {
 		return organization{}, resource.ErrPermissionDenied
 	}
-	var o identity.Organization
-	if err := organizationInput(ctx, p, &o, true); err != nil {
+	c, err := organizationInput(p)
+	if err != nil {
 		return organization{}, err
 	}
-	created, err := s.Users.CreateOrganization(ctx, actorID(ctx), o)
+	if err := checkMaxHosts(currentUser(ctx), c, nil); err != nil {
+		return organization{}, err
+	}
+	created, err := s.Users.CreateOrganization(ctx, actorID(ctx), c.Apply(identity.Organization{}))
 	if err != nil {
 		return organization{}, err
 	}
 	return reload(ctx, s.organizations(), created.ID)
 }
 
+// updateOrganization 修改組織。先以讀取到的 cur 檢查，再由 identityapi 在交易中鎖住組織、以最新的內容
+// 重新檢查後，只寫入請求中的欄位。
 func (s *Server) updateOrganization(ctx context.Context, cur organization, p *resource.Payload) (organization, error) {
-	if err := s.require(ctx, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
 		return organization{}, err
 	}
-	o := cur.Organization
-	if err := organizationInput(ctx, p, &o, false); err != nil {
+	actor := currentUser(ctx)
+	if err := requireAs(ctx, rb, actor, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID); err != nil {
 		return organization{}, err
 	}
-	if _, err := s.Users.UpdateOrganization(ctx, actorID(ctx), o); err != nil {
+	c, err := organizationInput(p)
+	if err != nil {
+		return organization{}, err
+	}
+	if err := checkMaxHosts(actor, c, &cur.Organization); err != nil {
+		return organization{}, err
+	}
+	err = s.ops.UpdateOrganization(ctx, rb, cur.ID, c, func(ctx context.Context, rb *rbac.Service, actor identity.User, cur identity.Organization) error {
+		if err := requireAs(ctx, rb, actor, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID); err != nil {
+			return err
+		}
+		return checkMaxHosts(actor, c, &cur)
+	})
+	if err != nil {
 		return organization{}, err
 	}
 	return reload(ctx, s.organizations(), cur.ID)

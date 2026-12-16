@@ -148,10 +148,11 @@ func renderTeam(c *resource.Context, t team) any {
 	}
 }
 
-// teamInput 從請求內容取出團隊的欄位，沒有出現的欄位保留 t 原本的值。組織不存在時是驗證錯誤。
-func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity.Team) error {
+// teamInput 從請求內容取出要修改的團隊欄位，沒有出現的欄位不修改。組織不存在時是驗證錯誤。
+func (s *Server) teamInput(ctx context.Context, p *resource.Payload) (identityapi.TeamChanges, error) {
+	var c identityapi.TeamChanges
 	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: 512}); ok {
-		t.Name = v
+		c.Name = &v
 	}
 	if id, ok := p.Ref("organization", resource.RefField{Required: true}); ok && id != nil {
 		_, err := s.Users.GetOrganization(ctx, *id)
@@ -159,22 +160,27 @@ func (s *Server) teamInput(ctx context.Context, p *resource.Payload, t *identity
 		case errors.Is(err, core.ErrNotFound):
 			p.RefNotFound("organization", *id)
 		case err != nil:
-			return err
+			return c, err
 		default:
-			t.OrganizationID = *id
+			c.OrganizationID = id
 		}
 	}
 	if v, ok := p.String("description", resource.StringField{AllowBlank: true}); ok {
-		t.Description = v
+		c.Description = &v
 	}
-	return p.Err()
+	return c, p.Err()
 }
 
 // requireManageTeams 在 MANAGE_ORGANIZATION_AUTH 為 false 且不是 superuser 時回傳 403。
 // django-ansible-base 只在使用者的寫入檢查這個設定，AWX 也用於團隊；兩套 API 的權限要一致，所以
 // 這裡也檢查（ADR 0028）。在欄位驗證之前檢查，與使用者的建立相同。
 func (s *Server) requireManageTeams(ctx context.Context) error {
-	ok, err := s.RBAC.CanManageTeams(ctx, currentUser(ctx))
+	return requireManageTeamsAs(ctx, s.RBAC, currentUser(ctx))
+}
+
+// requireManageTeamsAs 同 requireManageTeams，以 rb 檢查 actor，給交易中的重新檢查使用。
+func requireManageTeamsAs(ctx context.Context, rb *rbac.Service, actor identity.User) error {
+	ok, err := rb.CanManageTeams(ctx, actor)
 	if err != nil {
 		return err
 	}
@@ -187,7 +193,12 @@ func (s *Server) requireManageTeams(ctx context.Context) error {
 // requireAddTeam 檢查使用者能在組織中建立團隊（django-ansible-base 的 check_related_permissions：
 // 父物件的欄位需要 add_team），沒有時回 403 與欄位的訊息。
 func (s *Server) requireAddTeam(ctx context.Context, orgID int64) error {
-	ok, err := s.RBAC.Has(ctx, currentUser(ctx), rbac.AddTeam, &rbac.Object{Type: rbac.TypeOrganization, ID: orgID})
+	return requireAddTeamAs(ctx, s.RBAC, currentUser(ctx), orgID)
+}
+
+// requireAddTeamAs 同 requireAddTeam，以 rb 檢查 actor，給交易中的重新檢查使用。
+func requireAddTeamAs(ctx context.Context, rb *rbac.Service, actor identity.User, orgID int64) error {
+	ok, err := rb.Has(ctx, actor, rbac.AddTeam, &rbac.Object{Type: rbac.TypeOrganization, ID: orgID})
 	if err != nil {
 		return err
 	}
@@ -201,10 +212,11 @@ func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, err
 	if err := s.requireManageTeams(ctx); err != nil {
 		return team{}, err
 	}
-	var t identity.Team
-	if err := s.teamInput(ctx, p, &t); err != nil {
+	c, err := s.teamInput(ctx, p)
+	if err != nil {
 		return team{}, err
 	}
+	t := c.Apply(identity.Team{})
 	if err := s.requireAddTeam(ctx, t.OrganizationID); err != nil {
 		return team{}, err
 	}
@@ -215,24 +227,49 @@ func (s *Server) createTeam(ctx context.Context, p *resource.Payload) (team, err
 	return reload(ctx, s.teams(), created.ID)
 }
 
+// updateTeam 修改團隊。先以讀取到的 cur 檢查，再由 identityapi 在交易中鎖住團隊、以最新的內容重新檢查
+// 後，只寫入請求中的欄位。
 func (s *Server) updateTeam(ctx context.Context, cur team, p *resource.Payload) (team, error) {
-	if err := s.requireManageTeams(ctx); err != nil {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
 		return team{}, err
 	}
-	if err := s.require(ctx, rbac.ChangeTeam, rbac.TypeTeam, cur.ID); err != nil {
+	actor := currentUser(ctx)
+	if err := canChangeTeam(ctx, rb, actor, cur.ID); err != nil {
 		return team{}, err
 	}
-	t := cur.Team
-	if err := s.teamInput(ctx, p, &t); err != nil {
+	c, err := s.teamInput(ctx, p)
+	if err != nil {
 		return team{}, err
 	}
-	if t.OrganizationID != cur.OrganizationID {
-		if err := s.requireAddTeam(ctx, t.OrganizationID); err != nil {
-			return team{}, err
+	if err := canMoveTeam(ctx, rb, actor, cur.Team, c); err != nil {
+		return team{}, err
+	}
+	err = s.ops.UpdateTeam(ctx, rb, cur.ID, c, func(ctx context.Context, rb *rbac.Service, actor identity.User, cur identity.Team) error {
+		if err := canChangeTeam(ctx, rb, actor, cur.ID); err != nil {
+			return err
 		}
-	}
-	if _, err := s.Users.UpdateTeam(ctx, actorID(ctx), t); err != nil {
+		return canMoveTeam(ctx, rb, actor, cur, c)
+	})
+	if err != nil {
 		return team{}, err
 	}
 	return reload(ctx, s.teams(), cur.ID)
+}
+
+// canChangeTeam 檢查 actor 能不能修改團隊：MANAGE_ORGANIZATION_AUTH 與 change_team。
+func canChangeTeam(ctx context.Context, rb *rbac.Service, actor identity.User, id int64) error {
+	if err := requireManageTeamsAs(ctx, rb, actor); err != nil {
+		return err
+	}
+	return requireAs(ctx, rb, actor, rbac.ChangeTeam, rbac.TypeTeam, id)
+}
+
+// canMoveTeam 在 c 把團隊 cur 移到其他組織時，檢查 actor 在新的組織上有 add_team。
+func canMoveTeam(ctx context.Context, rb *rbac.Service, actor identity.User, cur identity.Team, c identityapi.TeamChanges) error {
+	org := c.Apply(cur).OrganizationID
+	if org == cur.OrganizationID {
+		return nil
+	}
+	return requireAddTeamAs(ctx, rb, actor, org)
 }
