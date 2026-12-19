@@ -106,7 +106,7 @@ func (s *Server) resource() *resource.Resource[Token] {
 			if !canChange(ctx, t) {
 				return resource.ErrPermissionDenied
 			}
-			return s.Tokens.Delete(ctx, t.ID)
+			return s.Tokens.Delete(ctx, identityapi.ActorID(ctx), t.ID)
 		},
 		CanUpdate: func(ctx context.Context, t Token) (bool, error) { return canChange(ctx, t), nil },
 	}

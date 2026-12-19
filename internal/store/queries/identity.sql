@@ -27,6 +27,9 @@ SELECT id FROM users WHERE id = @id FOR SHARE;
 UPDATE users SET password = @password, password_version = password_version + 1, modified = now(), modified_by_id = @actor_id
 WHERE id = @id;
 
+-- name: UserHasPassword :one
+SELECT (password IS NOT NULL)::boolean FROM users WHERE id = @id;
+
 -- name: RehashUserPassword :execrows
 -- 只在密碼沒有被同時修改時寫回（ADR 0023），不更新 modified。
 UPDATE users SET password = @new_password WHERE id = @id AND password = @old_password;
@@ -40,6 +43,13 @@ SELECT password_version FROM users WHERE id = @id;
 
 -- name: UpdateUserLastLogin :execrows
 UPDATE users SET last_login = now() WHERE id = @id;
+
+-- name: ListUserOrganizationIDs :many
+-- 使用者所屬的組織：在組織上有含 member_organization 的指派。給稽核紀錄使用。
+SELECT DISTINCT a.object_id::bigint AS id FROM role_user_assignments a
+JOIN role_definition_permissions p ON p.role_definition_id = a.role_definition_id AND p.permission = 'member_organization'
+WHERE a.user_id = @user_id AND a.content_type = 'organization'
+ORDER BY 1;
 
 -- name: DeleteUser :execrows
 DELETE FROM users WHERE id = @id;
@@ -85,5 +95,11 @@ SET name = @name, description = @description, organization_id = @organization_id
 WHERE id = @id
 RETURNING id, name, description, organization_id, created, modified, created_by_id, modified_by_id;
 
--- name: DeleteTeam :execrows
-DELETE FROM teams WHERE id = @id;
+-- name: LockOrganizationTeams :many
+-- 刪除組織之前依 id 的順序鎖住它的團隊，記下各團隊最後的內容；組織要先鎖住。
+SELECT id, name, description, organization_id, created, modified, created_by_id, modified_by_id
+FROM teams WHERE organization_id = @organization_id ORDER BY id FOR UPDATE;
+
+-- name: DeleteTeam :one
+DELETE FROM teams WHERE id = @id
+RETURNING id, name, description, organization_id, created, modified, created_by_id, modified_by_id;

@@ -7,6 +7,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -87,7 +88,7 @@ func (s *Server) organizations() *resource.Resource[organization] {
 			if err := s.require(ctx, rbac.DeleteOrganization, rbac.TypeOrganization, o.ID); err != nil {
 				return err
 			}
-			return s.Users.DeleteOrganization(ctx, o.ID)
+			return s.Users.DeleteOrganization(ctx, actorID(ctx), o.ID)
 		},
 		CanCreate: func(ctx context.Context) (bool, error) {
 			return s.RBAC.HasGlobal(ctx, currentUser(ctx), rbac.AddOrganization)
@@ -102,9 +103,10 @@ func renderOrganization(c *resource.Context, o organization) any {
 	return organizationJSON{
 		ID: o.ID, URL: c.URL("organizations", o.ID),
 		Related: relatedLinks(c, o.CreatedByID, o.ModifiedByID, map[string]string{
-			"admins": c.URL("organizations", o.ID, "admins"),
-			"teams":  c.URL("organizations", o.ID, "teams"),
-			"users":  c.URL("organizations", o.ID, "users"),
+			"activity_stream": activityLink(c, audit.TypeOrganization, o.ID),
+			"admins":          c.URL("organizations", o.ID, "admins"),
+			"teams":           c.URL("organizations", o.ID, "teams"),
+			"users":           c.URL("organizations", o.ID, "users"),
 		}),
 		SummaryFields: organizationSummary{ModifiedBy: o.ModifiedBy, CreatedBy: o.CreatedBy},
 		Created:       o.Created, CreatedBy: o.CreatedByID, Modified: o.Modified, ModifiedBy: o.ModifiedByID,

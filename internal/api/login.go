@@ -81,16 +81,15 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 		render.ServerError(w, r, h.logger, err)
 		return
 	}
-	sess, err := h.sessions.Create(ctx, u.ID, age)
+	// 每次登入都換新的 session；舊 cookie 的 session 一併刪除，等同登出。
+	var old string
+	if c, err := r.Cookie(auth.CookieName); err == nil {
+		old = c.Value
+	}
+	sess, err := h.sessions.Login(ctx, u.ID, age, old, r.RemoteAddr)
 	if err != nil {
 		render.ServerError(w, r, h.logger, err)
 		return
-	}
-	// 每次登入都換新的 session；舊 cookie 的 session 一併刪除。
-	if old, err := r.Cookie(auth.CookieName); err == nil {
-		if err := h.sessions.Delete(ctx, old.Value); err != nil {
-			h.logger.WarnContext(ctx, "delete previous session", "error", err)
-		}
 	}
 	if err := h.users.RecordLogin(ctx, u.ID); err != nil {
 		h.logger.WarnContext(ctx, "record last login", "user_id", u.ID, "error", err)
@@ -127,7 +126,7 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	if c, err := r.Cookie(auth.CookieName); err == nil {
-		if err := h.sessions.Delete(ctx, c.Value); err != nil {
+		if err := h.sessions.Logout(ctx, c.Value); err != nil {
 			render.ServerError(w, r, h.logger, err)
 			return
 		}

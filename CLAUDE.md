@@ -72,7 +72,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
-  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色定期刪除過期的 session 與 token。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
+  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色定期刪除過期的 session 與 token，以及超過保留天數的稽核紀錄。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
@@ -97,6 +97,8 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 資源類型與 permission 以 slug 表示（`shared.team`、`shared.view_team`），由 `rbac` 的 `ContentTypeSlug`／`PermissionSlugs`／`Parse*Slug` 轉換。
     - `role_user_access/`、`role_team_access/`（ADR 0031，`access.go`）：能存取物件的使用者與團隊，以及授予權限的指派。查詢在 `rbac.Access`，規則與 `Has` 相同，修改權限計算時兩邊要一起改（`TestAccessMatchesHas` 比對）。列出看不到的使用者，所以只能以輸出的欄位篩選。
   - `tokenapi/`：personal access token 的端點（ADR 0032），兩套 API 共用：`tokens/` 與 `users/<id>/tokens/`、`personal_tokens/`（gateway 的子端點唯讀）。可見範圍、權限與寫入在這裡，表示與欄位在各 API 的 `tokens.go`。只能替自己建立；token 的值只在建立的回應中（`Token.Value`），不可記錄。
+  - `activityapi/`：稽核紀錄的端點（ADR 0033），兩套 API 共用查詢、可見範圍與遮蔽（`MaskedChanges`）；表示與篩選的欄位在各 API 的 `activity.go`。controller 為 `activity_stream/` 與使用者、組織、團隊的 `activity_stream/` 子端點，gateway 為 `activitystream/`，都只有 GET。操作者只能以 id 與帳號篩選（不可加入 email）。
+    - `coverage_test.go` 的 `TestEveryWriteIsRecorded` 以 `endpoint.Observe` 列出所有寫入的端點，逐一確認產生紀錄。新增寫入的端點時要在這裡加上案例；不需要記錄的要明確列為例外。
   - `apitest/`：API 測試共用的環境（`apitest.New`：實際資料庫、API handler、superuser／Platform Auditor／組織 A 的管理者與成員／沒有角色的使用者）與輔助函式，只給測試使用。
   - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。身分端點見 ADR 0028：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`me/`、成員子端點（以內建角色的直接指派計算：`rbac.DirectUsers`／`DirectObjects`）、`organizations/<id>/teams/`（GET 與建立）。
     - `organizations/<id>/users/`、`admins/` 與 `teams/<id>/users/`（`members.go` 的 `memberList`，ADR 0029）可以 associate、disassociate，以及建立使用者並指派；`users/<id>/organizations/`、`admin_of_organizations/`、`teams/` 唯讀，同 AWX。
@@ -126,6 +128,12 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `Tokens`／`TokenAuth`：personal access token（`Authorization: Bearer playcue_pat_...`，ADR 0032）。`tokens` 表只存 SHA-256。不存在、過期或格式不正確都是 401 `Invalid token.`，不退回 session。`last_used` 最多每分鐘更新一次；有效期間由設定 `OAUTH2_PROVIDER` 決定，建立時計算。scope 只有 `read`、`write`（包含 `read`），以 `ParseScope` 檢查。`Create` 在交易中鎖住使用者並以 `Recheck` 確認憑證。
   - `Recheck`：在交易中、鎖住使用者之後，確認請求的憑證沒有在驗證之後被撤銷（session、token 的資料列還在且沒有過期、token 仍有 write scope，Basic 的 `users.password_version` 沒有改變），無效時回傳 `core.ErrUnknownActor`。
   - `SessionAuth`：無效或過期的 session 視為沒有憑證；寫入請求以 `http.CrossOriginProtection` 檢查 CSRF（不發 csrftoken）。Basic 與 token 不檢查 CSRF。
+- `internal/audit/`：稽核紀錄（ADR 0033）。`core` 與 `auth` 的寫入方法在同一個交易中以 `audit.Record` 記錄，紀錄寫入失敗時變更也失敗；不要在 API 層記錄。
+  - 記錄的欄位與敏感欄位以 `audit.Define` 宣告（`identity/audit.go`、`rbac/activity.go`、`auth/token.go`），沒有宣告的欄位不會記錄。敏感欄位只記下有修改，不可把值或雜湊傳給 `audit`。
+  - 修改與刪除先鎖住資料列、讀出舊值，以 `Schema.Diff` 計算差異；沒有改變時不寫入也不記錄。刪除操作者自己時，要在刪除之前記錄（帳號由資料庫讀出）。
+  - 操作者（`actor`）為 nil 表示系統（CLI）；節點名稱由 `api` 以 `audit.WithNode` 放進 context。
+  - 可見範圍由紀錄的 `Organizations`、`Subject` 與 `rbac.VisibleActivity` 決定。新增資源時要決定它所屬的組織。
+  - `Cleaner` 由 `worker`、`all` 角色執行，依設定 `ACTIVITY_STREAM_RETENTION_DAYS`（預設 365，0 為永久保留）分批刪除；設定不合格時不刪除。
 - `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。寫入方法的 actor 不是存在的使用者時回傳 `core.ErrUnknownActor`，以 `core.IsActorConstraint` 判斷外鍵名稱；新增有 `created_by_id`／`modified_by_id` 的資料表時要更新 `core/actor.go` 的清單，`TestActorConstraints` 會從資料庫核對。
   - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統；actor 不是存在的使用者時回傳 `ErrUnknownActor`（即 `core.ErrUnknownActor`）。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
   - 使用者的密碼雜湊不在 `User` 中，只能以 `SetPassword`、`Authenticate` 存取；空字串表示沒有本地密碼（資料庫為 NULL）。`Authenticate` 對不存在的帳號也做一次雜湊（避免時間差），PostgreSQL 的 text 不接受的帳號（NUL、不合法的 UTF-8）視為不存在，不查詢資料庫，參數比目前弱時重新雜湊（只看較弱，避免升級期間新舊版本來回改寫），不更新 `last_login`（由呼叫端以 `RecordLogin` 決定）。
@@ -136,7 +144,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - `DirectUsers`／`DirectObjects` 是列表的條件：在物件上有內建角色（`OrganizationMember` 等常數）的直接使用者指派，給 controller 的成員子端點。`SetPlatformAuditor` 新增或刪除 Platform Auditor 的全域指派。
     - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAdministerUser`（不含修改自己）／`CanAddUser`／`CanManageTeams`（DAB 的政策，`CanManageTeams` 依 AWX，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`；`CanChangeUser` 比 DAB 嚴格，actor 要涵蓋 target 所有的權限：每個指派的物件上的 `change_<type>` 與角色中的每個 permission，見 ADR 0026、0027）、`CanManageAssignment`／`CanAssignUser`（誰可以指派角色：actor 要有物件的 `change_<type>` 與角色中的每個 permission，指派含 `member_organization` 的角色時另外要涵蓋對象的權限，ADR 0029）、`PlatformAuditors`。superuser 一律通過。
     - `VisibleAssignments` 是角色指派的可見範圍（看得到物件就看得到指派）；`ModifyRoleDefinition` 以鎖住後的內容修改角色。
-    - 新增 RBAC 資源時：在 `registry.go` 註冊（含 slug 的前綴）、在 `rbacapi` 的 `objectPaths` 加上 URL 名稱、資料表加上 trigger、以 migration 更新內建角色。
+    - 新增 RBAC 資源時：在 `registry.go` 註冊（含 slug 的前綴）、在 `rbacapi` 的 `objectPaths` 加上 URL 名稱、在 `activityapi` 的 `paths` 與兩套 API 的 `activity.go` 加上類型、資料表加上 trigger、以 migration 更新內建角色。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
@@ -157,7 +165,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`runner/`、`executor/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/` 與 `api/tokenapi/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

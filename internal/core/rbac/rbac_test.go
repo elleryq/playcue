@@ -187,7 +187,7 @@ func TestRoleDefinitions(t *testing.T) {
 	if _, err := e.rbac.UpdateRoleDefinition(ctx, nil, managed); !errors.Is(err, rbac.ErrManagedRole) {
 		t.Errorf("update managed err = %v", err)
 	}
-	if err := e.rbac.DeleteRoleDefinition(ctx, managed.ID); !errors.Is(err, rbac.ErrManagedRole) {
+	if err := e.rbac.DeleteRoleDefinition(ctx, nil, managed.ID); !errors.Is(err, rbac.ErrManagedRole) {
 		t.Errorf("delete managed err = %v", err)
 	}
 
@@ -197,13 +197,13 @@ func TestRoleDefinitions(t *testing.T) {
 	if _, err := e.rbac.AssignUser(ctx, nil, rd.ID, u.ID, &o.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.rbac.DeleteRoleDefinition(ctx, rd.ID); err != nil {
+	if err := e.rbac.DeleteRoleDefinition(ctx, nil, rd.ID); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := e.rbac.CountUserAssignments(ctx, query.New(rbac.UserAssignmentSchema)); n != 0 {
 		t.Errorf("assignments after deleting role = %d", n)
 	}
-	if err := e.rbac.DeleteRoleDefinition(ctx, rd.ID); !errors.Is(err, core.ErrNotFound) {
+	if err := e.rbac.DeleteRoleDefinition(ctx, nil, rd.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("delete again err = %v", err)
 	}
 	if _, err := e.rbac.UpdateRoleDefinition(ctx, nil, rd); !errors.Is(err, core.ErrNotFound) {
@@ -298,20 +298,14 @@ func TestAssignments(t *testing.T) {
 	wantValidation(t, err, "", "Assigning organization member permission to teams is not allowed")
 
 	// 取消指派。
-	if err := e.rbac.UnassignUser(ctx, auditor.ID, u.ID, nil); err != nil {
+	if err := e.rbac.UnassignUser(ctx, nil, auditor.ID, u.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.rbac.UnassignUser(ctx, auditor.ID, u.ID, nil); !errors.Is(err, core.ErrNotFound) {
+	if err := e.rbac.UnassignUser(ctx, nil, auditor.ID, u.ID, nil); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("unassign again err = %v", err)
 	}
-	if err := e.rbac.UnassignTeam(ctx, viewer.ID, tm.ID, &other.ID); err != nil {
+	if err := e.rbac.UnassignTeam(ctx, nil, viewer.ID, tm.ID, &other.ID); err != nil {
 		t.Fatal(err)
-	}
-	if err := e.rbac.DeleteUserAssignment(ctx, a.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.rbac.DeleteUserAssignment(ctx, a.ID); !errors.Is(err, core.ErrNotFound) {
-		t.Errorf("delete again err = %v", err)
 	}
 }
 
@@ -348,7 +342,7 @@ func TestAssignmentsFollowDeletes(t *testing.T) {
 		return n
 	}
 	// 刪除組織：組織上的指派、組織下的團隊（cascade）上的指派與團隊的指派都刪除。
-	if err := e.ids.DeleteOrganization(ctx, o.ID); err != nil {
+	if err := e.ids.DeleteOrganization(ctx, nil, o.ID); err != nil {
 		t.Fatal(err)
 	}
 	if n := count(rbac.UserAssignmentSchema); n != 2 {
@@ -357,7 +351,7 @@ func TestAssignmentsFollowDeletes(t *testing.T) {
 	if n := count(rbac.TeamAssignmentSchema); n != 0 {
 		t.Errorf("team assignments = %d, want 0", n)
 	}
-	if err := e.ids.DeleteUser(ctx, u.ID); err != nil {
+	if err := e.ids.DeleteUser(ctx, nil, u.ID); err != nil {
 		t.Fatal(err)
 	}
 	if n := count(rbac.UserAssignmentSchema); n != 1 {
@@ -476,7 +470,7 @@ func TestUpdateRoleDefinitionValidation(t *testing.T) {
 		t.Errorf("update within team rules: %v", err)
 	}
 	// 取消團隊的指派後就可以加入 member_organization。
-	if err := e.rbac.UnassignTeam(ctx, rd.ID, tm.ID, &o.ID); err != nil {
+	if err := e.rbac.UnassignTeam(ctx, nil, rd.ID, tm.ID, &o.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.rbac.UpdateRoleDefinition(ctx, nil, bad); err != nil {

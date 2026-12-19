@@ -150,16 +150,25 @@ func (q *Queries) DeleteOrganization(ctx context.Context, id int64) (int64, erro
 	return result.RowsAffected(), nil
 }
 
-const deleteTeam = `-- name: DeleteTeam :execrows
+const deleteTeam = `-- name: DeleteTeam :one
 DELETE FROM teams WHERE id = $1
+RETURNING id, name, description, organization_id, created, modified, created_by_id, modified_by_id
 `
 
-func (q *Queries) DeleteTeam(ctx context.Context, id int64) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteTeam, id)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) DeleteTeam(ctx context.Context, id int64) (Team, error) {
+	row := q.db.QueryRow(ctx, deleteTeam, id)
+	var i Team
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Description,
+		&i.OrganizationID,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
 }
 
 const deleteUser = `-- name: DeleteUser :execrows
@@ -215,6 +224,34 @@ func (q *Queries) KeyShareOrganization(ctx context.Context, id int64) (int64, er
 	return id_2, err
 }
 
+const listUserOrganizationIDs = `-- name: ListUserOrganizationIDs :many
+SELECT DISTINCT a.object_id::bigint AS id FROM role_user_assignments a
+JOIN role_definition_permissions p ON p.role_definition_id = a.role_definition_id AND p.permission = 'member_organization'
+WHERE a.user_id = $1 AND a.content_type = 'organization'
+ORDER BY 1
+`
+
+// 使用者所屬的組織：在組織上有含 member_organization 的指派。給稽核紀錄使用。
+func (q *Queries) ListUserOrganizationIDs(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listUserOrganizationIDs, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockOrganization = `-- name: LockOrganization :one
 SELECT id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
 FROM organizations WHERE id = $1 FOR UPDATE
@@ -236,6 +273,41 @@ func (q *Queries) LockOrganization(ctx context.Context, id int64) (Organization,
 		&i.ModifiedByID,
 	)
 	return i, err
+}
+
+const lockOrganizationTeams = `-- name: LockOrganizationTeams :many
+SELECT id, name, description, organization_id, created, modified, created_by_id, modified_by_id
+FROM teams WHERE organization_id = $1 ORDER BY id FOR UPDATE
+`
+
+// 刪除組織之前依 id 的順序鎖住它的團隊，記下各團隊最後的內容；組織要先鎖住。
+func (q *Queries) LockOrganizationTeams(ctx context.Context, organizationID int64) ([]Team, error) {
+	rows, err := q.db.Query(ctx, lockOrganizationTeams, organizationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Team
+	for rows.Next() {
+		var i Team
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Description,
+			&i.OrganizationID,
+			&i.Created,
+			&i.Modified,
+			&i.CreatedByID,
+			&i.ModifiedByID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockTeam = `-- name: LockTeam :one
@@ -481,4 +553,15 @@ func (q *Queries) UpdateUserLastLogin(ctx context.Context, id int64) (int64, err
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const userHasPassword = `-- name: UserHasPassword :one
+SELECT (password IS NOT NULL)::boolean FROM users WHERE id = $1
+`
+
+func (q *Queries) UserHasPassword(ctx context.Context, id int64) (bool, error) {
+	row := q.db.QueryRow(ctx, userHasPassword, id)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }

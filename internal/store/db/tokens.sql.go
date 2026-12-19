@@ -7,13 +7,14 @@ package db
 
 import (
 	"context"
+	"time"
 )
 
 const createToken = `-- name: CreateToken :one
 
 INSERT INTO tokens (token_hash, user_id, description, scope, expires, created_by_id, modified_by_id)
 VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5::bigint), $6, $6)
-RETURNING id
+RETURNING id, user_id, application_id, description, scope, expires, last_used, created, modified, created_by_id, modified_by_id
 `
 
 type CreateTokenParams struct {
@@ -25,8 +26,22 @@ type CreateTokenParams struct {
 	ActorID     *int64
 }
 
+type CreateTokenRow struct {
+	ID            int64
+	UserID        int64
+	ApplicationID *int64
+	Description   string
+	Scope         string
+	Expires       time.Time
+	LastUsed      *time.Time
+	Created       time.Time
+	Modified      time.Time
+	CreatedByID   *int64
+	ModifiedByID  *int64
+}
+
 // personal access token（internal/auth）。token_hash 是 token 的 SHA-256。
-func (q *Queries) CreateToken(ctx context.Context, arg CreateTokenParams) (int64, error) {
+func (q *Queries) CreateToken(ctx context.Context, arg CreateTokenParams) (CreateTokenRow, error) {
 	row := q.db.QueryRow(ctx, createToken,
 		arg.TokenHash,
 		arg.UserID,
@@ -35,9 +50,21 @@ func (q *Queries) CreateToken(ctx context.Context, arg CreateTokenParams) (int64
 		arg.AgeSeconds,
 		arg.ActorID,
 	)
-	var id int64
-	err := row.Scan(&id)
-	return id, err
+	var i CreateTokenRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.ApplicationID,
+		&i.Description,
+		&i.Scope,
+		&i.Expires,
+		&i.LastUsed,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
 }
 
 const deleteExpiredTokens = `-- name: DeleteExpiredTokens :execrows
@@ -53,28 +80,93 @@ func (q *Queries) DeleteExpiredTokens(ctx context.Context) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
-const deleteToken = `-- name: DeleteToken :execrows
+const deleteToken = `-- name: DeleteToken :one
 DELETE FROM tokens WHERE id = $1
+RETURNING id, user_id, application_id, description, scope, expires, last_used, created, modified, created_by_id, modified_by_id
 `
 
-func (q *Queries) DeleteToken(ctx context.Context, id int64) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteToken, id)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type DeleteTokenRow struct {
+	ID            int64
+	UserID        int64
+	ApplicationID *int64
+	Description   string
+	Scope         string
+	Expires       time.Time
+	LastUsed      *time.Time
+	Created       time.Time
+	Modified      time.Time
+	CreatedByID   *int64
+	ModifiedByID  *int64
 }
 
-const deleteUserTokens = `-- name: DeleteUserTokens :execrows
+func (q *Queries) DeleteToken(ctx context.Context, id int64) (DeleteTokenRow, error) {
+	row := q.db.QueryRow(ctx, deleteToken, id)
+	var i DeleteTokenRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.ApplicationID,
+		&i.Description,
+		&i.Scope,
+		&i.Expires,
+		&i.LastUsed,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
+}
+
+const deleteUserTokens = `-- name: DeleteUserTokens :many
 DELETE FROM tokens WHERE user_id = $1
+RETURNING id, user_id, application_id, description, scope, expires, last_used, created, modified, created_by_id, modified_by_id
 `
 
-func (q *Queries) DeleteUserTokens(ctx context.Context, userID int64) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteUserTokens, userID)
+type DeleteUserTokensRow struct {
+	ID            int64
+	UserID        int64
+	ApplicationID *int64
+	Description   string
+	Scope         string
+	Expires       time.Time
+	LastUsed      *time.Time
+	Created       time.Time
+	Modified      time.Time
+	CreatedByID   *int64
+	ModifiedByID  *int64
+}
+
+func (q *Queries) DeleteUserTokens(ctx context.Context, userID int64) ([]DeleteUserTokensRow, error) {
+	rows, err := q.db.Query(ctx, deleteUserTokens, userID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []DeleteUserTokensRow
+	for rows.Next() {
+		var i DeleteUserTokensRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.ApplicationID,
+			&i.Description,
+			&i.Scope,
+			&i.Expires,
+			&i.LastUsed,
+			&i.Created,
+			&i.Modified,
+			&i.CreatedByID,
+			&i.ModifiedByID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getValidToken = `-- name: GetValidToken :one
@@ -120,6 +212,45 @@ func (q *Queries) LockToken(ctx context.Context, id int64) (string, error) {
 	return scope, err
 }
 
+const lockTokenForUpdate = `-- name: LockTokenForUpdate :one
+SELECT id, user_id, application_id, description, scope, expires, last_used, created, modified, created_by_id, modified_by_id
+FROM tokens WHERE id = $1 FOR UPDATE
+`
+
+type LockTokenForUpdateRow struct {
+	ID            int64
+	UserID        int64
+	ApplicationID *int64
+	Description   string
+	Scope         string
+	Expires       time.Time
+	LastUsed      *time.Time
+	Created       time.Time
+	Modified      time.Time
+	CreatedByID   *int64
+	ModifiedByID  *int64
+}
+
+// 修改之前鎖住 token 並讀出原本的內容，給稽核紀錄比對。
+func (q *Queries) LockTokenForUpdate(ctx context.Context, id int64) (LockTokenForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, lockTokenForUpdate, id)
+	var i LockTokenForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.ApplicationID,
+		&i.Description,
+		&i.Scope,
+		&i.Expires,
+		&i.LastUsed,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
+}
+
 const lockTokenUser = `-- name: LockTokenUser :one
 SELECT id FROM users WHERE id = $1 FOR SHARE
 `
@@ -149,12 +280,13 @@ func (q *Queries) TouchToken(ctx context.Context, arg TouchTokenParams) error {
 	return err
 }
 
-const updateToken = `-- name: UpdateToken :execrows
+const updateToken = `-- name: UpdateToken :one
 UPDATE tokens SET
     description = COALESCE($1, description),
     scope = COALESCE($2, scope),
     modified = now(), modified_by_id = $3
 WHERE id = $4
+RETURNING id, user_id, application_id, description, scope, expires, last_used, created, modified, created_by_id, modified_by_id
 `
 
 type UpdateTokenParams struct {
@@ -164,16 +296,41 @@ type UpdateTokenParams struct {
 	ID          int64
 }
 
+type UpdateTokenRow struct {
+	ID            int64
+	UserID        int64
+	ApplicationID *int64
+	Description   string
+	Scope         string
+	Expires       time.Time
+	LastUsed      *time.Time
+	Created       time.Time
+	Modified      time.Time
+	CreatedByID   *int64
+	ModifiedByID  *int64
+}
+
 // 參數為 NULL 的欄位不修改，同時修改不同欄位時不會蓋掉對方的結果。
-func (q *Queries) UpdateToken(ctx context.Context, arg UpdateTokenParams) (int64, error) {
-	result, err := q.db.Exec(ctx, updateToken,
+func (q *Queries) UpdateToken(ctx context.Context, arg UpdateTokenParams) (UpdateTokenRow, error) {
+	row := q.db.QueryRow(ctx, updateToken,
 		arg.Description,
 		arg.Scope,
 		arg.ActorID,
 		arg.ID,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	var i UpdateTokenRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.ApplicationID,
+		&i.Description,
+		&i.Scope,
+		&i.Expires,
+		&i.LastUsed,
+		&i.Created,
+		&i.Modified,
+		&i.CreatedByID,
+		&i.ModifiedByID,
+	)
+	return i, err
 }

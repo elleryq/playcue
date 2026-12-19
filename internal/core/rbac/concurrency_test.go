@@ -88,7 +88,7 @@ func TestAssignWhileDeletingObject(t *testing.T) {
 		var assignErr, deleteErr error
 		var wg sync.WaitGroup
 		wg.Go(func() { _, assignErr = e.rbac.AssignUser(ctx, nil, member.ID, u.ID, &o.ID) })
-		wg.Go(func() { deleteErr = e.ids.DeleteOrganization(ctx, o.ID) })
+		wg.Go(func() { deleteErr = e.ids.DeleteOrganization(ctx, nil, o.ID) })
 		wg.Wait()
 		if deleteErr != nil {
 			t.Fatal(deleteErr)
@@ -141,20 +141,30 @@ func TestAssignTeamWhileUpdatingRole(t *testing.T) {
 	}
 }
 
-// revokingConn 在第一次讀取既有的指派之前把它撤銷，重現衝突之後、讀取之前被同時撤銷的情況。
+// revokingConn 在第一次讀取既有的指派之前，從另一個連線把它撤銷，重現衝突之後、讀取之前被同時撤銷的情況。
 type revokingConn struct {
 	*pgxpool.Pool
 	revoked bool
 }
 
-func (c *revokingConn) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	if !c.revoked && strings.HasPrefix(sql, "SELECT role_user_assignments.id") {
-		c.revoked = true
-		if _, err := c.Exec(ctx, "DELETE FROM role_user_assignments"); err != nil {
+func (c *revokingConn) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := c.Pool.Begin(ctx)
+	return &revokingTx{Tx: tx, conn: c}, err
+}
+
+type revokingTx struct {
+	pgx.Tx
+	conn *revokingConn
+}
+
+func (t *revokingTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if !t.conn.revoked && strings.HasPrefix(sql, "SELECT role_user_assignments.id") {
+		t.conn.revoked = true
+		if _, err := t.conn.Exec(ctx, "DELETE FROM role_user_assignments"); err != nil {
 			return nil, err
 		}
 	}
-	return c.Pool.Query(ctx, sql, args...)
+	return t.Tx.Query(ctx, sql, args...)
 }
 
 func TestAssignWhileRevoked(t *testing.T) {

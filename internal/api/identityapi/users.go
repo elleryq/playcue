@@ -159,7 +159,7 @@ func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []i
 				out = append(out, a)
 				continue
 			}
-			if err := txRB.UnassignUser(ctx, g.Role.ID, id, g.ObjectID); err != nil && !errors.Is(err, core.ErrNotFound) {
+			if err := txRB.UnassignUser(ctx, ActorID(ctx), g.Role.ID, id, g.ObjectID); err != nil && !errors.Is(err, core.ErrNotFound) {
 				return err
 			}
 		}
@@ -210,7 +210,12 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err := check(ctx, txRB, actor, target); err != nil {
 			return err
 		}
-		if _, err := ids.UpdateUser(ctx, ActorID(ctx), c.Apply(target)); err != nil {
+		if c.Password == nil {
+			_, err = ids.UpdateUser(ctx, ActorID(ctx), c.Apply(target))
+		} else {
+			_, err = ids.UpdateUserWithHash(ctx, ActorID(ctx), c.Apply(target), hash)
+		}
+		if err != nil {
 			return err
 		}
 		if c.IsAuditor != nil {
@@ -221,16 +226,13 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if c.Password == nil {
 			return nil
 		}
-		if err := ids.SetPasswordHash(ctx, ActorID(ctx), target.ID, hash); err != nil {
-			return err
-		}
 		if err := logoutOtherSessions(ctx, s.Sessions.WithTx(tx), target.ID); err != nil {
 			return err
 		}
 		if target.ID == actor.ID {
 			return nil // 自己定期換密碼時，CI 等使用的 token 不受影響
 		}
-		_, err = s.Tokens.WithTx(tx).DeleteUser(ctx, target.ID)
+		_, err = s.Tokens.WithTx(tx).DeleteUser(ctx, ActorID(ctx), target.ID)
 		return err
 	})
 }
@@ -255,7 +257,7 @@ func (s *Service) DeleteUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err := txRB.LockUserRoles(ctx, target.ID); err != nil {
 			return err
 		}
-		return ids.DeleteUser(ctx, target.ID)
+		return ids.DeleteUser(ctx, ActorID(ctx), target.ID)
 	})
 }
 

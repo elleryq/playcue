@@ -23,8 +23,10 @@ RETURNING expires;
 -- 在交易中鎖住還沒有過期的 session 直到交易結束：擋住登出與刪除，但不擋延長（見 auth.Recheck）。
 SELECT 1 FROM sessions WHERE key_hash = @key_hash AND expires > now() FOR KEY SHARE;
 
--- name: DeleteSession :execrows
-DELETE FROM sessions WHERE key_hash = @key_hash;
+-- name: DeleteSession :one
+-- valid 表示刪除時還沒有過期：過期的 session 已經不能使用，刪除它不算登出。
+DELETE FROM sessions WHERE key_hash = @key_hash
+RETURNING user_id, (expires > now())::boolean AS valid;
 
 -- name: DeleteUserSessions :execrows
 DELETE FROM sessions WHERE user_id = @user_id;

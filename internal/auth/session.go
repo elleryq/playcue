@@ -14,9 +14,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/settings"
+	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/store/db"
 )
 
@@ -59,18 +61,20 @@ func (s *Session) LogValue() slog.Value {
 
 // Sessions 存取存在 PostgreSQL 的 session。可以同時在多個 goroutine 中使用。
 type Sessions struct {
+	conn   store.Conn
 	q      *db.Queries
 	secure bool
 }
 
 // NewSessions 建立 Sessions。secure 決定 cookie 是否帶 Secure 屬性。
-func NewSessions(conn db.DBTX, secure bool) *Sessions {
-	return &Sessions{q: db.New(conn), secure: secure}
+func NewSessions(conn store.Conn, secure bool) *Sessions {
+	return &Sessions{conn: conn, q: db.New(conn), secure: secure}
 }
 
 // WithTx 回傳在交易 tx 中執行的 Sessions，例如修改密碼與刪除 session 在同一個交易中。
 func (s *Sessions) WithTx(tx pgx.Tx) *Sessions {
 	c := *s
+	c.conn = tx
 	c.q = s.q.WithTx(tx)
 	return &c
 }
@@ -92,8 +96,37 @@ func ageFromSeconds(secs int64) time.Duration {
 	return time.Duration(min(secs, maxAgeSeconds)) * time.Second
 }
 
-// Create 為使用者建立新的 session。
-func (s *Sessions) Create(ctx context.Context, userID int64, age time.Duration) (*Session, error) {
+// Login 為使用者建立新的 session，並刪除 old（請求原本帶的 cookie，沒有時為空字串）的 session。兩者與
+// 稽核紀錄在同一個交易中；remoteAddr 是紀錄中的來源位址。
+func (s *Sessions) Login(ctx context.Context, userID int64, age time.Duration, old, remoteAddr string) (*Session, error) {
+	var sess *Session
+	err := pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
+		// 先建立再刪除：建立時外鍵鎖住使用者，與修改密碼（先鎖使用者、再刪除 session）的順序相同。
+		txs := s.WithTx(tx)
+		var err error
+		if sess, err = txs.create(ctx, userID, age); err != nil {
+			return err
+		}
+		if err := recordSession(ctx, tx, audit.Create, userID, audit.Changes{"remote_addr": remoteAddr}); err != nil {
+			return err
+		}
+		return txs.Logout(ctx, old)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// recordSession 記錄登入與登出。操作者與所屬的使用者都是 session 的使用者。
+func recordSession(ctx context.Context, tx pgx.Tx, op audit.Operation, userID int64, changes audit.Changes) error {
+	return audit.Record(ctx, tx, &userID, audit.Entry{
+		Operation: op, Object: audit.Object{Type: audit.TypeSession}, Subject: userID, Changes: changes,
+	})
+}
+
+// create 為使用者建立新的 session，不記錄。
+func (s *Sessions) create(ctx context.Context, userID int64, age time.Duration) (*Session, error) {
 	b := make([]byte, tokenLen)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
@@ -158,16 +191,25 @@ func (s *Sessions) Extend(ctx context.Context, sess *Session) error {
 	return err
 }
 
-// Delete 刪除 token 對應的 session；不存在時不視為錯誤。
-func (s *Sessions) Delete(ctx context.Context, token string) error {
+// Logout 刪除 token 對應的 session 並記錄登出。session 不存在時不視為錯誤；已經過期的 session 仍會刪除，
+// 但不算登出，不記錄。
+func (s *Sessions) Logout(ctx context.Context, token string) error {
 	if !validToken(token) {
 		return nil
 	}
-	_, err := s.q.DeleteSession(ctx, keyHash(token))
-	return err
+	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
+		row, err := s.q.WithTx(tx).DeleteSession(ctx, keyHash(token))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil || !row.Valid {
+			return err
+		}
+		return recordSession(ctx, tx, audit.Delete, row.UserID, nil)
+	})
 }
 
-// DeleteUser 刪除使用者所有的 session（例如修改密碼後），回傳刪除的數量。
+// DeleteUser 刪除使用者所有的 session（例如修改密碼後），回傳刪除的數量。不個別記錄：修改密碼的紀錄已經包含。
 func (s *Sessions) DeleteUser(ctx context.Context, userID int64) (int64, error) {
 	return s.q.DeleteUserSessions(ctx, userID)
 }

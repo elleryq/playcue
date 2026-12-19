@@ -5,6 +5,9 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/store/db"
@@ -59,13 +62,18 @@ func (s *Service) CreateTeam(ctx context.Context, actor *int64, t Team) (Team, e
 	if err := validateTeam(&t); err != nil {
 		return Team{}, err
 	}
-	row, err := s.q.CreateTeam(ctx, db.CreateTeamParams{
-		Name: t.Name, Description: t.Description, OrganizationID: t.OrganizationID, ActorID: actor,
+	var out Team
+	err := s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		row, err := s.q.CreateTeam(ctx, db.CreateTeamParams{
+			Name: t.Name, Description: t.Description, OrganizationID: t.OrganizationID, ActorID: actor,
+		})
+		if err != nil {
+			return constraintError(err, teamConstraints(&t))
+		}
+		out = Team(row)
+		return recordTeam(ctx, tx, actor, audit.Create, out, teamAudit.Values(out), out.OrganizationID)
 	})
-	if err != nil {
-		return Team{}, constraintError(err, teamConstraints(&t))
-	}
-	return Team(row), nil
+	return out, err
 }
 
 // LockTeam 在交易中（以 WithTx 取得的 Service）鎖住團隊並回傳最新的內容，直到交易結束；不存在時回傳
@@ -101,16 +109,37 @@ func (s *Service) UpdateTeam(ctx context.Context, actor *int64, t Team) (Team, e
 	if err := validateTeam(&t); err != nil {
 		return Team{}, err
 	}
-	row, err := s.q.UpdateTeam(ctx, db.UpdateTeamParams{
-		ID: t.ID, Name: t.Name, Description: t.Description, OrganizationID: t.OrganizationID, ActorID: actor,
+	var out Team
+	err := s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		// 不在這裡鎖新的組織：呼叫端可能已經鎖住團隊，這時再鎖組織會與刪除組織的順序相反。
+		cur, err := s.LockTeam(ctx, t.ID, nil)
+		if err != nil {
+			return err
+		}
+		row, err := s.q.UpdateTeam(ctx, db.UpdateTeamParams{
+			ID: t.ID, Name: t.Name, Description: t.Description, OrganizationID: t.OrganizationID, ActorID: actor,
+		})
+		if err != nil {
+			return constraintError(notFound(err), teamConstraints(&t))
+		}
+		out = Team(row)
+		changes := teamAudit.Diff(cur, out)
+		if len(changes) == 0 {
+			return nil
+		}
+		return recordTeam(ctx, tx, actor, audit.Update, out, changes, cur.OrganizationID, out.OrganizationID)
 	})
-	if err != nil {
-		return Team{}, constraintError(notFound(err), teamConstraints(&t))
-	}
-	return Team(row), nil
+	return out, err
 }
 
 // DeleteTeam 刪除團隊。不存在時回傳 core.ErrNotFound。
-func (s *Service) DeleteTeam(ctx context.Context, id int64) error {
-	return affected(s.q.DeleteTeam(ctx, id))
+func (s *Service) DeleteTeam(ctx context.Context, actor *int64, id int64) error {
+	return s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		row, err := s.q.DeleteTeam(ctx, id)
+		if err != nil {
+			return notFound(err)
+		}
+		t := Team(row)
+		return recordTeam(ctx, tx, actor, audit.Delete, t, teamAudit.Values(t), t.OrganizationID)
+	})
 }

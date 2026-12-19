@@ -50,6 +50,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	s.registerMembers(mux, orgs, teams, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops}).Register(mux, Prefix)
 	s.registerTokens(mux, users)
+	s.registerActivity(mux)
 	s.registerMe(mux, users)
 	s.registerSession(mux)
 	s.registerRoot(mux)

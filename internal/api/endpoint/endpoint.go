@@ -2,9 +2,11 @@ package endpoint
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/auth"
@@ -60,6 +62,9 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 	if e.Actions != nil && e.OnError == nil {
 		panic(fmt.Sprintf("endpoint %s: Actions without OnError", pattern))
 	}
+	if f := observer.Load(); f != nil {
+		(*f)(pattern, slices.Sorted(maps.Keys(e.Handlers)))
+	}
 	allowed := allowedMethods(e.Handlers)
 	allow := strings.Join(allowed, ", ")
 	withAllow := func(h http.HandlerFunc) http.HandlerFunc {
@@ -105,6 +110,17 @@ func Register(mux *http.ServeMux, pattern string, e Endpoint) {
 	mux.HandleFunc(pattern, withAllow(func(w http.ResponseWriter, r *http.Request) {
 		render.MethodNotAllowed(w, r)
 	}))
+}
+
+// observer 是 Observe 設定的函式。
+var observer atomic.Pointer[func(pattern string, methods []string)]
+
+// Observe 讓 f 收到之後註冊的每個 endpoint 的 pattern 與方法（不含 HEAD、OPTIONS），直到呼叫 stop。
+// 只給測試使用：http.ServeMux 不能列出已註冊的路徑，而稽核紀錄的測試要逐一檢查所有的寫入端點
+// （ADR 0033）。
+func Observe(f func(pattern string, methods []string)) (stop func()) {
+	observer.Store(&f)
+	return func() { observer.Store(nil) }
 }
 
 // allowedMethods 回傳依 Django 順序排列的允許方法，包含 HEAD（有 GET 時）與 OPTIONS。

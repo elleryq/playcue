@@ -59,7 +59,7 @@ func (s *Service) SetPlatformAuditor(ctx context.Context, actor *int64, userID i
 		_, err = s.AssignUser(ctx, actor, rdID, userID, nil)
 		return err
 	}
-	if err := s.UnassignUser(ctx, rdID, userID, nil); err != nil && !errors.Is(err, core.ErrNotFound) {
+	if err := s.UnassignUser(ctx, actor, rdID, userID, nil); err != nil && !errors.Is(err, core.ErrNotFound) {
 		return err
 	}
 	return nil

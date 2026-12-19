@@ -56,6 +56,7 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	resource.Register(mux, s.api, prefix, users)
 	s.registerMe(mux, prefix, users)
 	s.registerTokens(mux, prefix, users)
+	s.registerActivity(mux, prefix, orgs, teams, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }

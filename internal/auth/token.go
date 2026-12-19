@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/query"
@@ -93,21 +94,32 @@ func ParseScope(s string) (string, bool) {
 	return strings.Join(words, " "), len(words) > 0
 }
 
-// TokenDB 是 Tokens 使用的連線：*pgxpool.Pool 或 pgx.Tx。
-type TokenDB interface {
-	db.DBTX
-	Begin(ctx context.Context) (pgx.Tx, error)
+// tokenAudit 是 token 記錄在稽核紀錄的欄位。token 的值不能修改，也沒有列在這裡。
+var tokenAudit = audit.Define(audit.TypeToken, []audit.Field[AccessToken]{
+	{Name: "user", Get: func(t AccessToken) any { return t.UserID }},
+	{Name: "description", Get: func(t AccessToken) any { return t.Description }},
+	{Name: "scope", Get: func(t AccessToken) any { return t.Scope }},
+	{Name: "expires", Get: func(t AccessToken) any { return t.Expires.UTC() }},
+})
+
+// recordToken 記錄 token 的變更。token 屬於使用者，不屬於任何組織：只有擁有者、superuser 與 Platform
+// Auditor 看得到。
+func recordToken(ctx context.Context, tx pgx.Tx, actor *int64, op audit.Operation, t AccessToken, changes audit.Changes) error {
+	return audit.Record(ctx, tx, actor, audit.Entry{
+		Operation: op, Object: audit.Object{Type: audit.TypeToken, ID: t.ID, Name: t.Description},
+		Subject: t.UserID, Changes: changes,
+	})
 }
 
 // Tokens 存取存在 PostgreSQL 的 personal access token。可以同時在多個 goroutine 中使用。
 type Tokens struct {
-	conn     TokenDB
+	conn     store.Conn
 	q        *db.Queries
 	settings *settings.Store
 }
 
 // NewTokens 建立 Tokens。st 提供有效期間（OAUTH2_PROVIDER），只在建立 token 時使用。
-func NewTokens(conn TokenDB, st *settings.Store) *Tokens {
+func NewTokens(conn store.Conn, st *settings.Store) *Tokens {
 	return &Tokens{conn: conn, q: db.New(conn), settings: st}
 }
 
@@ -147,11 +159,16 @@ func (t *Tokens) Create(ctx context.Context, owner *Identity, scope, description
 		if err := Recheck(ctx, tx, owner); err != nil {
 			return err
 		}
-		id, err = q.CreateToken(ctx, db.CreateTokenParams{
+		row, err := q.CreateToken(ctx, db.CreateTokenParams{
 			TokenHash: keyHash(value), UserID: userID, Description: description, Scope: scope,
 			AgeSeconds: int64(age), ActorID: &userID,
 		})
-		return tokenError(err)
+		if err != nil {
+			return tokenError(err)
+		}
+		id = row.ID
+		created := AccessToken(row)
+		return recordToken(ctx, tx, &userID, audit.Create, created, tokenAudit.Values(created))
 	})
 	if err != nil {
 		return 0, "", err
@@ -177,26 +194,52 @@ func (t *Tokens) Update(ctx context.Context, actor *int64, id int64, c TokenChan
 				return err
 			}
 		}
-		n, err := q.UpdateToken(ctx, db.UpdateTokenParams{ID: id, Description: c.Description, Scope: c.Scope, ActorID: actor})
+		before, err := q.LockTokenForUpdate(ctx, id)
 		if err != nil {
-			return tokenError(err)
+			return tokenNotFound(err)
 		}
-		return notFoundIfZero(n)
+		after, err := q.UpdateToken(ctx, db.UpdateTokenParams{ID: id, Description: c.Description, Scope: c.Scope, ActorID: actor})
+		if err != nil {
+			return tokenError(tokenNotFound(err))
+		}
+		changes := tokenAudit.Diff(AccessToken(before), AccessToken(after))
+		if len(changes) == 0 {
+			return nil
+		}
+		return recordToken(ctx, tx, actor, audit.Update, AccessToken(after), changes)
 	})
 }
 
 // Delete 刪除（撤銷）token。不存在時回傳 core.ErrNotFound。
-func (t *Tokens) Delete(ctx context.Context, id int64) error {
-	n, err := t.q.DeleteToken(ctx, id)
-	if err != nil {
-		return err
-	}
-	return notFoundIfZero(n)
+func (t *Tokens) Delete(ctx context.Context, actor *int64, id int64) error {
+	return pgx.BeginFunc(ctx, t.conn, func(tx pgx.Tx) error {
+		row, err := t.q.WithTx(tx).DeleteToken(ctx, id)
+		if err != nil {
+			return tokenNotFound(err)
+		}
+		deleted := AccessToken(row)
+		return recordToken(ctx, tx, actor, audit.Delete, deleted, tokenAudit.Values(deleted))
+	})
 }
 
-// DeleteUser 刪除（撤銷）使用者所有的 token，回傳刪除的數量。在交易中要先鎖住使用者。
-func (t *Tokens) DeleteUser(ctx context.Context, userID int64) (int64, error) {
-	return t.q.DeleteUserTokens(ctx, userID)
+// DeleteUser 刪除（撤銷）使用者所有的 token，各有一筆稽核紀錄，回傳刪除的數量。在交易中要先鎖住使用者。
+func (t *Tokens) DeleteUser(ctx context.Context, actor *int64, userID int64) (int64, error) {
+	var n int64
+	err := pgx.BeginFunc(ctx, t.conn, func(tx pgx.Tx) error {
+		rows, err := t.q.WithTx(tx).DeleteUserTokens(ctx, userID)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			deleted := AccessToken(row)
+			if err := recordToken(ctx, tx, actor, audit.Delete, deleted, tokenAudit.Values(deleted)); err != nil {
+				return err
+			}
+		}
+		n = int64(len(rows))
+		return nil
+	})
+	return n, err
 }
 
 // lockTokenUser 在交易中以 FOR SHARE 鎖住使用者；不存在時回傳 core.ErrUnknownActor。
@@ -208,11 +251,12 @@ func lockTokenUser(ctx context.Context, q *db.Queries, userID int64) error {
 	return err
 }
 
-func notFoundIfZero(n int64) error {
-	if n == 0 {
+// tokenNotFound 把「沒有資料列」轉成 core.ErrNotFound。
+func tokenNotFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return core.ErrNotFound
 	}
-	return nil
+	return err
 }
 
 // tokenError 把使用者已經被刪除的外鍵錯誤轉成 core.ErrUnknownActor。err 為 nil 時回傳 nil。

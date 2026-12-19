@@ -265,5 +265,7 @@ func (s *Server) deleteRoleDefinition(ctx context.Context, rd roleDefinition) er
 	if err := requireSuperuser(ctx, nil, identityapi.CurrentUser(ctx)); err != nil {
 		return err
 	}
-	return s.writeRoleDefinition(ctx, func(rb *rbac.Service) error { return rb.DeleteRoleDefinition(ctx, rd.ID) })
+	return s.writeRoleDefinition(ctx, func(rb *rbac.Service) error {
+		return rb.DeleteRoleDefinition(ctx, identityapi.ActorID(ctx), rd.ID)
+	})
 }

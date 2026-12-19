@@ -99,7 +99,7 @@ func (s *Server) organizations() *resource.Resource[organization] {
 			if err := s.require(ctx, rbac.DeleteOrganization, rbac.TypeOrganization, o.ID); err != nil {
 				return err
 			}
-			return s.Users.DeleteOrganization(ctx, o.ID)
+			return s.Users.DeleteOrganization(ctx, actorID(ctx), o.ID)
 		},
 		CanCreate: func(ctx context.Context) (bool, error) {
 			return s.RBAC.HasGlobal(ctx, currentUser(ctx), rbac.AddOrganization)
@@ -130,7 +130,7 @@ func (s *Server) listOrganizations(ctx context.Context, q *query.Query, limit, o
 
 func renderOrganization(c *resource.Context, o organization) any {
 	rel := related(c, "organizations", resource.NamedURL([]string{o.Name}), o.CreatedByID, o.ModifiedByID)
-	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams")...)
+	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "activity_stream")...)
 	return organizationJSON{
 		ID: o.ID, Type: "organization", URL: c.URL("organizations", o.ID),
 		Related:       rel,

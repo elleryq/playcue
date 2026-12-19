@@ -58,12 +58,6 @@ SELECT EXISTS (SELECT 1 FROM role_team_assignments WHERE role_definition_id = @i
 -- 內建角色不刪除。指派以外鍵 cascade 刪除。
 DELETE FROM role_definitions WHERE id = @id AND NOT managed;
 
--- name: DeleteUserAssignment :execrows
-DELETE FROM role_user_assignments WHERE id = @id;
-
--- name: DeleteTeamAssignment :execrows
-DELETE FROM role_team_assignments WHERE id = @id;
-
 -- name: DeleteUserAssignmentOf :execrows
 -- 刪除使用者在物件（object_id 為 NULL 時是全域）上的角色。
 DELETE FROM role_user_assignments

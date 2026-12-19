@@ -7,6 +7,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -126,6 +127,7 @@ func renderUser(c *resource.Context, u user) any {
 	return userJSON{
 		ID: u.ID, URL: c.URL("users", u.ID),
 		Related: relatedLinks(c, u.CreatedByID, u.ModifiedByID, map[string]string{
+			"activity_stream": activityLink(c, audit.TypeUser, u.ID),
 			"personal_tokens": c.URL("users", u.ID, "personal_tokens"),
 			"tokens":          c.URL("users", u.ID, "tokens"),
 		}),

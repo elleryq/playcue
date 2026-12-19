@@ -28,8 +28,9 @@ var ErrUnknownActor = core.ErrUnknownActor
 //
 // 寫入的方法接受 actor：執行操作的使用者 id，寫入 created_by／modified_by；
 // nil 表示系統（例如 CLI）。actor 必須是存在的使用者，否則回傳 ErrUnknownActor。
+// 每個變更都在同一個交易中寫入稽核紀錄（audit.go、ADR 0033），紀錄寫入失敗時變更也失敗。
 type Service struct {
-	conn   db.DBTX
+	conn   store.Conn
 	q      *db.Queries
 	hasher *password.Hasher
 	logger *slog.Logger
@@ -42,7 +43,7 @@ type Service struct {
 }
 
 // New 建立 Service。conn 可以是連線池或交易；logger 為 nil 時不輸出。
-func New(conn db.DBTX, hasher *password.Hasher, logger *slog.Logger) *Service {
+func New(conn store.Conn, hasher *password.Hasher, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}

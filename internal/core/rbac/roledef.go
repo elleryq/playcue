@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/store/db"
@@ -95,13 +96,18 @@ func (s *Service) CreateRoleDefinition(ctx context.Context, actor *int64, rd Rol
 	if err != nil {
 		return RoleDefinition{}, err
 	}
-	row, err := s.q.CreateRoleDefinition(ctx, db.CreateRoleDefinitionParams{
-		Name: rd.Name, Description: rd.Description, ContentType: rd.ContentType, Permissions: perms, ActorID: actor,
+	var out RoleDefinition
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		row, err := q.CreateRoleDefinition(ctx, db.CreateRoleDefinitionParams{
+			Name: rd.Name, Description: rd.Description, ContentType: rd.ContentType, Permissions: perms, ActorID: actor,
+		})
+		if err != nil {
+			return constraintError(err, roleDefinitionConstraints())
+		}
+		out = RoleDefinition(row)
+		return recordRoleDefinition(ctx, tx, actor, audit.Create, out, roleDefinitionAudit.Values(out))
 	})
-	if err != nil {
-		return RoleDefinition{}, constraintError(err, roleDefinitionConstraints())
-	}
-	return RoleDefinition(row), nil
+	return out, err
 }
 
 // UpdateRoleDefinition 以 rd 的名稱、說明與 permission 更新 id 為 rd.ID 的自訂角色。
@@ -159,7 +165,11 @@ func (s *Service) ModifyRoleDefinition(ctx context.Context, actor *int64, id int
 			return constraintError(err, roleDefinitionConstraints())
 		}
 		out = RoleDefinition(row)
-		return nil
+		changes := roleDefinitionAudit.Diff(cur, out)
+		if len(changes) == 0 {
+			return nil
+		}
+		return recordRoleDefinition(ctx, tx, actor, audit.Update, out, changes)
 	})
 	return out, err
 }
@@ -177,20 +187,24 @@ func (s *Service) LockUserRoles(ctx context.Context, userID int64) error {
 
 // DeleteRoleDefinition 刪除自訂角色，它的指派一併刪除。不存在時回傳 core.ErrNotFound；
 // 內建角色回傳 ErrManagedRole。
-func (s *Service) DeleteRoleDefinition(ctx context.Context, id int64) error {
-	n, err := s.q.DeleteRoleDefinition(ctx, id)
-	if err != nil || n > 0 {
-		return err
-	}
-	cur, err := s.GetRoleDefinition(ctx, id)
-	if err != nil {
-		return err
-	}
-	if cur.Managed {
-		return ErrManagedRole
-	}
-	// 查詢與刪除之間被重新建立的情況不存在（id 不重複使用），視為已刪除。
-	return core.ErrNotFound
+func (s *Service) DeleteRoleDefinition(ctx context.Context, actor *int64, id int64) error {
+	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// 鎖住後讀取，記錄的是刪除前最後的內容。
+		if _, err := q.LockRoleDefinition(ctx, id); err != nil {
+			return notFound(err)
+		}
+		cur, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, id)
+		if err != nil {
+			return err
+		}
+		if cur.Managed {
+			return ErrManagedRole
+		}
+		if _, err := q.DeleteRoleDefinition(ctx, id); err != nil {
+			return err
+		}
+		return recordRoleDefinition(ctx, tx, actor, audit.Delete, cur, roleDefinitionAudit.Values(cur))
+	})
 }
 
 // validateRoleDefinition 依 AWX 的設定檢查自訂角色（ADR 0025），回傳排序、去除重複的 permission。

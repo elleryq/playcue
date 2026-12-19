@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/elleryq/playcue/internal/api"
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
@@ -37,7 +38,7 @@ const shutdownTimeout = 10 * time.Second
 // （ADR 0032）。
 const readTimeout = time.Minute
 
-// cleanupInterval 是 worker 刪除過期的 session 與 token 的間隔。
+// cleanupInterval 是 worker 刪除過期的 session、token 與超過保留天數的稽核紀錄的間隔。
 const cleanupInterval = 10 * time.Minute
 
 // ServeCmd 啟動 Playcue 伺服器。
@@ -80,6 +81,10 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		var wg sync.WaitGroup
 		wg.Go(func() { sessions.RunCleanup(cleanupCtx, cleanupInterval, logger) })
 		wg.Go(func() { tokens.RunCleanup(cleanupCtx, cleanupInterval, logger) })
+		cleaner := &audit.Cleaner{Conn: pool, Logger: logger, Retention: func(ctx context.Context) (int64, error) {
+			return st.Int(ctx, settings.ActivityRetentionDays)
+		}}
+		wg.Go(func() { cleaner.Run(cleanupCtx, cleanupInterval) })
 		defer wg.Wait()
 		defer cancel()
 	}
