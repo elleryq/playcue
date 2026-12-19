@@ -149,3 +149,34 @@ build:
     paths:
       - bin/playcue
     expire_in: 1 week
+
+# 建置容器映像檔並推到 GitLab Container Registry，tag 是 git tag 或 commit 的短 SHA，不推 latest。
+# Kubernetes runner 沒有 privileged，不能用 docker:dind 或 buildah，改用 kaniko。
+# Google 的 kaniko 已封存，這裡用持續維護的 fork；一般版沒有 shell，要用 -debug 版。
+build-image:
+  stage: build
+  tags:
+    - k8s
+  image:
+    name: ghcr.io/osscontainertools/kaniko:v1.29.3-debug
+    entrypoint: [""]
+  # 相依套件在 Containerfile 中下載，用不到 default 的 module cache。
+  cache: []
+  variables:
+    IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+      variables:
+        IMAGE_TAG: $CI_COMMIT_TAG
+  script:
+    # 帳密只寫進 kaniko 的設定檔，不輸出到 job log。
+    - mkdir -p /kaniko/.docker
+    - AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+    - printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" "$AUTH" > /kaniko/.docker/config.json
+    - >-
+      /kaniko/executor
+      --context "$CI_PROJECT_DIR"
+      --dockerfile "$CI_PROJECT_DIR/deploy/container/Containerfile"
+      --build-arg "VERSION=$IMAGE_TAG"
+      --destination "$CI_REGISTRY_IMAGE:$IMAGE_TAG"
