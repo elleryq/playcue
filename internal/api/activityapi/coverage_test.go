@@ -1,6 +1,7 @@
 package activityapi_test
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -224,10 +225,12 @@ var exempt = map[string]string{
 
 func isWrite(method string) bool { return method != http.MethodGet }
 
-// 每個會寫入資料的端點都要有稽核紀錄（ADR 0033）。新增端點時要在 writes 或 exempt 加上它。
-func TestEveryWriteIsRecorded(t *testing.T) {
+// writeEndpoints 建立測試環境，並回傳所有寫入的端點（"<方法> <路徑>" → 提供它的前綴）。只看得到經過
+// endpoint.Register 的端點；直接掛在 mux 上的寫入路徑（目前只有登入與登出）要另外測試。
+func writeEndpoints(t *testing.T) (*fixture, map[string][]string) {
+	t.Helper()
 	prefixes := []string{"/api/gateway/v1/", "/api/controller/v2/", "/api/v2/"}
-	found := map[string][]string{} // "<方法> <路徑>" → 提供它的前綴
+	found := map[string][]string{}
 	stop := endpoint.Observe(func(pattern string, methods []string) {
 		for _, prefix := range prefixes {
 			if path, ok := strings.CutPrefix(pattern, prefix); ok {
@@ -246,7 +249,12 @@ func TestEveryWriteIsRecorded(t *testing.T) {
 	if len(found) < 30 {
 		t.Fatalf("only %d write endpoints were observed", len(found))
 	}
+	return f, found
+}
 
+// 每個會寫入資料的端點都要有稽核紀錄（ADR 0033）。新增端點時要在 writes 或 exempt 加上它。
+func TestEveryWriteIsRecorded(t *testing.T) {
+	f, found := writeEndpoints(t)
 	used := map[string]bool{}
 	for _, key := range slices.Sorted(maps.Keys(found)) {
 		if exempt[key] != "" {
@@ -437,51 +445,156 @@ func TestNoChangeIsNotRecorded(t *testing.T) {
 	}
 }
 
-// 紀錄寫不進去時，變更也失敗。
+// 紀錄寫不進去時，變更也失敗：對 writes 的每個端點，以及不在其中的寫入路徑各執行一次。
 func TestWriteFailsWithoutActivity(t *testing.T) {
-	f := &fixture{Env: apitest.New(t)}
-	o, tm, u, role, token := f.org(), f.team(), f.user(), f.customRole(), f.token()
-	if _, err := f.Pool.Exec(t.Context(), "ALTER TABLE activity_stream ADD CONSTRAINT broken CHECK (false) NOT VALID"); err != nil {
-		t.Fatal(err)
+	f, found := writeEndpoints(t)
+	tables := []string{
+		"users", "organizations", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
+		"role_team_assignments", "tokens", "sessions",
 	}
 	snapshot := func() string {
-		var s string
-		err := f.Pool.QueryRow(t.Context(), `SELECT concat_ws('|',
-			(SELECT string_agg(u::text, ',' ORDER BY id) FROM users u), (SELECT string_agg(o::text, ',' ORDER BY id) FROM organizations o),
-			(SELECT string_agg(x::text, ',' ORDER BY id) FROM teams x), (SELECT string_agg(r::text, ',' ORDER BY id) FROM role_definitions r),
-			(SELECT string_agg(x::text, ',' ORDER BY id) FROM tokens x), (SELECT string_agg(a::text, ',' ORDER BY id) FROM role_user_assignments a),
-			(SELECT count(*) FROM sessions))`).Scan(&s)
-		if err != nil {
+		t.Helper()
+		var all strings.Builder
+		for _, table := range tables {
+			var s *string
+			if err := f.Pool.QueryRow(t.Context(), "SELECT string_agg(x::text, ',' ORDER BY x::text) FROM "+table+" x").Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			if s != nil {
+				all.WriteString(table + ": " + *s + "\n")
+			}
+		}
+		return all.String()
+	}
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := f.Pool.Exec(t.Context(), sql); err != nil {
 			t.Fatal(err)
 		}
-		return s
 	}
-	before := snapshot()
-	for _, c := range []struct {
-		method, path string
-		body         any
-	}{
-		{"POST", "v2/users/", obj{"username": "n", "password": "pw"}},
-		{"PATCH", "v2/users/" + apitest.ID(u.ID) + "/", obj{"password": "new"}},
-		{"DELETE", "v2/users/" + apitest.ID(u.ID) + "/", nil},
-		{"POST", "v2/organizations/", obj{"name": "n"}},
-		{"PATCH", "v2/organizations/" + apitest.ID(o.ID) + "/", obj{"name": "n"}},
-		{"DELETE", "v2/organizations/" + apitest.ID(o.ID) + "/", nil},
-		{"POST", "v2/teams/", obj{"name": "n", "organization": o.ID}},
-		{"DELETE", "v2/teams/" + apitest.ID(tm.ID) + "/", nil},
-		{"POST", "v2/organizations/" + apitest.ID(o.ID) + "/users/", obj{"id": u.ID}},
-		{"POST", "v2/organizations/" + apitest.ID(f.OrgA.ID) + "/users/", obj{"id": f.MemberA.ID, "disassociate": true}},
-		{"PATCH", "v2/role_definitions/" + apitest.ID(role.ID) + "/", obj{"name": "n"}},
-		{"DELETE", "v2/role_definitions/" + apitest.ID(role.ID) + "/", nil},
-		{"POST", "v2/tokens/", obj{}},
-		{"DELETE", "v2/tokens/" + token + "/", nil},
-		{"POST", "login/", obj{"username": "super", "password": apitest.Password}},
-	} {
-		if rec := f.Do(&f.Super, c.method, "/api/"+c.path, c.body); rec.Code != http.StatusInternalServerError {
-			t.Errorf("%s %s = %d %s", c.method, c.path, rec.Code, rec.Body)
+	// check 在物件準備好之後執行：do 送出請求，期間寫不進任何紀錄。
+	check := func(what string, do func() *httptest.ResponseRecorder) {
+		t.Helper()
+		before := snapshot()
+		exec("ALTER TABLE activity_stream ADD CONSTRAINT broken CHECK (false) NOT VALID")
+		rec := do()
+		exec("ALTER TABLE activity_stream DROP CONSTRAINT broken")
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s = %d %s", what, rec.Code, rec.Body)
 		}
 		if got := snapshot(); got != before {
-			t.Fatalf("%s %s changed data without activity:\n%s\n%s", c.method, c.path, before, got)
+			t.Errorf("%s changed data without activity:\n%s\n%s", what, before, got)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(writes)) {
+		base, _, _ := strings.Cut(name, "#")
+		method, path, _ := strings.Cut(base, " ")
+		key, body := writes[name].prepare(f)
+		for _, prefix := range found[base] {
+			check(name+" "+prefix, func() *httptest.ResponseRecorder {
+				return f.Do(&f.Super, method, prefix+strings.ReplaceAll(path, "{key}", key), body)
+			})
+		}
+	}
+	for _, on := range []bool{true, false} {
+		u := f.user()
+		if !on {
+			f.Assign(rbac.PlatformAuditor, u, nil)
+		}
+		check(fmt.Sprintf("is_system_auditor %v", on), func() *httptest.ResponseRecorder {
+			return f.Do(&f.Super, http.MethodPatch, "/api/v2/users/"+apitest.ID(u.ID)+"/", obj{"is_system_auditor": on})
+		})
+	}
+	login := func() *httptest.ResponseRecorder {
+		return f.Do(nil, http.MethodPost, "/api/login/", obj{"username": "super", "password": apitest.Password})
+	}
+	check("login", login)
+	rec := login()
+	if rec.Code != http.StatusFound {
+		t.Fatalf("login = %d", rec.Code)
+	}
+	cookie := rec.Result().Cookies()[0]
+	check("logout", func() *httptest.ResponseRecorder {
+		return f.Do(nil, http.MethodPost, "/api/logout/", nil, "Cookie: "+cookie.Name+"="+cookie.Value)
+	})
+}
+
+// concurrently 在另一個交易中執行 sql 後送出請求，等請求被它擋住才 commit，回傳請求的紀錄。
+func (f *fixture) concurrently(method, path string, body any, sql string, args ...any) []string {
+	f.T.Helper()
+	after := f.maxID()
+	tx, err := f.Pool.Begin(f.T.Context())
+	if err != nil {
+		f.T.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(f.T.Context(), sql, args...); err != nil {
+		f.T.Fatal(err)
+	}
+	done := f.Async(&f.Super, method, path, body)
+	f.WaitForLockWaiters(1)
+	if err := tx.Commit(f.T.Context()); err != nil {
+		f.T.Fatal(err)
+	}
+	if rec := f.Await(done); rec.Code >= 300 {
+		f.T.Fatalf("%s %s = %d %s", method, path, rec.Code, rec.Body)
+	}
+	return f.recorded(after, f.Super.ID)
+}
+
+// 刪除組織時，同時移到其他組織的團隊沒有被刪除，不能留下刪除的紀錄。
+func TestDeleteOrganizationWhileTeamMoves(t *testing.T) {
+	f := &fixture{Env: apitest.New(t)}
+	o := f.org()
+	f.Team("stays", o)
+	moved := f.Team("moves", o)
+	got := f.concurrently("DELETE", "/api/v2/organizations/"+apitest.ID(o.ID)+"/", nil,
+		"UPDATE teams SET organization_id = $1 WHERE id = $2", f.OrgB.ID, moved.ID)
+	if want := []string{"delete team", "delete organization"}; !slices.Equal(got, want) {
+		t.Errorf("activity = %v, want %v", got, want)
+	}
+}
+
+// 舊值是鎖住之後讀出的：等待另一個修改完成後，記錄的是它寫入的值。
+func TestOldValueIsReadAfterLock(t *testing.T) {
+	f := &fixture{Env: apitest.New(t)}
+	o, tm, u, role := f.org(), f.team(), f.user(), f.customRole()
+	for _, c := range []struct{ path, table, column, id string }{
+		{"tokens", "tokens", "description", f.token()},
+		{"organizations", "organizations", "description", apitest.ID(o.ID)},
+		{"teams", "teams", "description", apitest.ID(tm.ID)},
+		{"users", "users", "first_name", apitest.ID(u.ID)},
+		{"role_definitions", "role_definitions", "description", apitest.ID(role.ID)},
+	} {
+		f.concurrently("PATCH", "/api/v2/"+c.path+"/"+c.id+"/", obj{c.column: "after"}, "UPDATE "+c.table+" SET "+c.column+" = 'before' WHERE id = "+c.id)
+		var got string
+		if err := f.Pool.QueryRow(t.Context(), "SELECT changes::text FROM activity_stream ORDER BY id DESC LIMIT 1").Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if want := `{"` + c.column + `": ["before", "after"]}`; got != want {
+			t.Errorf("%s changes = %s, want %s", c.path, got, want)
+		}
+	}
+}
+
+// 組織的管理者在組織下建立使用者，使用者離開組織或被刪除之後仍看得到建立的紀錄。
+func TestCreatedInOrganization(t *testing.T) {
+	f := &fixture{Env: apitest.New(t)}
+	f.Setting("MANAGE_ORGANIZATION_AUTH", true)
+	for _, path := range []string{"users/", "admins/"} {
+		users := "/api/v2/organizations/" + apitest.ID(f.OrgA.ID) + "/" + path
+		u := apitest.Want(t, f.Do(&f.Super, http.MethodPost, users, obj{"username": f.name(), "password": "pw"}), http.StatusCreated)
+		id := apitest.ID(int64(u["id"].(float64)))
+		for _, after := range []struct {
+			method, path string
+			body         any
+		}{{"POST", users, obj{"id": u["id"], "disassociate": true}}, {"DELETE", "/api/v2/users/" + id + "/", nil}} {
+			if rec := f.Do(&f.Super, after.method, after.path, after.body); rec.Code != http.StatusNoContent {
+				t.Fatalf("%s %s = %d %s", after.method, after.path, rec.Code, rec.Body)
+			}
+			if got := f.list(f.AdminA, "/api/v2/activity_stream/?operation=create&user="+id); len(got) != 1 {
+				t.Errorf("%s: after %s admin sees %d create entries, want 1", path, after.method, len(got))
+			}
 		}
 	}
 }

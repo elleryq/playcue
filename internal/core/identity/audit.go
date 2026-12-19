@@ -39,15 +39,15 @@ func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, s *Service) error
 	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error { return fn(tx, s.WithTx(tx)) })
 }
 
-// recordUser 記錄使用者的變更。組織是他所屬的組織，刪除時要在刪除之前呼叫。
-func recordUser(ctx context.Context, tx pgx.Tx, actor *int64, op audit.Operation, u User, changes audit.Changes) error {
+// recordUser 記錄使用者的變更。組織是他所屬的組織與 also（即將加入的），刪除時要在刪除之前呼叫。
+func recordUser(ctx context.Context, tx pgx.Tx, actor *int64, op audit.Operation, u User, changes audit.Changes, also ...int64) error {
 	orgs, err := db.New(tx).ListUserOrganizationIDs(ctx, u.ID)
 	if err != nil {
 		return err
 	}
 	return audit.Record(ctx, tx, actor, audit.Entry{
 		Operation: op, Object: audit.Object{Type: audit.TypeUser, ID: u.ID, Name: u.Username},
-		Organizations: orgs, Subject: u.ID, Changes: changes,
+		Organizations: append(orgs, also...), Subject: u.ID, Changes: changes,
 	})
 }
 

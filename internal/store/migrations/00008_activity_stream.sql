@@ -34,8 +34,9 @@ CREATE TABLE activity_stream (
     changes          jsonb NOT NULL DEFAULT '{}'
 );
 CREATE INDEX activity_stream_timestamp_idx ON activity_stream (timestamp);
-CREATE INDEX activity_stream_object_idx ON activity_stream (object_type, object_id);
-CREATE INDEX activity_stream_related_idx ON activity_stream (related_type, related_id);
+-- id 在前：gateway API 以 slug 篩選類型（運算式），只有 id 能使用索引。
+CREATE INDEX activity_stream_object_idx ON activity_stream (object_id, object_type);
+CREATE INDEX activity_stream_related_idx ON activity_stream (related_id, related_type);
 CREATE INDEX activity_stream_actor_id_idx ON activity_stream (actor_id);
 CREATE INDEX activity_stream_subject_user_id_idx ON activity_stream (subject_user_id);
 CREATE INDEX activity_stream_organization_ids_idx ON activity_stream USING gin (organization_ids);

@@ -61,6 +61,7 @@ type activityObject struct {
 	Name string `json:"name"`
 }
 
+// activityUser 沒有 AWX 的 first_name、last_name：紀錄只保留物件當時的名稱（使用者是帳號）。
 type activityUser struct {
 	ID       int64  `json:"id"`
 	Username string `json:"username"`

@@ -70,8 +70,9 @@ func (s *Service) CreateUser(ctx context.Context, actor *int64, u User, pw strin
 }
 
 // CreateUserWithHash 同 CreateUser，密碼是 HashPassword 先算好的雜湊，給在交易中建立使用者時
-// 使用（雜湊在交易外計算）。h 是零值時回傳 ErrNoPasswordHash。
-func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash) (User, error) {
+// 使用（雜湊在交易外計算）。h 是零值時回傳 ErrNoPasswordHash。orgs 是呼叫端接著在同一個交易中讓他加入的
+// 組織，只寫入稽核紀錄，決定誰看得到。
+func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash, orgs ...int64) (User, error) {
 	if err := validateUser(&u); err != nil {
 		return User{}, err
 	}
@@ -92,7 +93,7 @@ func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, 
 			return constraintError(err, userConstraints)
 		}
 		out = User(row)
-		return recordUser(ctx, tx, actor, audit.Create, out, userAudit.Values(out, secrets...))
+		return recordUser(ctx, tx, actor, audit.Create, out, userAudit.Values(out, secrets...), orgs...)
 	})
 	return out, err
 }

@@ -86,8 +86,13 @@ func (s *Service) setting(ctx context.Context, key string) (bool, error) {
 	return s.settings.Bool(ctx, key)
 }
 
-// inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。
+// inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。s 已經在交易中（WithTx）時直接使用它，不另外建立
+// savepoint：批次指派時每筆一個 savepoint 很慢。所以在交易中呼叫寫入的方法而得到錯誤時，除了
+// core.ErrNotFound（還沒有寫入）之外，都要讓整個交易失敗。
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, q *db.Queries) error) error {
+	if tx, ok := s.conn.(pgx.Tx); ok {
+		return fn(tx, s.q)
+	}
 	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error { return fn(tx, s.q.WithTx(tx)) })
 }
 

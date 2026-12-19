@@ -98,7 +98,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - `role_user_access/`、`role_team_access/`（ADR 0031，`access.go`）：能存取物件的使用者與團隊，以及授予權限的指派。查詢在 `rbac.Access`，規則與 `Has` 相同，修改權限計算時兩邊要一起改（`TestAccessMatchesHas` 比對）。列出看不到的使用者，所以只能以輸出的欄位篩選。
   - `tokenapi/`：personal access token 的端點（ADR 0032），兩套 API 共用：`tokens/` 與 `users/<id>/tokens/`、`personal_tokens/`（gateway 的子端點唯讀）。可見範圍、權限與寫入在這裡，表示與欄位在各 API 的 `tokens.go`。只能替自己建立；token 的值只在建立的回應中（`Token.Value`），不可記錄。
   - `activityapi/`：稽核紀錄的端點（ADR 0033），兩套 API 共用查詢、可見範圍與遮蔽（`MaskedChanges`）；表示與篩選的欄位在各 API 的 `activity.go`。controller 為 `activity_stream/` 與使用者、組織、團隊的 `activity_stream/` 子端點，gateway 為 `activitystream/`，都只有 GET。操作者只能以 id 與帳號篩選（不可加入 email）。
-    - `coverage_test.go` 的 `TestEveryWriteIsRecorded` 以 `endpoint.Observe` 列出所有寫入的端點，逐一確認產生紀錄。新增寫入的端點時要在這裡加上案例；不需要記錄的要明確列為例外。
+    - `coverage_test.go` 的 `TestEveryWriteIsRecorded` 以 `endpoint.Observe` 列出所有寫入的端點，逐一確認產生紀錄。新增寫入的端點時要在這裡加上案例；不需要記錄的要明確列為例外。`TestWriteFailsWithoutActivity` 以相同的案例確認紀錄寫不進去時變更也失敗。直接掛在 mux 上的寫入路徑（登入、登出）不會被列出，要另外測試。
   - `apitest/`：API 測試共用的環境（`apitest.New`：實際資料庫、API handler、superuser／Platform Auditor／組織 A 的管理者與成員／沒有角色的使用者）與輔助函式，只給測試使用。
   - `controller/`：controller API，`Server.Register(mux, prefix)` 對 `/api/v2/` 與 `/api/controller/v2/` 各掛一次（ADR 0015）。身分端點見 ADR 0028：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`me/`、成員子端點（以內建角色的直接指派計算：`rbac.DirectUsers`／`DirectObjects`）、`organizations/<id>/teams/`（GET 與建立）。
     - `organizations/<id>/users/`、`admins/` 與 `teams/<id>/users/`（`members.go` 的 `memberList`，ADR 0029）可以 associate、disassociate，以及建立使用者並指派；`users/<id>/organizations/`、`admin_of_organizations/`、`teams/` 唯讀，同 AWX。
@@ -140,7 +140,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `identity/password/`：argon2id、PHC 字串（ADR 0023）。semaphore 以記憶體加權（總量為同時計算數 × 目前參數的記憶體），`Verify` 依字串中的參數計算時也不會超過；`DefaultParams()` 是函式，不可修改；`New` 與解析雜湊共用參數範圍，參數超出範圍時 `New` 會 panic。
   - 組織與團隊的成員關係不在 identity，由 RBAC 的角色指派表示。
   - `rbac/`：RBAC 核心（ADR 0009、0025），沿用 django-ansible-base 的模型、依 AWX 的設定。資源類型、permission 與父資源定義在 `registry.go`（不是資料表），內建角色由 migration 建立，`TestManagedRoles` 核對 `ManagedRoles()` 與資料庫。
-    - role definition 與使用者／團隊的指派（`AssignUser`／`AssignTeam` 依角色的資源類型取物件 id，重複指派回傳既有的指派）。指派以 `content_type`＋`object_id` 參照物件，沒有外鍵：每個 RBAC 物件的資料表都要有呼叫 `rbac_delete_object_assignments` 的 trigger。
+    - role definition 與使用者／團隊的指派（`AssignUser`／`AssignTeam` 依角色的資源類型取物件 id，重複指派回傳既有的指派；多個使用者用 `AssignUsers`／`UnassignUsers`）。在交易中（`WithTx`）的寫入方法不建立 savepoint，除了 `core.ErrNotFound` 以外的錯誤都要讓整個交易失敗。指派以 `content_type`＋`object_id` 參照物件，沒有外鍵：每個 RBAC 物件的資料表都要有呼叫 `rbac_delete_object_assignments` 的 trigger。
     - `DirectUsers`／`DirectObjects` 是列表的條件：在物件上有內建角色（`OrganizationMember` 等常數）的直接使用者指派，給 controller 的成員子端點。`SetPlatformAuditor` 新增或刪除 Platform Auditor 的全域指派。
     - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAdministerUser`（不含修改自己）／`CanAddUser`／`CanManageTeams`（DAB 的政策，`CanManageTeams` 依 AWX，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`；`CanChangeUser` 比 DAB 嚴格，actor 要涵蓋 target 所有的權限：每個指派的物件上的 `change_<type>` 與角色中的每個 permission，見 ADR 0026、0027）、`CanManageAssignment`／`CanAssignUser`（誰可以指派角色：actor 要有物件的 `change_<type>` 與角色中的每個 permission，指派含 `member_organization` 的角色時另外要涵蓋對象的權限，ADR 0029）、`PlatformAuditors`。superuser 一律通過。
     - `VisibleAssignments` 是角色指派的可見範圍（看得到物件就看得到指派）；`ModifyRoleDefinition` 以鎖住後的內容修改角色。

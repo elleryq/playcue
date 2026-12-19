@@ -90,7 +90,7 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 	}
 	if d.NoFallback {
 		if _, err := d.decode(row.Value); err != nil {
-			s.warnInvalid(d.Key, row.Value, err)
+			s.warnInvalid(d, row.Value, err)
 			return Value{}, fmt.Errorf("stored setting %s is invalid: %w", key, err)
 		}
 	}
@@ -238,18 +238,23 @@ func get[T any](ctx context.Context, s *Store, key string, want Type) (T, error)
 func (s *Store) value(d *Definition, row db.Setting) Value {
 	v, err := d.decode(row.Value)
 	if err != nil {
-		s.warnInvalid(d.Key, row.Value, err)
+		s.warnInvalid(d, row.Value, err)
 		return Value{Key: d.Key, Value: cloneValue(d.Default)}
 	}
 	return Value{Key: d.Key, Value: v, Modified: &row.Modified}
 }
 
-func (s *Store) warnInvalid(key string, raw json.RawMessage, err error) {
+func (s *Store) warnInvalid(d *Definition, raw json.RawMessage, err error) {
+	key := d.Key
+	msg := "stored setting is invalid; using default until it is changed or reset"
+	if d.NoFallback {
+		msg = "stored setting is invalid; operations that need it fail until it is changed or reset"
+	}
 	s.mu.Lock()
 	seen := s.warned[key] == string(raw)
 	s.warned[key] = string(raw)
 	s.mu.Unlock()
 	if !seen {
-		s.logger.Warn("stored setting is invalid; using default until it is changed or reset", "key", key, "error", err)
+		s.logger.Warn(msg, "key", key, "error", err)
 	}
 }
