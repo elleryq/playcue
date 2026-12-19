@@ -15,12 +15,11 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store"
 )
 
 // DB 是開啟交易的連線（*pgxpool.Pool）。
-type DB interface {
-	Begin(ctx context.Context) (pgx.Tx, error)
-}
+type DB = store.Conn
 
 // Service 是兩套 API 共用的身分資源讀寫。
 type Service struct {

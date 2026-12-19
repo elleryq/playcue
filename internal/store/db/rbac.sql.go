@@ -86,18 +86,6 @@ func (q *Queries) DeleteRoleDefinition(ctx context.Context, id int64) (int64, er
 	return result.RowsAffected(), nil
 }
 
-const deleteTeamAssignment = `-- name: DeleteTeamAssignment :execrows
-DELETE FROM role_team_assignments WHERE id = $1
-`
-
-func (q *Queries) DeleteTeamAssignment(ctx context.Context, id int64) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteTeamAssignment, id)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
 const deleteTeamAssignmentOf = `-- name: DeleteTeamAssignmentOf :execrows
 DELETE FROM role_team_assignments
 WHERE team_id = $1 AND role_definition_id = $2
@@ -119,18 +107,6 @@ func (q *Queries) DeleteTeamAssignmentOf(ctx context.Context, arg DeleteTeamAssi
 		arg.ContentType,
 		arg.ObjectID,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const deleteUserAssignment = `-- name: DeleteUserAssignment :execrows
-DELETE FROM role_user_assignments WHERE id = $1
-`
-
-func (q *Queries) DeleteUserAssignment(ctx context.Context, id int64) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteUserAssignment, id)
 	if err != nil {
 		return 0, err
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/query"
@@ -69,38 +70,106 @@ func (s *Service) CreateUser(ctx context.Context, actor *int64, u User, pw strin
 }
 
 // CreateUserWithHash 同 CreateUser，密碼是 HashPassword 先算好的雜湊，給在交易中建立使用者時
-// 使用（雜湊在交易外計算）。h 是零值時回傳 ErrNoPasswordHash。
-func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash) (User, error) {
+// 使用（雜湊在交易外計算）。h 是零值時回傳 ErrNoPasswordHash。orgs 是呼叫端接著在同一個交易中讓他加入的
+// 組織，只寫入稽核紀錄，決定誰看得到。
+func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash, orgs ...int64) (User, error) {
 	if err := validateUser(&u); err != nil {
 		return User{}, err
 	}
 	if !h.ok {
 		return User{}, ErrNoPasswordHash
 	}
-	row, err := s.q.CreateUser(ctx, db.CreateUserParams{
-		Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
-		Password: h.hash, IsSuperuser: u.IsSuperuser, ActorID: actor,
-	})
-	if err != nil {
-		return User{}, constraintError(err, userConstraints)
+	var secrets []string
+	if h.hash != nil {
+		secrets = []string{fieldPassword}
 	}
-	return User(row), nil
+	var out User
+	err := s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		row, err := s.q.CreateUser(ctx, db.CreateUserParams{
+			Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
+			Password: h.hash, IsSuperuser: u.IsSuperuser, ActorID: actor,
+		})
+		if err != nil {
+			return constraintError(err, userConstraints)
+		}
+		out = User(row)
+		return recordUser(ctx, tx, actor, audit.Create, out, userAudit.Values(out, secrets...), orgs...)
+	})
+	return out, err
 }
 
 // UpdateUser 以 u 的內容更新 id 為 u.ID 的使用者（username、email、first_name、
 // last_name、is_superuser），回傳更新後的使用者。不存在時回傳 core.ErrNotFound。
 func (s *Service) UpdateUser(ctx context.Context, actor *int64, u User) (User, error) {
+	return s.writeUser(ctx, actor, u.ID, &u, nil)
+}
+
+// UpdateUserWithHash 同 UpdateUser，同時把密碼設為 h（HashPassword 的結果）。同一個請求修改欄位與密碼時
+// 使用，只產生一筆稽核紀錄。h 是零值時回傳 ErrNoPasswordHash。
+func (s *Service) UpdateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash) (User, error) {
 	if err := validateUser(&u); err != nil {
 		return User{}, err
 	}
-	row, err := s.q.UpdateUser(ctx, db.UpdateUserParams{
-		ID: u.ID, Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
-		IsSuperuser: u.IsSuperuser, ActorID: actor,
-	})
-	if err != nil {
-		return User{}, constraintError(notFound(err), userConstraints)
+	return s.writeUser(ctx, actor, u.ID, &u, &h)
+}
+
+// writeUser 在交易中鎖住使用者，寫入欄位（u 不是 nil 時）與密碼（h 不是 nil 時），並記錄有改變的欄位。
+func (s *Service) writeUser(ctx context.Context, actor *int64, id int64, u *User, h *PasswordHash) (User, error) {
+	if h != nil && !h.ok {
+		return User{}, ErrNoPasswordHash
 	}
-	return User(row), nil
+	// actor 一起鎖住，見 LockUser。
+	var also []int64
+	if actor != nil {
+		also = append(also, *actor)
+	}
+	var out User
+	err := s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		cur, err := s.LockUser(ctx, id, also...)
+		if err != nil {
+			return err
+		}
+		out = cur
+		if u != nil {
+			row, err := s.q.UpdateUser(ctx, db.UpdateUserParams{
+				ID: id, Username: u.Username, Email: u.Email, FirstName: u.FirstName, LastName: u.LastName,
+				IsSuperuser: u.IsSuperuser, ActorID: actor,
+			})
+			if err != nil {
+				return constraintError(notFound(err), userConstraints)
+			}
+			out = User(row)
+		}
+		var secrets []string
+		if h != nil {
+			changed, err := s.writePassword(ctx, actor, id, *h)
+			if err != nil {
+				return err
+			}
+			if changed {
+				secrets = []string{fieldPassword}
+			}
+		}
+		changes := userAudit.Diff(cur, out, secrets...)
+		if len(changes) == 0 {
+			return nil
+		}
+		return recordUser(ctx, tx, actor, audit.Update, out, changes)
+	})
+	return out, err
+}
+
+// writePassword 寫入密碼，回傳是否有改變：移除密碼而原本就沒有時沒有改變。使用者必須已經鎖住。
+func (s *Service) writePassword(ctx context.Context, actor *int64, id int64, h PasswordHash) (bool, error) {
+	changed := h.hash != nil
+	if !changed {
+		var err error
+		if changed, err = s.q.UserHasPassword(ctx, id); err != nil {
+			return false, notFound(err)
+		}
+	}
+	_, err := s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: h.hash, ActorID: actor})
+	return changed, constraintError(err, nil)
 }
 
 // SetPassword 設定使用者的本地密碼；pw 為空字串時移除本地密碼，之後不能以本地密碼登入。
@@ -112,14 +181,14 @@ func (s *Service) SetPassword(ctx context.Context, actor *int64, id int64, pw st
 	return s.SetPasswordHash(ctx, actor, id, h)
 }
 
-// PasswordHash 是 HashPassword 算好的密碼雜湊，只能交給 SetPasswordHash。
+// PasswordHash 是 HashPassword 算好的密碼雜湊，交給 CreateUserWithHash、UpdateUserWithHash 或 SetPasswordHash。
 // 零值不是有效的雜湊（不代表「沒有本地密碼」）。
 type PasswordHash struct {
 	hash *string
 	ok   bool
 }
 
-// ErrNoPasswordHash 表示傳給 SetPasswordHash 的是 PasswordHash 的零值，是程式錯誤。
+// ErrNoPasswordHash 表示傳入的是 PasswordHash 的零值，是程式錯誤。
 var ErrNoPasswordHash = errors.New("identity: PasswordHash is not from HashPassword")
 
 // HashPassword 計算密碼的雜湊；pw 為空字串表示沒有本地密碼。雜湊會等待記憶體的 semaphore
@@ -135,11 +204,8 @@ func (s *Service) HashPassword(ctx context.Context, pw string) (PasswordHash, er
 // SetPasswordHash 以 HashPassword 的結果設定使用者的本地密碼。h 是零值時回傳
 // ErrNoPasswordHash，不會清除密碼。
 func (s *Service) SetPasswordHash(ctx context.Context, actor *int64, id int64, h PasswordHash) error {
-	if !h.ok {
-		return ErrNoPasswordHash
-	}
-	n, err := s.q.SetUserPassword(ctx, db.SetUserPasswordParams{ID: id, Password: h.hash, ActorID: actor})
-	return affected(n, constraintError(err, nil))
+	_, err := s.writeUser(ctx, actor, id, nil, &h)
+	return err
 }
 
 // LockUser 在交易中（以 WithTx 取得的 Service）鎖住使用者並回傳最新的內容，直到交易結束；
@@ -171,8 +237,18 @@ func (s *Service) ShareLockUser(ctx context.Context, id int64) (User, error) {
 }
 
 // DeleteUser 刪除使用者。不存在時回傳 core.ErrNotFound。
-func (s *Service) DeleteUser(ctx context.Context, id int64) error {
-	return affected(s.q.DeleteUser(ctx, id))
+func (s *Service) DeleteUser(ctx context.Context, actor *int64, id int64) error {
+	return s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		u, err := s.LockUser(ctx, id)
+		if err != nil {
+			return err
+		}
+		// 在刪除之前記錄：刪除之後就查不到他所屬的組織，他是操作者時也查不到帳號。
+		if err := recordUser(ctx, tx, actor, audit.Delete, u, userAudit.Values(u)); err != nil {
+			return err
+		}
+		return affected(s.q.DeleteUser(ctx, id))
+	})
 }
 
 // Authenticate 以帳號與本地密碼驗證使用者，成功時回傳使用者。帳號不存在、沒有本地密碼

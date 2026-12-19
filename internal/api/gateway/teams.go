@@ -8,6 +8,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
@@ -85,7 +86,7 @@ func (s *Server) teams() *resource.Resource[team] {
 			if err := s.require(ctx, rbac.DeleteTeam, rbac.TypeTeam, t.ID); err != nil {
 				return err
 			}
-			return s.Users.DeleteTeam(ctx, t.ID)
+			return s.Users.DeleteTeam(ctx, actorID(ctx), t.ID)
 		},
 		// 同 AnsibleBaseObjectPermissions.abstract_create_permission：在任一個組織上有 add_team，
 		// 另外加上 MANAGE_ORGANIZATION_AUTH（見 requireManageTeams）。
@@ -138,9 +139,10 @@ func renderTeam(c *resource.Context, t team) any {
 	return teamJSON{
 		ID: t.ID, URL: c.URL("teams", t.ID),
 		Related: relatedLinks(c, t.CreatedByID, t.ModifiedByID, map[string]string{
-			"admins":       c.URL("teams", t.ID, "admins"),
-			"organization": c.URL("organizations", t.OrganizationID),
-			"users":        c.URL("teams", t.ID, "users"),
+			"activity_stream": activityLink(c, audit.TypeTeam, t.ID),
+			"admins":          c.URL("teams", t.ID, "admins"),
+			"organization":    c.URL("organizations", t.OrganizationID),
+			"users":           c.URL("teams", t.ID, "users"),
 		}),
 		SummaryFields: teamSummary{ModifiedBy: t.ModifiedBy, CreatedBy: t.CreatedBy, Organization: t.org},
 		Created:       t.Created, CreatedBy: t.CreatedByID, Modified: t.Modified, ModifiedBy: t.ModifiedByID,

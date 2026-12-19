@@ -42,7 +42,7 @@ func TestRoot(t *testing.T) {
 		rec := e.Do(nil, http.MethodGet, prefix, nil)
 		m := want(t, rec, http.StatusOK)
 		if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{
-			"ping", "me", "organizations", "users", "teams", "tokens", "role_definitions", "role_user_assignments", "role_team_assignments",
+			"ping", "me", "organizations", "users", "teams", "tokens", "activity_stream", "role_definitions", "role_user_assignments", "role_team_assignments",
 		}) {
 			t.Errorf("%s keys = %v", prefix, got)
 		}
@@ -81,7 +81,7 @@ func TestOrganizations(t *testing.T) {
 	if m["type"] != "organization" || m["max_hosts"].(float64) != 3 || m["custom_virtualenv"] != nil || m["opa_query_path"] != nil {
 		t.Errorf("created = %v", m)
 	}
-	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "created_by", "modified_by", "users", "admins", "teams"}) {
+	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "created_by", "modified_by", "users", "admins", "teams", "activity_stream"}) {
 		t.Errorf("related keys = %v", got)
 	}
 	if rel := m["related"].(map[string]any); rel["named_url"] != v2+"organizations/D/" || rel["admins"] != v2+"organizations/"+d+"/admins/" {
@@ -98,7 +98,7 @@ func TestOrganizations(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Results) != 1 {
 		t.Fatalf("list = %s, %v", rec.Body, err)
 	}
-	if got := relatedKeys(t, page.Results[0]); !reflect.DeepEqual(got, []string{"created_by", "modified_by", "users", "admins", "teams"}) {
+	if got := relatedKeys(t, page.Results[0]); !reflect.DeepEqual(got, []string{"created_by", "modified_by", "users", "admins", "teams", "activity_stream"}) {
 		t.Errorf("list related keys = %v", got)
 	}
 
@@ -153,7 +153,7 @@ func TestTeams(t *testing.T) {
 		t.Errorf("keys = %v", got)
 	}
 	t1 := id(int64(m["id"].(float64)))
-	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "created_by", "modified_by", "users", "organization"}) {
+	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "created_by", "modified_by", "users", "activity_stream", "organization"}) {
 		t.Errorf("related keys = %v", got)
 	}
 	if rel := m["related"].(map[string]any); rel["named_url"] != v2+"teams/T1++A/" {
@@ -255,7 +255,7 @@ func TestUsers(t *testing.T) {
 	if m["type"] != "user" || m["password"] != "$encrypted$" || m["is_system_auditor"] != true {
 		t.Errorf("user = %v", m)
 	}
-	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "teams", "organizations", "admin_of_organizations", "tokens", "personal_tokens"}) {
+	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "teams", "organizations", "admin_of_organizations", "activity_stream", "tokens", "personal_tokens"}) {
 		t.Errorf("related keys = %v", got)
 	}
 

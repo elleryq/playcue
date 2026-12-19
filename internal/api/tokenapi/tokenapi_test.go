@@ -495,7 +495,7 @@ func TestUpdateLockOrder(t *testing.T) {
 	}
 	done := e.Async(&e.Super, http.MethodPatch, tok["url"].(string), obj{"description": "x"})
 	e.WaitForLockWaiters(1)
-	if _, err := auth.NewTokens(e.Pool, e.Settings).WithTx(tx).DeleteUser(t.Context(), e.MemberA.ID); err != nil {
+	if _, err := auth.NewTokens(e.Pool, e.Settings).WithTx(tx).DeleteUser(t.Context(), nil, e.MemberA.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(t.Context()); err != nil {

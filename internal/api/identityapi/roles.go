@@ -21,7 +21,7 @@ func (s *Service) SetTeamGrant(ctx context.Context, rb *rbac.Service, teamID int
 			out, err = rb.AssignTeam(ctx, ActorID(ctx), g.Role.ID, teamID, g.ObjectID)
 			return err
 		}
-		err = rb.UnassignTeam(ctx, g.Role.ID, teamID, g.ObjectID)
+		err = rb.UnassignTeam(ctx, ActorID(ctx), g.Role.ID, teamID, g.ObjectID)
 		if errors.Is(err, core.ErrNotFound) {
 			return nil
 		}

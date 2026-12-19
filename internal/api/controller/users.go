@@ -141,7 +141,7 @@ func (s *Server) listUsers(ctx context.Context, q *query.Query, limit, offset in
 
 func renderUser(c *resource.Context, u user) any {
 	rel := related(c, "users", resource.NamedURL([]string{u.Username}), u.CreatedByID, u.ModifiedByID)
-	rel = append(rel, sub(c, "users", u.ID, "teams", "organizations", "admin_of_organizations", "tokens", "personal_tokens")...)
+	rel = append(rel, sub(c, "users", u.ID, "teams", "organizations", "admin_of_organizations", "activity_stream", "tokens", "personal_tokens")...)
 	return userJSON{
 		ID: u.ID, Type: "user", URL: c.URL("users", u.ID),
 		Related:       rel,

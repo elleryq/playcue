@@ -11,7 +11,7 @@ import (
 
 // rootPaths 是根路徑列出的端點：已提供的端點，順序同 AWX 的 ApiVersionRootView。
 var rootPaths = []string{"ping", "me", "organizations", "users", "teams", "tokens",
-	"role_definitions", "role_user_assignments", "role_team_assignments"}
+	"activity_stream", "role_definitions", "role_user_assignments", "role_team_assignments"}
 
 // registerRoot 掛上 /api/v2/：匿名，回已提供的端點（相對路徑，前綴與請求相同）。
 func (s *Server) registerRoot(mux *http.ServeMux, prefix string) {

@@ -58,6 +58,14 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 	if err != nil {
 		return identity.User{}, err
 	}
+	// 建立的紀錄寫入時還沒有指派角色，明確傳入將要加入的組織：管理者在他離開組織或被刪除之後，仍看得到
+	// 是誰建立的。
+	var orgs []int64
+	for _, g := range grants {
+		if g.ObjectID != nil && g.Role.ContentType != nil && *g.Role.ContentType == rbac.TypeOrganization && g.Role.HasPermission(rbac.MemberOrganization) {
+			orgs = append(orgs, *g.ObjectID)
+		}
+	}
 	var created identity.User
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		ids := s.Users.WithTx(tx)
@@ -69,7 +77,7 @@ func (s *Service) CreateUser(ctx context.Context, rb *rbac.Service, c UserChange
 		if err := check(ctx, txRB, actor); err != nil {
 			return err
 		}
-		created, err = ids.CreateUserWithHash(ctx, ActorID(ctx), c.Apply(identity.User{}), hash)
+		created, err = ids.CreateUserWithHash(ctx, ActorID(ctx), c.Apply(identity.User{}), hash, orgs...)
 		if err != nil {
 			return err
 		}
@@ -150,18 +158,13 @@ func (s *Service) SetGrants(ctx context.Context, rb *rbac.Service, targetIDs []i
 				return err
 			}
 		}
-		for _, id := range targetIDs {
-			if on {
-				a, err := txRB.AssignUser(ctx, ActorID(ctx), g.Role.ID, id, g.ObjectID)
-				if err != nil {
-					return err
-				}
-				out = append(out, a)
-				continue
-			}
-			if err := txRB.UnassignUser(ctx, g.Role.ID, id, g.ObjectID); err != nil && !errors.Is(err, core.ErrNotFound) {
-				return err
-			}
+		if on {
+			out, err = txRB.AssignUsers(ctx, ActorID(ctx), g.Role.ID, targetIDs, g.ObjectID)
+			return err
+		}
+		// 角色在讀取之後被刪除時，指派也已經刪除。
+		if _, err := txRB.UnassignUsers(ctx, ActorID(ctx), g.Role.ID, targetIDs, g.ObjectID); err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
 		}
 		return nil
 	})
@@ -210,7 +213,12 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err := check(ctx, txRB, actor, target); err != nil {
 			return err
 		}
-		if _, err := ids.UpdateUser(ctx, ActorID(ctx), c.Apply(target)); err != nil {
+		if c.Password == nil {
+			_, err = ids.UpdateUser(ctx, ActorID(ctx), c.Apply(target))
+		} else {
+			_, err = ids.UpdateUserWithHash(ctx, ActorID(ctx), c.Apply(target), hash)
+		}
+		if err != nil {
 			return err
 		}
 		if c.IsAuditor != nil {
@@ -221,16 +229,13 @@ func (s *Service) UpdateUser(ctx context.Context, rb *rbac.Service, targetID int
 		if c.Password == nil {
 			return nil
 		}
-		if err := ids.SetPasswordHash(ctx, ActorID(ctx), target.ID, hash); err != nil {
-			return err
-		}
 		if err := logoutOtherSessions(ctx, s.Sessions.WithTx(tx), target.ID); err != nil {
 			return err
 		}
 		if target.ID == actor.ID {
 			return nil // 自己定期換密碼時，CI 等使用的 token 不受影響
 		}
-		_, err = s.Tokens.WithTx(tx).DeleteUser(ctx, target.ID)
+		_, err = s.Tokens.WithTx(tx).DeleteUser(ctx, ActorID(ctx), target.ID)
 		return err
 	})
 }
@@ -255,7 +260,7 @@ func (s *Service) DeleteUser(ctx context.Context, rb *rbac.Service, targetID int
 		if err := txRB.LockUserRoles(ctx, target.ID); err != nil {
 			return err
 		}
-		return ids.DeleteUser(ctx, target.ID)
+		return ids.DeleteUser(ctx, ActorID(ctx), target.ID)
 	})
 }
 

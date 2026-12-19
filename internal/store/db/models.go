@@ -9,6 +9,28 @@ import (
 	"time"
 )
 
+type ActivityStream struct {
+	ID              int64
+	Timestamp       time.Time
+	Operation       string
+	Node            string
+	ActorID         *int64
+	ActorUsername   *string
+	ActorFirstName  *string
+	ActorLastName   *string
+	ObjectType      string
+	ObjectID        *int64
+	ObjectName      string
+	RelatedType     *string
+	RelatedID       *int64
+	RelatedName     *string
+	RoleID          *int64
+	RoleName        *string
+	OrganizationIds []int64
+	SubjectUserID   *int64
+	Changes         json.RawMessage
+}
+
 type Organization struct {
 	ID           int64
 	Name         string

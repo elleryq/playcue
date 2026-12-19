@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/store/db"
@@ -72,15 +73,45 @@ func either(q *query.Query, alt, schema *query.Schema) *query.Schema {
 // AssignUser 把角色指派給使用者：objectID 是角色適用的資源類型的物件 id，全域角色為 nil。
 // 已經有相同的指派時回傳既有的指派。角色、使用者或物件不存在時回傳驗證錯誤。
 func (s *Service) AssignUser(ctx context.Context, actor *int64, roleDefinitionID, userID int64, objectID *int64) (UserAssignment, error) {
-	rd, obj, err := assignmentTarget(ctx, s.conn, roleDefinitionID, objectID)
+	out, err := s.AssignUsers(ctx, actor, roleDefinitionID, []int64{userID}, objectID)
 	if err != nil {
 		return UserAssignment{}, err
 	}
-	a, err := insertAssignment[UserAssignment](ctx, s.conn, "role_user_assignments", "user_id", userAssignmentColumns,
-		rd, userID, obj, actor, map[string]func() *core.ValidationError{
-			"role_user_assignments_user_id_fkey": func() *core.ValidationError { return core.FieldError("user", invalidPK(userID)) },
-		})
-	return a, err
+	return out[0], nil
+}
+
+// AssignUsers 在一個交易中把同一個角色指派給多個使用者，依序回傳指派；任何一個失敗時全部不變。
+// 其他同 AssignUser。
+func (s *Service) AssignUsers(ctx context.Context, actor *int64, roleDefinitionID int64, userIDs []int64, objectID *int64) ([]UserAssignment, error) {
+	out := make([]UserAssignment, 0, len(userIDs))
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		rd, obj, err := assignmentTarget(ctx, tx, roleDefinitionID, objectID)
+		if err != nil {
+			return err
+		}
+		rec := assignmentRecorder{tx: tx, actor: actor, op: audit.Associate, assigneeType: audit.TypeUser, rd: &rd, obj: obj}
+		for _, userID := range userIDs {
+			a, created, err := insertAssignment[UserAssignment](ctx, tx, "role_user_assignments", "user_id", userAssignmentColumns,
+				rd, userID, obj, actor, map[string]func() *core.ValidationError{
+					"role_user_assignments_user_id_fkey": func() *core.ValidationError { return core.FieldError("user", invalidPK(userID)) },
+				})
+			if err != nil {
+				return err
+			}
+			out = append(out, a)
+			if !created {
+				continue
+			}
+			if err := rec.record(ctx, userID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // AssignTeam 把角色指派給團隊，規則同 AssignUser，另外依 AWX 的設定限制團隊可以擁有的角色
@@ -102,45 +133,84 @@ func (s *Service) AssignTeam(ctx context.Context, actor *int64, roleDefinitionID
 		if err := validateTeamRole(&rd); err != nil {
 			return err
 		}
-		a, err = insertAssignment[TeamAssignment](ctx, tx, "role_team_assignments", "team_id", teamAssignmentColumns,
+		var created bool
+		a, created, err = insertAssignment[TeamAssignment](ctx, tx, "role_team_assignments", "team_id", teamAssignmentColumns,
 			rd, teamID, obj, actor, map[string]func() *core.ValidationError{
 				"role_team_assignments_team_id_fkey": func() *core.ValidationError { return core.FieldError("team", invalidPK(teamID)) },
 			})
-		return err
+		if err != nil || !created {
+			return err
+		}
+		rec := assignmentRecorder{tx: tx, actor: actor, op: audit.Associate, assigneeType: audit.TypeTeam, rd: &rd, obj: obj}
+		return rec.record(ctx, teamID)
 	})
 	return a, err
 }
 
 // UnassignUser 刪除使用者在物件上（objectID 為 nil 時是全域）的角色；沒有這個指派時回傳 core.ErrNotFound。
-func (s *Service) UnassignUser(ctx context.Context, roleDefinitionID, userID int64, objectID *int64) error {
-	rd, err := s.GetRoleDefinition(ctx, roleDefinitionID)
-	if err != nil {
-		return err
+func (s *Service) UnassignUser(ctx context.Context, actor *int64, roleDefinitionID, userID int64, objectID *int64) error {
+	n, err := s.UnassignUsers(ctx, actor, roleDefinitionID, []int64{userID}, objectID)
+	if err == nil && n == 0 {
+		return core.ErrNotFound
 	}
-	return affected(s.q.DeleteUserAssignmentOf(ctx, db.DeleteUserAssignmentOfParams{
-		UserID: userID, RoleDefinitionID: roleDefinitionID, ContentType: objectType(&rd, objectID), ObjectID: objectID,
-	}))
+	return err
+}
+
+// UnassignUsers 在一個交易中刪除多個使用者在物件上（objectID 為 nil 時是全域）的角色，略過沒有這個指派的
+// 使用者，回傳刪除的數量。角色不存在時回傳 core.ErrNotFound。
+func (s *Service) UnassignUsers(ctx context.Context, actor *int64, roleDefinitionID int64, userIDs []int64, objectID *int64) (int, error) {
+	return s.unassign(ctx, actor, audit.TypeUser, userIDs, roleDefinitionID, objectID, func(q *db.Queries, userID int64, contentType *string) (int64, error) {
+		return q.DeleteUserAssignmentOf(ctx, db.DeleteUserAssignmentOfParams{
+			UserID: userID, RoleDefinitionID: roleDefinitionID, ContentType: contentType, ObjectID: objectID,
+		})
+	})
 }
 
 // UnassignTeam 刪除團隊在物件上（objectID 為 nil 時是全域）的角色；沒有這個指派時回傳 core.ErrNotFound。
-func (s *Service) UnassignTeam(ctx context.Context, roleDefinitionID, teamID int64, objectID *int64) error {
-	rd, err := s.GetRoleDefinition(ctx, roleDefinitionID)
-	if err != nil {
-		return err
+func (s *Service) UnassignTeam(ctx context.Context, actor *int64, roleDefinitionID, teamID int64, objectID *int64) error {
+	n, err := s.unassign(ctx, actor, audit.TypeTeam, []int64{teamID}, roleDefinitionID, objectID, func(q *db.Queries, teamID int64, contentType *string) (int64, error) {
+		return q.DeleteTeamAssignmentOf(ctx, db.DeleteTeamAssignmentOfParams{
+			TeamID: teamID, RoleDefinitionID: roleDefinitionID, ContentType: contentType, ObjectID: objectID,
+		})
+	})
+	if err == nil && n == 0 {
+		return core.ErrNotFound
 	}
-	return affected(s.q.DeleteTeamAssignmentOf(ctx, db.DeleteTeamAssignmentOfParams{
-		TeamID: teamID, RoleDefinitionID: roleDefinitionID, ContentType: objectType(&rd, objectID), ObjectID: objectID,
-	}))
+	return err
 }
 
-// DeleteUserAssignment 以 id 刪除使用者的指派。不存在時回傳 core.ErrNotFound。
-func (s *Service) DeleteUserAssignment(ctx context.Context, id int64) error {
-	return affected(s.q.DeleteUserAssignment(ctx, id))
-}
-
-// DeleteTeamAssignment 以 id 刪除團隊的指派。不存在時回傳 core.ErrNotFound。
-func (s *Service) DeleteTeamAssignment(ctx context.Context, id int64) error {
-	return affected(s.q.DeleteTeamAssignment(ctx, id))
+// unassign 在交易中以 remove 刪除 assigneeType 的 assigneeIDs 的指派並記錄，回傳刪除的數量。
+func (s *Service) unassign(ctx context.Context, actor *int64, assigneeType string, assigneeIDs []int64, roleDefinitionID int64, objectID *int64,
+	remove func(q *db.Queries, assigneeID int64, contentType *string) (int64, error),
+) (int, error) {
+	removed := 0
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		rd, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, roleDefinitionID)
+		if err != nil {
+			return err
+		}
+		contentType := objectType(&rd, objectID)
+		var obj *Object
+		if contentType != nil {
+			obj = &Object{Type: *contentType, ID: *objectID}
+		}
+		rec := assignmentRecorder{tx: tx, actor: actor, op: audit.Disassociate, assigneeType: assigneeType, rd: &rd, obj: obj}
+		for _, id := range assigneeIDs {
+			n, err := remove(q, id, contentType)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				continue
+			}
+			if err := rec.record(ctx, id); err != nil {
+				return err
+			}
+			removed++
+		}
+		return nil
+	})
+	return removed, err
 }
 
 // objectType 回傳指派的 content_type：有物件時是角色的資源類型，全域時為 nil。
@@ -218,10 +288,10 @@ func validateTeamRole(rd *RoleDefinition) error {
 }
 
 // insertAssignment 建立指派。物件以 FOR KEY SHARE 鎖住，避免同時被刪除而留下指派；
-// 物件不存在時不插入。相同的指派已經存在時回傳既有的指派；在讀取之前又被同時撤銷時重新插入。
+// 物件不存在時不插入。相同的指派已經存在時回傳既有的指派，created 為 false；在讀取之前又被同時撤銷時重新插入。
 func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColumn, columns string,
 	rd RoleDefinition, actorID int64, obj *Object, createdBy *int64, errs map[string]func() *core.ValidationError,
-) (T, error) {
+) (a T, created bool, err error) {
 	var zero T
 	var contentType *string
 	var objectID *int64
@@ -251,25 +321,25 @@ func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColu
 	for range 2 {
 		items, err := query(insert, rd.ID, actorID, contentType, objectID, createdBy)
 		if err != nil {
-			return zero, constraintError(err, errs)
+			return zero, false, constraintError(err, errs)
 		}
 		if len(items) == 1 {
-			return items[0], nil
+			return items[0], true, nil
 		}
 		// 沒有插入：已經有相同的指派，或物件不存在。
 		items, err = query(existing, rd.ID, actorID, contentType, objectID)
 		if err != nil {
-			return zero, err
+			return zero, false, err
 		}
 		if len(items) == 1 {
-			return items[0], nil
+			return items[0], false, nil
 		}
 	}
 	if objectID != nil {
-		return zero, core.FieldError("object_id", invalidPK(*objectID))
+		return zero, false, core.FieldError("object_id", invalidPK(*objectID))
 	}
 	// 全域指派兩次都在衝突後被同時撤銷，極少見；回傳錯誤讓呼叫端重試。
-	return zero, errors.New("rbac: assignment was removed concurrently")
+	return zero, false, errors.New("rbac: assignment was removed concurrently")
 }
 
 // expand 把欄位清單中的 {t} 換成 table（INSERT 的 RETURNING 不能使用別名）。

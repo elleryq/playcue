@@ -25,7 +25,7 @@ var ErrManagedRole = errors.New("Role is managed by the system") //nolint:static
 // 寫入的方法接受 actor：執行操作的使用者 id，寫入 created_by／modified_by；nil 表示系統。
 // actor 不是存在的使用者時回傳 core.ErrUnknownActor。
 type Service struct {
-	conn     Conn
+	conn     store.Conn
 	q        *db.Queries
 	settings *settings.Store
 	// pinned 是 PinSettings 讀好的設定；nil 時每次從 settings 讀取。
@@ -35,15 +35,9 @@ type Service struct {
 // policySettings 是權限計算讀取的執行期設定。
 var policySettings = []string{"ORG_ADMINS_CAN_SEE_ALL_USERS", "MANAGE_ORGANIZATION_AUTH"}
 
-// Conn 是 Service 使用的連線：*pgxpool.Pool 或 pgx.Tx（在交易中時以 savepoint 處理需要交易的操作）。
-type Conn interface {
-	db.DBTX
-	Begin(ctx context.Context) (pgx.Tx, error)
-}
-
 // New 建立 Service。conn 可以是連線池或交易；settings 提供 ORG_ADMINS_CAN_SEE_ALL_USERS
 // 與 MANAGE_ORGANIZATION_AUTH。
-func New(conn Conn, s *settings.Store) *Service {
+func New(conn store.Conn, s *settings.Store) *Service {
 	return &Service{conn: conn, q: db.New(conn), settings: s}
 }
 
@@ -92,8 +86,13 @@ func (s *Service) setting(ctx context.Context, key string) (bool, error) {
 	return s.settings.Bool(ctx, key)
 }
 
-// inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。
+// inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。s 已經在交易中（WithTx）時直接使用它，不另外建立
+// savepoint：批次指派時每筆一個 savepoint 很慢。所以在交易中呼叫寫入的方法而得到錯誤時，除了
+// core.ErrNotFound（還沒有寫入）之外，都要讓整個交易失敗。
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, q *db.Queries) error) error {
+	if tx, ok := s.conn.(pgx.Tx); ok {
+		return fn(tx, s.q)
+	}
 	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error { return fn(tx, s.q.WithTx(tx)) })
 }
 
@@ -142,17 +141,6 @@ func notFound(err error) error {
 		return core.ErrNotFound
 	}
 	return err
-}
-
-// affected 依受影響的列數判斷物件是否存在。
-func affected(n int64, err error) error {
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return core.ErrNotFound
-	}
-	return nil
 }
 
 // constraintError 把唯一性與外鍵的違反轉成 errs 中對應的驗證錯誤，created_by／modified_by

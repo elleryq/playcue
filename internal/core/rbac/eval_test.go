@@ -121,7 +121,7 @@ func TestHas(t *testing.T) {
 	}
 
 	// 團隊的角色被取消後，成員立即失去繼承的權限。
-	if err := w.rbac.UnassignTeam(ctx, w.orgViewerRoleDefID, w.b1.ID, &w.a.ID); err != nil {
+	if err := w.rbac.UnassignTeam(ctx, nil, w.orgViewerRoleDefID, w.b1.ID, &w.a.ID); err != nil {
 		t.Fatal(err)
 	}
 	if w.has(w.inB1, rbac.ViewOrganization, org(w.a)) {

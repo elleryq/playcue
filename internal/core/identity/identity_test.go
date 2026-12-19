@@ -124,10 +124,10 @@ func TestUserCRUD(t *testing.T) {
 	}
 
 	// 刪除建立者後，created_by 變成 NULL。
-	if err := s.DeleteUser(ctx, admin.ID); err != nil {
+	if err := s.DeleteUser(ctx, nil, admin.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteUser(ctx, admin.ID); !errors.Is(err, core.ErrNotFound) {
+	if err := s.DeleteUser(ctx, nil, admin.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("DeleteUser twice err = %v", err)
 	}
 	if got, _ := s.GetUser(ctx, alice.ID); got.CreatedByID != nil {
@@ -449,7 +449,7 @@ func TestOrganizationsAndTeams(t *testing.T) {
 	}
 
 	// 刪除組織時一併刪除團隊。
-	if err := s.DeleteOrganization(ctx, acme.ID); err != nil {
+	if err := s.DeleteOrganization(ctx, nil, acme.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetTeam(ctx, ops.ID); !errors.Is(err, core.ErrNotFound) {
@@ -459,10 +459,10 @@ func TestOrganizationsAndTeams(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Errorf("CountTeams = %d, %v", n, err)
 	}
-	if err := s.DeleteTeam(ctx, ops.ID); !errors.Is(err, core.ErrNotFound) {
+	if err := s.DeleteTeam(ctx, nil, ops.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("DeleteTeam(deleted) err = %v", err)
 	}
-	if err := s.DeleteOrganization(ctx, acme.ID); !errors.Is(err, core.ErrNotFound) {
+	if err := s.DeleteOrganization(ctx, nil, acme.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("DeleteOrganization(deleted) err = %v", err)
 	}
 }

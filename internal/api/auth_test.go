@@ -522,7 +522,7 @@ func TestSingleSetCookie(t *testing.T) {
 func TestSessionOfDeletedUser(t *testing.T) {
 	e := newAuthEnv(t)
 	cookie := e.login(t)
-	if err := e.users.DeleteUser(t.Context(), e.alice.ID); err != nil {
+	if err := e.users.DeleteUser(t.Context(), nil, e.alice.ID); err != nil {
 		t.Fatal(err)
 	}
 	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie); rec.Code != http.StatusUnauthorized {

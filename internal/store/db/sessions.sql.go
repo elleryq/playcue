@@ -61,16 +61,22 @@ func (q *Queries) DeleteOtherUserSessions(ctx context.Context, arg DeleteOtherUs
 	return result.RowsAffected(), nil
 }
 
-const deleteSession = `-- name: DeleteSession :execrows
+const deleteSession = `-- name: DeleteSession :one
 DELETE FROM sessions WHERE key_hash = $1
+RETURNING user_id, (expires > now())::boolean AS valid
 `
 
-func (q *Queries) DeleteSession(ctx context.Context, keyHash []byte) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteSession, keyHash)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type DeleteSessionRow struct {
+	UserID int64
+	Valid  bool
+}
+
+// valid 表示刪除時還沒有過期：過期的 session 已經不能使用，刪除它不算登出。
+func (q *Queries) DeleteSession(ctx context.Context, keyHash []byte) (DeleteSessionRow, error) {
+	row := q.db.QueryRow(ctx, deleteSession, keyHash)
+	var i DeleteSessionRow
+	err := row.Scan(&i.UserID, &i.Valid)
+	return i, err
 }
 
 const deleteUserSessions = `-- name: DeleteUserSessions :execrows

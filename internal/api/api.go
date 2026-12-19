@@ -10,6 +10,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/gateway"
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
+	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
@@ -71,7 +72,14 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	}
 	// /api/ 下沒有對應的路徑時，與 AWX 相同回 JSON 的 404（不帶 Allow）。
 	mux.HandleFunc("/api/", render.NotFound)
-	return withAPIHeaders(o.Node, withAuth(chain, o.Sessions, o.Logger, mux))
+	return withAPIHeaders(o.Node, withNode(o.Node, withAuth(chain, o.Sessions, o.Logger, mux)))
+}
+
+// withNode 把節點名稱放進 context，寫入稽核紀錄（ADR 0033）。
+func withNode(node string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(audit.WithNode(r.Context(), node)))
+	})
 }
 
 // withAPIHeaders 加上 AWX 在每個 API 回應都會帶的 X-API-Node 與 X-API-Time。

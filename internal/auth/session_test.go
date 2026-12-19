@@ -59,7 +59,7 @@ func TestSessionLifecycle(t *testing.T) {
 	u := newUser(t, users, "alice")
 	const age = 30 * time.Minute
 
-	sess, err := s.Create(ctx, u.ID, age)
+	sess, err := s.Login(ctx, u.ID, age, "", "192.0.2.1:1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestSessionLifecycle(t *testing.T) {
 		if _, _, err := s.get(ctx, token, age); !errors.Is(err, errNoSession) {
 			t.Errorf("lookup(%q) err = %v", token, err)
 		}
-		if err := s.Delete(ctx, token); err != nil {
+		if err := s.Logout(ctx, token); err != nil {
 			t.Errorf("Delete(%q) = %v", token, err)
 		}
 	}
@@ -127,13 +127,13 @@ func TestDeleteSessions(t *testing.T) {
 	pool, users := newDB(t)
 	s := NewSessions(pool, false)
 	alice, bob := newUser(t, users, "alice"), newUser(t, users, "bob")
-	a1, _ := s.Create(ctx, alice.ID, time.Hour)
-	a2, _ := s.Create(ctx, alice.ID, time.Hour)
-	b1, err := s.Create(ctx, bob.ID, time.Hour)
+	a1, _ := s.Login(ctx, alice.ID, time.Hour, "", "192.0.2.1:1")
+	a2, _ := s.Login(ctx, alice.ID, time.Hour, "", "192.0.2.1:1")
+	b1, err := s.Login(ctx, bob.ID, time.Hour, "", "192.0.2.1:1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(ctx, a1.Token); err != nil {
+	if err := s.Logout(ctx, a1.Token); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.get(ctx, a1.Token, time.Hour); !errors.Is(err, errNoSession) {
@@ -187,7 +187,7 @@ func TestMaxAgeSession(t *testing.T) {
 	s := NewSessions(pool, false)
 	u := newUser(t, users, "alice")
 	age := ageFromSeconds(30_000_000_000)
-	sess, err := s.Create(ctx, u.ID, age)
+	sess, err := s.Login(ctx, u.ID, age, "", "192.0.2.1:1")
 	if err != nil {
 		t.Fatal(err)
 	}
