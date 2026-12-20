@@ -96,26 +96,58 @@ func ageFromSeconds(secs int64) time.Duration {
 	return time.Duration(min(secs, maxAgeSeconds)) * time.Second
 }
 
-// Login 為使用者建立新的 session，並刪除 old（請求原本帶的 cookie，沒有時為空字串）的 session。兩者與
-// 稽核紀錄在同一個交易中；remoteAddr 是紀錄中的來源位址。
-func (s *Sessions) Login(ctx context.Context, userID int64, age time.Duration, old, remoteAddr string) (*Session, error) {
+// LoginParams 是 Sessions.Login 的參數。
+type LoginParams struct {
+	UserID          int64
+	PasswordVersion int64         // 通過驗證的密碼的版本（identity.AuthenticateVersion）
+	Age             time.Duration // 閒置逾時
+	Old             string        // 請求原本帶的 cookie，它的 session 會刪除；沒有時為空字串
+	RemoteAddr      string        // 稽核紀錄中的來源位址
+}
+
+// Login 為使用者建立新的 session，並刪除 p.Old 的 session。兩者與稽核紀錄在同一個交易中。
+//
+// 先以 FOR SHARE 鎖住使用者，再確認密碼的版本：驗證之後密碼被重設時，重設已經刪除現有的 session，不能再以
+// 舊密碼建立新的。密碼已經被修改或使用者已經被刪除時回傳 identity.ErrInvalidCredentials，不留下 session 與紀錄。
+// 鎖的順序是使用者、session，與修改密碼時相同。p.Old 屬於別人時沒有鎖住那個使用者：同時刪除他，而 p.UserID
+// 由他建立或修改過時，外鍵的 SET NULL 要等這裡的鎖，極少數情況會 deadlock，其中一個請求回 500，重試即可。
+func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 	var sess *Session
 	err := pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
-		// 先建立再刪除：建立時外鍵鎖住使用者，與修改密碼（先鎖使用者、再刪除 session）的順序相同。
 		txs := s.WithTx(tx)
+		if err := txs.checkPassword(ctx, p.UserID, p.PasswordVersion); err != nil {
+			return err
+		}
 		var err error
-		if sess, err = txs.create(ctx, userID, age); err != nil {
+		if sess, err = txs.create(ctx, p.UserID, p.Age); err != nil {
 			return err
 		}
-		if err := recordSession(ctx, tx, audit.Create, userID, audit.Changes{"remote_addr": remoteAddr}); err != nil {
+		if err := recordSession(ctx, tx, audit.Create, p.UserID, audit.Changes{"remote_addr": p.RemoteAddr}); err != nil {
 			return err
 		}
-		return txs.Logout(ctx, old)
+		return txs.Logout(ctx, p.Old)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return sess, nil
+}
+
+// checkPassword 在交易中鎖住使用者，確認密碼的版本仍是 version；不是或使用者不存在時回傳
+// identity.ErrInvalidCredentials。
+func (s *Sessions) checkPassword(ctx context.Context, userID, version int64) error {
+	_, err := s.q.ShareLockUser(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.ErrInvalidCredentials
+	}
+	if err != nil {
+		return err
+	}
+	same, err := samePassword(ctx, s.q, userID, version)
+	if err == nil && !same {
+		return identity.ErrInvalidCredentials
+	}
+	return err
 }
 
 // recordSession 記錄登入與登出。操作者與所屬的使用者都是 session 的使用者。

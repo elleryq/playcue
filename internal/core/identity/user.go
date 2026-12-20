@@ -261,18 +261,8 @@ func (s *Service) Authenticate(ctx context.Context, username, pw string) (User, 
 	return u, err
 }
 
-// PasswordVersion 回傳使用者密碼的版本；不存在時回傳 core.ErrNotFound。在交易中（WithTx）鎖住使用者
-// 之後讀取，才能確定交易結束前不會改變。
-func (s *Service) PasswordVersion(ctx context.Context, id int64) (int64, error) {
-	v, err := s.q.GetUserPasswordVersion(ctx, id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, core.ErrNotFound
-	}
-	return v, err
-}
-
-// AuthenticateVersion 同 Authenticate，另外回傳驗證通過的密碼的版本（每次修改密碼加 1）。呼叫端在
-// 寫入前以 PasswordVersion 比對，確認密碼在這之間沒有被修改（ADR 0032）。
+// AuthenticateVersion 同 Authenticate，另外回傳驗證通過的密碼的版本（每次修改密碼加 1）。寫入前由
+// auth.Recheck 或 auth.Sessions.Login 比對，確認密碼在這之間沒有被修改（ADR 0032）。
 func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) (User, int64, error) {
 	var row db.GetUserPasswordRow
 	err := pgx.ErrNoRows

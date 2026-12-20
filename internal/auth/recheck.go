@@ -39,9 +39,9 @@ func Recheck(ctx context.Context, tx pgx.Tx, id *Identity) error {
 			return core.ErrUnknownActor // 驗證之後被改成 read
 		}
 	case MethodBasic:
-		var v int64
-		v, err = q.GetUserPasswordVersion(ctx, id.User.ID)
-		if err == nil && v != id.PasswordVersion {
+		var same bool
+		same, err = samePassword(ctx, q, id.User.ID, id.PasswordVersion)
+		if err == nil && !same {
 			return core.ErrUnknownActor
 		}
 	}
@@ -49,4 +49,14 @@ func Recheck(ctx context.Context, tx pgx.Tx, id *Identity) error {
 		return core.ErrUnknownActor
 	}
 	return err
+}
+
+// samePassword 回傳使用者密碼的版本是否仍是 version（identity.AuthenticateVersion 的結果）；使用者不存在時
+// 為 false。使用者要在同一個交易中先以另一個 statement 鎖住，讀到的才是修改密碼的交易結束後的值。
+func samePassword(ctx context.Context, q *db.Queries, userID, version int64) (bool, error) {
+	v, err := q.GetUserPasswordVersion(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && v == version, err
 }
