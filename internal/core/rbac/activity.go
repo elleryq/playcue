@@ -114,24 +114,50 @@ func (s *Service) VisibleActivity(ctx context.Context, u identity.User) (query.C
 	if err != nil || auditors[u.ID] {
 		return nil, err
 	}
+	// 先取出可以存取的 id，再以實際的值查詢紀錄：條件中有子查詢時，planner 不知道符合的紀錄有多少，
+	// 常選擇依 id 的順序掃描整個資料表再逐筆過濾，看得到的紀錄很少時很慢（#77）。
+	var a args
+	managed := accessibleIDsSQL(a.arg, u.ID, ChangeOrganization)
+	var sql strings.Builder
+	sql.WriteString("SELECT ARRAY(" + managed + "), ARRAY(" +
+		"SELECT DISTINCT a.user_id FROM role_user_assignments a JOIN role_definition_permissions p" +
+		" ON p.role_definition_id = a.role_definition_id AND p.permission = " + quote(MemberOrganization) +
+		" WHERE a.content_type = " + quote(TypeOrganization) + " AND a.object_id IN (" + managed + "))")
+	var children []string
+	for _, name := range typeOrder {
+		if types[name].parent != "" {
+			children = append(children, name)
+			sql.WriteString(", ARRAY(" + accessibleIDsSQL(a.arg, u.ID, "view_"+name) + ")")
+		}
+	}
+	var orgs, members []int64
+	ids := make([][]int64, len(children))
+	dest := []any{&orgs, &members}
+	for i := range ids {
+		dest = append(dest, &ids[i])
+	}
+	if err := s.conn.QueryRow(ctx, sql.String(), a...).Scan(dest...); err != nil {
+		return nil, err
+	}
 	return query.SQL(func(arg argFunc, t string) string {
-		// 子查詢以 = ANY (ARRAY(...)) 比對：IN (SELECT ...) 在 OR 之中不能使用索引，會掃過整個資料表。
 		const crud = " IN ('create', 'update', 'delete')"
-		managed := accessibleIDsSQL(arg, u.ID, ChangeOrganization)
 		var sql strings.Builder
-		sql.WriteString(t + ".subject_user_id = " + arg(u.ID) +
-			" OR " + t + ".organization_ids && ARRAY(" + managed + ")" +
-			" OR (" + t + ".operation" + crud + " AND " + t + ".object_type = " + quote(audit.TypeUser) + " AND " + t + ".object_id = ANY (ARRAY(" +
-			"SELECT a.user_id FROM role_user_assignments a JOIN role_definition_permissions p" +
-			" ON p.role_definition_id = a.role_definition_id AND p.permission = " + quote(MemberOrganization) +
-			" WHERE a.content_type = " + quote(TypeOrganization) + " AND a.object_id IN (" + managed + "))))")
-		for _, name := range typeOrder {
-			if types[name].parent == "" {
+		sql.WriteString(t + ".subject_user_id = " + arg(u.ID))
+		// 沒有 id 的條件不加上去，讓 planner 只考慮用得到的索引。
+		if len(orgs) > 0 {
+			sql.WriteString(" OR " + t + ".organization_ids && " + arg(orgs) + "::bigint[]")
+		}
+		if len(members) > 0 {
+			sql.WriteString(" OR (" + t + ".operation" + crud + " AND " + t + ".object_type = " + quote(audit.TypeUser) +
+				" AND " + t + ".object_id = ANY (" + arg(members) + "::bigint[]))")
+		}
+		for i, name := range children {
+			if len(ids[i]) == 0 {
 				continue
 			}
-			ids := accessibleIDsSQL(arg, u.ID, "view_"+name)
-			sql.WriteString(" OR (" + t + ".operation" + crud + " AND " + t + ".object_type = " + quote(name) + " AND " + t + ".object_id = ANY (ARRAY(" + ids + ")))" +
-				" OR (" + t + ".related_type = " + quote(name) + " AND " + t + ".related_id = ANY (ARRAY(" + ids + ")))")
+			v := arg(ids[i])
+			sql.WriteString(" OR (" + t + ".operation" + crud + " AND " + t + ".object_type = " + quote(name) + " AND " + t + ".object_id = ANY (" + v + "::bigint[]))" +
+				" OR (" + t + ".related_type = " + quote(name) + " AND " + t + ".related_id = ANY (" + v + "::bigint[]))")
 		}
 		return sql.String()
 	}), nil

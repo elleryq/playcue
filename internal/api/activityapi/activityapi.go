@@ -16,6 +16,14 @@ import (
 	"github.com/elleryq/playcue/internal/store"
 )
 
+// FilterFirst 是稽核紀錄的 query.Schema.FilterFirst：符合的紀錄不超過這個數量時，先取出再排序。取出一萬筆
+// 再排序仍在數十毫秒內，比 planner 估計錯誤時依 id 掃描整個資料表快（#77）。
+//
+// 超過這個數量或使用 count_disabled 時仍由 planner 決定，依 id 掃描時要掃過的資料列大約是資料表的筆數
+// 乘以一頁的筆數除以符合的筆數：符合的紀錄很多時很快，只有符合的紀錄集中在資料表的一端、且排序從另一端
+// 開始時才會慢。
+const FilterFirst = 10000
+
 // paths 是有詳細頁的物件類型，在兩套 API 的路徑；資料表的名稱也相同。
 var paths = map[string]string{
 	audit.TypeUser:           "users",

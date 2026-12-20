@@ -100,16 +100,20 @@ func activityTypeSQL(column string) string {
 }
 
 // activityObjectField 是以物件篩選的欄位，例如 team=5、team__name=x：物件或關聯物件是這個類型。名稱是
-// 紀錄當時的名稱。
+// 紀錄當時的名稱。條件直接比較紀錄的欄位，以 id 篩選時可以使用索引（#77）。
 func activityObjectField(name, typ, nameField string) query.Field {
+	embedded := func(prefix string) query.Embedded {
+		return query.Embedded{
+			Where:   "{t}." + prefix + "_type = '" + typ + "'",
+			Columns: map[string]string{"{t}.id": "{t}." + prefix + "_id", "{t}.name": "{t}." + prefix + "_name"},
+		}
+	}
 	return query.Field{Name: name, Relation: &query.Relation{
 		Schema: &query.Schema{Model: name, Type: name, Fields: []query.Field{
 			{Name: "id", Column: "{t}.id", Type: query.Int},
 			{Name: nameField, Column: "{t}.name", Type: query.String},
 		}},
-		From: "activity_stream {r}m CROSS JOIN LATERAL (VALUES ({r}m.object_type, {r}m.object_id, {r}m.object_name), " +
-			"({r}m.related_type, {r}m.related_id, {r}m.related_name)) AS {r} (type, id, name)",
-		Where: "{r}m.id = {t}.id AND {r}.type = '" + typ + "'",
+		Embedded: []query.Embedded{embedded("object"), embedded("related")},
 	}}
 }
 
@@ -133,6 +137,8 @@ var activitySchema = &query.Schema{
 	},
 	Search: []string{"changes"},
 	Order:  []string{"id"},
+	// 看得到的紀錄很少時先篩選再排序（#77）。
+	FilterFirst: activityapi.FilterFirst,
 }
 
 func activityFields() []render.Field {

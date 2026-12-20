@@ -2,8 +2,10 @@ package activityapi_test
 
 import (
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -18,13 +20,43 @@ const (
 	gw = "/api/gateway/v1/"
 )
 
-// list 回傳列表的結果。
+// list 回傳列表的結果。測試的紀錄很少，列表先篩選再排序（query.Schema.FilterFirst）；同時以 count_disabled
+// 查詢（不知道筆數，直接排序），確認兩種查詢的結果相同。
 func (f *fixture) list(u identity.User, path string) []obj {
 	f.T.Helper()
-	m := apitest.Want(f.T, f.Do(&u, http.MethodGet, path, nil), http.StatusOK)
-	out := []obj{}
-	for _, r := range m["results"].([]any) {
-		out = append(out, r.(obj))
+	get := func(path string) []obj {
+		rec := f.Do(&u, http.MethodGet, path, nil)
+		if rec.Code != http.StatusOK {
+			f.T.Fatalf("GET %s = %d %s", path, rec.Code, rec.Body)
+		}
+		m := apitest.Want(f.T, rec, http.StatusOK)
+		out := []obj{}
+		for _, r := range m["results"].([]any) {
+			out = append(out, r.(obj))
+		}
+		return out
+	}
+	out := get(path)
+	// count_disabled 只有第一頁：第 p 頁（每頁 k 筆）與每頁 k×p 筆的最後 k 筆比較。
+	base, params, _ := strings.Cut(path, "?")
+	v, err := url.ParseQuery(params)
+	if err != nil {
+		f.T.Fatal(err)
+	}
+	page, size := 1, 25
+	if p := v.Get("page"); p != "" {
+		page, _ = strconv.Atoi(p)
+	}
+	if k := v.Get("page_size"); k != "" {
+		size, _ = strconv.Atoi(k)
+	}
+	v.Del("page")
+	v.Set("page_size", strconv.Itoa(size*page))
+	v.Set("count_disabled", "1")
+	other := get(base + "?" + v.Encode())
+	other = other[min(len(other), size*(page-1)):]
+	if !reflect.DeepEqual(other, out) {
+		f.T.Errorf("%s with count_disabled = %v\nwant %v", path, other, out)
 	}
 	return out
 }
@@ -293,25 +325,42 @@ func TestFilters(t *testing.T) {
 	}
 	teamPath := "content_type=shared.team&object_id=" + team
 	for path, want := range map[string][]string{
-		v2 + "activity_stream/?team=" + team:                                       {"create", "update", "associate"}, // 由舊到新
-		v2 + "activity_stream/?team__name=ops&operation=update":                    {"update"},
-		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&object2=team": {"associate"},
-		v2 + "activity_stream/?search=needle":                                      {"update"},
-		v2 + "activity_stream/?actor=" + apitest.ID(f.Super.ID):                    {"update", "associate"},
-		v2 + "activity_stream/?actor__username=super&order_by=-id":                 {"associate", "update"},
-		v2 + "activity_stream/?actor__isnull=true&object1=team":                    {"create"},
-		v2 + "activity_stream/?timestamp__lt=2000-01-01T00:00:00Z":                 {},
-		v2 + "teams/" + team + "/activity_stream/":                                 {"create", "update", "associate"},
-		v2 + "users/" + apitest.ID(f.Super.ID) + "/activity_stream/":               {"create", "update", "associate"}, // 操作者也算
-		v2 + "users/" + apitest.ID(f.MemberA.ID) + "/activity_stream/":             {"create", "associate", "associate"},
-		v2 + "organizations/" + apitest.ID(f.OrgB.ID) + "/activity_stream/":        {"create"},
-		gw + "activitystream/?" + teamPath:                                         {"update", "create"}, // 由新到舊
-		gw + "activitystream/?related_content_type=shared.team":                    {"associate"},
-		gw + "activitystream/?created_by__username=super&operation=update":         {"update"},
-		gw + "activitystream/?created__gt=2000-01-01T00:00:00Z&search=needle":      {"update"},
+		v2 + "activity_stream/?team=" + team:                                              {"create", "update", "associate"}, // 由舊到新
+		v2 + "activity_stream/?team__name=ops&operation=update":                           {"update"},
+		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&object2=team":        {"associate"},
+		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&not__team=" + team:   {"create", "associate"},
+		v2 + "activity_stream/?team__in=" + team + ",999999":                              {"create", "update", "associate"},
+		v2 + "activity_stream/?team__isnull=false":                                        {"create", "update", "associate"},
+		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&team__isnull=true":   {"create", "associate"},
+		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&not__team__name=ops": {"create", "associate"},
+		v2 + "activity_stream/?search=needle":                                             {"update"},
+		v2 + "activity_stream/?actor=" + apitest.ID(f.Super.ID):                           {"update", "associate"},
+		v2 + "activity_stream/?actor__username=super&order_by=-id":                        {"associate", "update"},
+		v2 + "activity_stream/?actor__isnull=true&object1=team":                           {"create"},
+		v2 + "activity_stream/?timestamp__lt=2000-01-01T00:00:00Z":                        {},
+		v2 + "teams/" + team + "/activity_stream/":                                        {"create", "update", "associate"},
+		v2 + "users/" + apitest.ID(f.Super.ID) + "/activity_stream/":                      {"create", "update", "associate"}, // 操作者也算
+		v2 + "users/" + apitest.ID(f.MemberA.ID) + "/activity_stream/":                    {"create", "associate", "associate"},
+		v2 + "organizations/" + apitest.ID(f.OrgB.ID) + "/activity_stream/":               {"create"},
+		gw + "activitystream/?" + teamPath:                                                {"update", "create"}, // 由新到舊
+		gw + "activitystream/?related_content_type=shared.team":                           {"associate"},
+		gw + "activitystream/?created_by__username=super&operation=update":                {"update"},
+		gw + "activitystream/?created__gt=2000-01-01T00:00:00Z&search=needle":             {"update"},
 	} {
 		if got := ops(path); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s = %v, want %v", path, got, want)
+		}
+	}
+	// 排序與分頁：f.list 比對先篩選再排序與直接排序的結果。
+	for _, path := range []string{
+		v2 + "activity_stream/?order_by=actor__username&page_size=1&page=2",
+		v2 + "activity_stream/?order_by=-actor__username,-timestamp&page_size=2&page=2",
+		v2 + "activity_stream/?or__team=" + team + "&or__operation=create&order_by=-id&page_size=2&page=2",
+		gw + "activitystream/?order_by=created_by__username",
+		gw + "activitystream/?order_by=-created&page_size=1&page=3",
+	} {
+		if len(f.list(f.Super, path)) == 0 {
+			t.Errorf("%s is empty", path)
 		}
 	}
 	for _, path := range []string{

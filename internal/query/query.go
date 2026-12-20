@@ -29,16 +29,20 @@ type Query struct {
 	schema *Schema
 	where  []Cond
 	order  []string // 已驗證過的排序路徑，可能以 - 開頭
+	count  int64    // 已知符合的筆數，-1 表示不知道
 }
 
 // New 回傳沒有任何條件、使用預設排序的查詢。
-func New(s *Schema) *Query { return &Query{schema: s} }
+func New(s *Schema) *Query { return &Query{schema: s, count: -1} }
 
 // Schema 回傳查詢的資源。
 func (q *Query) Schema() *Schema { return q.schema }
 
-// And 加上一個條件，例如子端點限定父物件或 RBAC 限定可見範圍。
-func (q *Query) And(c Cond) { q.where = append(q.where, c) }
+// And 加上一個條件，例如子端點限定父物件或 RBAC 限定可見範圍。條件改變後，之前 SetCount 的筆數不再適用。
+func (q *Query) And(c Cond) { q.where = append(q.where, c); q.count = -1 }
+
+// SetCount 記下符合條件的筆數（例如列表已經算好的總數），Select 依它與 Schema.FilterFirst 決定查詢的方式。
+func (q *Query) SetCount(n int64) { q.count = n }
 
 // Parse 依 s 解析列表端點的查詢參數。錯誤是 *Error。
 func Parse(s *Schema, v url.Values) (*Query, error) {
@@ -336,12 +340,14 @@ func (q *Query) whereClause(b *builder) string {
 func (q *Query) Select(columns string, limit, offset int) (string, []any) {
 	b := &builder{}
 	var sb strings.Builder
-	sb.WriteString("SELECT ")
-	sb.WriteString(strings.ReplaceAll(columns, "{t}", "t0"))
-	sb.WriteString(" FROM ")
-	sb.WriteString(strings.ReplaceAll(q.schema.Table, "{t}", "t0"))
-	sb.WriteString(" WHERE ")
-	sb.WriteString(q.whereClause(b))
+	table := strings.ReplaceAll(q.schema.Table, "{t}", "t0")
+	if q.schema.FilterFirst > 0 && q.count >= 0 && q.count <= q.schema.FilterFirst {
+		// MATERIALIZED 讓 planner 只依條件選擇掃描方式，不會依排序的索引掃描、期待提早找到一頁。
+		sb.WriteString("WITH t0 AS MATERIALIZED (SELECT t0.* FROM " + table + " WHERE " + q.whereClause(b) + ") ")
+		sb.WriteString("SELECT " + strings.ReplaceAll(columns, "{t}", "t0") + " FROM t0")
+	} else {
+		sb.WriteString("SELECT " + strings.ReplaceAll(columns, "{t}", "t0") + " FROM " + table + " WHERE " + q.whereClause(b))
+	}
 	sb.WriteString(" ORDER BY ")
 	sb.WriteString(q.orderBy(b))
 	if limit >= 0 {

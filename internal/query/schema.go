@@ -1,5 +1,7 @@
 package query
 
+import "fmt"
+
 // Type 是欄位在篩選時的型別，決定查詢參數的值如何轉換。
 type Type int
 
@@ -28,6 +30,10 @@ type Schema struct {
 	Search []string
 	// Order 是預設排序，格式同 order_by（例如 "name"、"-created"）。
 	Order []string
+	// FilterFirst 大於 0 時，已知符合的筆數（Query.SetCount）不超過它的列表查詢，先取出符合的資料列再排序。
+	// 給資料量大、可見範圍或篩選常只符合少數資料列的資源：planner 估計的筆數偏高時，會依排序的索引掃描整個
+	// 資料表再逐筆過濾。Table 必須是單一資料表。
+	FilterFirst int64
 }
 
 // Field 是 Schema 中的一個欄位。
@@ -66,6 +72,56 @@ type Relation struct {
 	Schema *Schema
 	From   string
 	Where  string
+	// Embedded 不是空的時候，關聯資源是目前資料列中的幾組欄位（例如稽核紀錄的物件與關聯物件），
+	// 不使用 From 與 Where。條件套用在每一組上、以 OR 連接，與 EXISTS 走到任一組的結果相同，
+	// 但條件直接比較目前資料列的欄位，可以使用它們的索引。Schema 的欄位不可再有關聯。
+	Embedded []Embedded
+}
+
+// Embedded 是目前資料列中當作關聯資源的一組欄位。
+type Embedded struct {
+	// Where 是這一組存在的條件，以 {t} 代表目前資源的別名，例如 "{t}.object_type = 'team'"。
+	Where string
+	// Columns 把關聯資源 Schema 中每個欄位的 Column 對應到目前資料列的運算式，例如
+	// "{t}.name" → "{t}.object_name"，兩邊的 {t} 分別是關聯資源與目前資源。
+	Columns map[string]string
+}
+
+// Check 檢查 Schema 與它走得到的關聯是否宣告正確，給註冊端點時使用；目前檢查 Relation.Embedded：欄位
+// 不可有 Column（不能當作外鍵排序），關聯資源的欄位不可再有關聯，每個欄位的 Column 在每一組都有對應。
+func (s *Schema) Check() error { return s.check(map[*Schema]bool{}) }
+
+func (s *Schema) check(seen map[*Schema]bool) error {
+	if seen[s] {
+		return nil
+	}
+	seen[s] = true
+	for _, f := range s.Fields {
+		rel := f.Relation
+		if rel == nil {
+			continue
+		}
+		if len(rel.Embedded) == 0 {
+			if err := rel.Schema.check(seen); err != nil {
+				return err
+			}
+			continue
+		}
+		if f.Column != "" {
+			return fmt.Errorf("query: %s.%s: an embedded relation cannot have a column", s.Model, f.Name)
+		}
+		for _, rf := range rel.Schema.Fields {
+			if rf.Relation != nil {
+				return fmt.Errorf("query: %s.%s: relation %s inside an embedded relation", s.Model, f.Name, rf.Name)
+			}
+			for _, e := range rel.Embedded {
+				if _, ok := e.Columns[rf.Column]; !ok {
+					return fmt.Errorf("query: %s.%s: no column for %s", s.Model, f.Name, rf.Column)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // field 依名稱找欄位；pk 等同 id。

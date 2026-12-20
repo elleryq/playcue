@@ -3,6 +3,7 @@ package query
 import (
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -288,5 +289,117 @@ func TestProgrammaticConds(t *testing.T) {
 	}
 	if !reflect.DeepEqual(args, []any{"o", 9, 1}) {
 		t.Errorf("args = %#v", args)
+	}
+}
+
+var embeddedSchema = &Schema{
+	Model: "Entry", Table: "entries {t}",
+	Fields: []Field{
+		{Name: "id", Column: "{t}.id", Type: Int},
+		{Name: "team", Relation: &Relation{
+			Schema: &Schema{Model: "team", Fields: []Field{
+				{Name: "id", Column: "{t}.id", Type: Int},
+				{Name: "name", Column: "{t}.name", Type: String},
+			}},
+			Embedded: []Embedded{
+				{Where: "{t}.object_type = 'team'", Columns: map[string]string{"{t}.id": "{t}.object_id", "{t}.name": "{t}.object_name"}},
+				{Where: "{t}.related_type = 'team'", Columns: map[string]string{"{t}.id": "{t}.related_id", "{t}.name": "{t}.related_name"}},
+			},
+		}},
+	},
+	FilterFirst: 10,
+}
+
+// 嵌入的關聯直接比較目前資料列的欄位，每一組以 OR 連接。
+func TestEmbeddedRelation(t *testing.T) {
+	for _, s := range []*Schema{embeddedSchema, orgSchema, teamSchema} {
+		if err := s.Check(); err != nil {
+			t.Error(err)
+		}
+	}
+	withColumn := *embeddedSchema
+	withColumn.Fields = slices.Clone(embeddedSchema.Fields)
+	withColumn.Fields[1].Column = "{t}.object_id"
+	if withColumn.Check() == nil {
+		t.Error("Check passed an embedded relation with a column")
+	}
+	for query, want := range map[string]string{
+		"team=5": "((t0.object_type = 'team' AND t0.object_id = $1) OR (t0.related_type = 'team' AND t0.related_id = $2))",
+		"not__team__name__startswith=a": "(((t0.object_type = 'team' AND t0.object_name::text LIKE $1) OR " +
+			"(t0.related_type = 'team' AND t0.related_name::text LIKE $2))) IS NOT TRUE",
+	} {
+		v, _ := url.ParseQuery(query)
+		q, err := Parse(embeddedSchema, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sql, _ := q.Count(); sql != "SELECT count(*) FROM entries t0 WHERE "+want {
+			t.Errorf("%s:\n%s\nwant WHERE %s", query, sql, want)
+		}
+	}
+}
+
+// 嵌入的關聯缺少欄位的對應，或在其中再走到關聯，都是程式錯誤。
+func TestEmbeddedRelationPanics(t *testing.T) {
+	team := embeddedSchema.Fields[1].Relation.Schema
+	nested := &Schema{Model: "team", Fields: []Field{
+		{Name: "id", Column: "{t}.id", Type: Int},
+		{Name: "organization", Relation: &Relation{Schema: orgSchema, From: "organizations {r}", Where: "{r}.id = {t}.organization_id"}},
+	}}
+	for name, c := range map[string]struct {
+		schema  *Schema
+		columns map[string]string
+		path    string
+	}{
+		"missing column":  {team, map[string]string{"{t}.id": "{t}.object_id"}, "team__name"},
+		"nested relation": {nested, map[string]string{"{t}.id": "{t}.object_id"}, "team__organization__name"},
+	} {
+		s := &Schema{Model: "Entry", Table: "entries {t}", Fields: []Field{
+			{Name: "id", Column: "{t}.id", Type: Int},
+			{Name: "team", Relation: &Relation{Schema: c.schema, Embedded: []Embedded{{Where: "TRUE", Columns: c.columns}}}},
+		}}
+		if err := s.Check(); err == nil {
+			t.Errorf("%s: Check passed", name)
+		}
+		func() {
+			defer func() {
+				if r, _ := recover().(string); !strings.HasPrefix(r, "query: ") {
+					t.Errorf("%s: panic %q", name, r)
+				}
+			}()
+			q := New(s)
+			q.And(s.Eq(c.path, "x"))
+			q.Count()
+		}()
+	}
+}
+
+// 已知的筆數不超過 FilterFirst 時，先在 CTE 中篩選再排序；加上條件後不再使用之前的筆數。
+func TestFilterFirst(t *testing.T) {
+	const where = "((t0.object_type = 'team' AND t0.object_id = $1) OR (t0.related_type = 'team' AND t0.related_id = $2))"
+	normal := "SELECT t0.id FROM entries t0 WHERE " + where + " ORDER BY t0.id LIMIT 25"
+	first := "WITH t0 AS MATERIALIZED (SELECT t0.* FROM entries t0 WHERE " + where + ") SELECT t0.id FROM t0 ORDER BY t0.id LIMIT 25"
+	for _, c := range []struct {
+		count int64
+		want  string
+	}{{-1, normal}, {0, first}, {10, first}, {11, normal}} {
+		q := New(embeddedSchema)
+		q.And(embeddedSchema.Eq("team", 5))
+		q.SetCount(c.count)
+		if sql, _ := q.Select("{t}.id", 25, 0); sql != c.want {
+			t.Errorf("count %d:\n%s\nwant\n%s", c.count, sql, c.want)
+		}
+	}
+	q := New(embeddedSchema)
+	q.SetCount(1)
+	q.And(embeddedSchema.Eq("team", 5))
+	if sql, _ := q.Select("{t}.id", 25, 0); sql != normal {
+		t.Errorf("after And:\n%s\nwant\n%s", sql, normal)
+	}
+	// 沒有設定 FilterFirst 的資源不受影響，沒有符合的資料列時也一樣。
+	q = New(orgSchema)
+	q.SetCount(0)
+	if sql, _ := q.Select("{t}.id", 25, 0); strings.HasPrefix(sql, "WITH") {
+		t.Errorf("without FilterFirst: %s", sql)
 	}
 }

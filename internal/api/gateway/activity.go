@@ -61,6 +61,8 @@ var activitySchema = &query.Schema{
 	},
 	Search: []string{"changes"},
 	Order:  []string{"-id"},
+	// 看得到的紀錄很少時先篩選再排序（#77）。
+	FilterFirst: activityapi.FilterFirst,
 }
 
 // activityJSON 是 django-ansible-base 的 EntrySerializer 的欄位。
