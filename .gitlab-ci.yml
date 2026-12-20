@@ -20,7 +20,8 @@ variables:
   CACHE_COMPRESSION_LEVEL: fastest
 
 # 編譯量最大的 job 固定在會保留 cache 的 docker runner：Kubernetes runner 沒有共用 cache，每次都要從頭編譯
-# （test 11～15 分鐘，大部分是編譯）。設定共用 cache 之後可以拿掉。
+# （test 11～15 分鐘，大部分是編譯）。docker runner 的 cache 也依同時執行的
+# 編號（concurrent-N）分開，所以不是每次都有。設定共用 cache 之後可以拿掉。
 .go-cache-runner: &go-cache-runner
   - docker
 
