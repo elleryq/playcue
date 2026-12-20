@@ -1,5 +1,7 @@
 package query
 
+import "fmt"
+
 // Type 是欄位在篩選時的型別，決定查詢參數的值如何轉換。
 type Type int
 
@@ -83,6 +85,43 @@ type Embedded struct {
 	// Columns 把關聯資源 Schema 中每個欄位的 Column 對應到目前資料列的運算式，例如
 	// "{t}.name" → "{t}.object_name"，兩邊的 {t} 分別是關聯資源與目前資源。
 	Columns map[string]string
+}
+
+// Check 檢查 Schema 與它走得到的關聯是否宣告正確，給註冊端點時使用；目前檢查 Relation.Embedded：欄位
+// 不可有 Column（不能當作外鍵排序），關聯資源的欄位不可再有關聯，每個欄位的 Column 在每一組都有對應。
+func (s *Schema) Check() error { return s.check(map[*Schema]bool{}) }
+
+func (s *Schema) check(seen map[*Schema]bool) error {
+	if seen[s] {
+		return nil
+	}
+	seen[s] = true
+	for _, f := range s.Fields {
+		rel := f.Relation
+		if rel == nil {
+			continue
+		}
+		if len(rel.Embedded) == 0 {
+			if err := rel.Schema.check(seen); err != nil {
+				return err
+			}
+			continue
+		}
+		if f.Column != "" {
+			return fmt.Errorf("query: %s.%s: an embedded relation cannot have a column", s.Model, f.Name)
+		}
+		for _, rf := range rel.Schema.Fields {
+			if rf.Relation != nil {
+				return fmt.Errorf("query: %s.%s: relation %s inside an embedded relation", s.Model, f.Name, rf.Name)
+			}
+			for _, e := range rel.Embedded {
+				if _, ok := e.Columns[rf.Column]; !ok {
+					return fmt.Errorf("query: %s.%s: no column for %s", s.Model, f.Name, rf.Column)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // field 依名稱找欄位；pk 等同 id。

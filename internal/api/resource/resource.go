@@ -70,6 +70,9 @@ type Resource[T any] struct {
 // 回應的錯誤：查詢參數不正確 400、使用不允許的欄位 403、物件不存在 404、
 // 驗證錯誤 400（DRF 格式），Create／Update／Delete 回傳 ErrPermissionDenied 時 403。
 func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]) {
+	if err := res.Schema.Check(); err != nil {
+		panic("resource: " + err.Error())
+	}
 	h := &handlers[T]{api: a, prefix: prefix, res: res}
 
 	list := map[string]http.HandlerFunc{http.MethodGet: h.list}

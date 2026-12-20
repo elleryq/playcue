@@ -120,7 +120,7 @@ func (s *Service) VisibleActivity(ctx context.Context, u identity.User) (query.C
 	managed := accessibleIDsSQL(a.arg, u.ID, ChangeOrganization)
 	var sql strings.Builder
 	sql.WriteString("SELECT ARRAY(" + managed + "), ARRAY(" +
-		"SELECT a.user_id FROM role_user_assignments a JOIN role_definition_permissions p" +
+		"SELECT DISTINCT a.user_id FROM role_user_assignments a JOIN role_definition_permissions p" +
 		" ON p.role_definition_id = a.role_definition_id AND p.permission = " + quote(MemberOrganization) +
 		" WHERE a.content_type = " + quote(TypeOrganization) + " AND a.object_id IN (" + managed + "))")
 	var children []string

@@ -3,6 +3,7 @@ package query
 import (
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -311,6 +312,17 @@ var embeddedSchema = &Schema{
 
 // 嵌入的關聯直接比較目前資料列的欄位，每一組以 OR 連接。
 func TestEmbeddedRelation(t *testing.T) {
+	for _, s := range []*Schema{embeddedSchema, orgSchema, teamSchema} {
+		if err := s.Check(); err != nil {
+			t.Error(err)
+		}
+	}
+	withColumn := *embeddedSchema
+	withColumn.Fields = slices.Clone(embeddedSchema.Fields)
+	withColumn.Fields[1].Column = "{t}.object_id"
+	if withColumn.Check() == nil {
+		t.Error("Check passed an embedded relation with a column")
+	}
 	for query, want := range map[string]string{
 		"team=5": "((t0.object_type = 'team' AND t0.object_id = $1) OR (t0.related_type = 'team' AND t0.related_id = $2))",
 		"not__team__name__startswith=a": "(((t0.object_type = 'team' AND t0.object_name::text LIKE $1) OR " +
@@ -346,6 +358,9 @@ func TestEmbeddedRelationPanics(t *testing.T) {
 			{Name: "id", Column: "{t}.id", Type: Int},
 			{Name: "team", Relation: &Relation{Schema: c.schema, Embedded: []Embedded{{Where: "TRUE", Columns: c.columns}}}},
 		}}
+		if err := s.Check(); err == nil {
+			t.Errorf("%s: Check passed", name)
+		}
 		func() {
 			defer func() {
 				if r, _ := recover().(string); !strings.HasPrefix(r, "query: ") {
