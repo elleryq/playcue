@@ -15,6 +15,24 @@ variables:
   # 因此不會被 vet、lint、test 掃到。
   GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
   GOFLAGS: -mod=readonly
+  # 保存 cache 的時間多半花在壓縮。沒有設定共用 cache，只有 docker runner 會留在本機重複使用，壓縮率不重要；
+  # Kubernetes runner 每次都沒有 cache（#79）。
+  CACHE_COMPRESSION_LEVEL: fastest
+
+# 編譯量最大的 job 固定在會保留 cache 的 docker runner：Kubernetes runner 沒有共用 cache，每次都要從頭編譯
+# （test 11～15 分鐘，大部分是編譯）。docker runner 的 cache 也依同時執行的
+# 編號（concurrent-N）分開，所以不是每次都有。設定共用 cache 之後可以拿掉。
+.go-cache-runner: &go-cache-runner
+  - docker
+
+# 測試用的 PostgreSQL 不需要在當機後保留資料：關閉同步寫入。刪除資料庫會觸發 checkpoint，
+# 磁碟慢的 runner 上，同步寫入占了測試大部分的時間，也曾讓刪除資料庫逾時（#79）。
+.postgres: &postgres
+  name: postgres:17
+  alias: postgres
+  command: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+  variables:
+    POSTGRES_INITDB_ARGS: --no-sync
 
 stages:
   - test
@@ -22,9 +40,12 @@ stages:
 
 lint:
   stage: test
+  tags: *go-cache-runner
   image: golangci/golangci-lint:v2.15.0 # 與 Makefile 的 GOLANGCI_LINT_VERSION 一致
   variables:
     GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.cache/golangci-lint
+    # golangci-lint 需要相依套件的編譯結果，不保留時每次都重新編譯。
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
   cache:
     - key:
         files:
@@ -34,33 +55,49 @@ lint:
     - key: golangci-lint
       paths:
         - .cache/golangci-lint/
+        - .cache/go-build/
   script:
     - golangci-lint run
 
+# 下載 sqlc 發行的執行檔：以 go run 建置需要 cgo 與 15 萬個檔案的 cache，還原與保存 cache 就要數分鐘。
 sqlc:
   stage: test
   variables:
-    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
-  # sqlc 的相依套件不在 go.sum 中，使用獨立的 cache，不與其他 job 互相覆蓋。
-  cache:
-    key: sqlc-v1.31.1 # 與 Makefile 的 SQLC_VERSION 一致
-    paths:
-      - .cache/go-mod/
-      - .cache/go-build/
+    SQLC_VERSION: "1.31.1" # 與 Makefile 的 SQLC_VERSION 一致；升級時一起修改 SHA-256
+    SQLC_SHA256: 497ae4fcdfa64c5b0c311ffe4c2bd991e43991e82e5367792ed78bc2dca27354
+  cache: []
   script:
-    - make sqlc-check
+    - curl -fsSL --retry 3 -o /tmp/sqlc.tar.gz "https://github.com/sqlc-dev/sqlc/releases/download/v${SQLC_VERSION}/sqlc_${SQLC_VERSION}_linux_amd64.tar.gz"
+    - echo "$SQLC_SHA256  /tmp/sqlc.tar.gz" | sha256sum -c -
+    - tar -xzf /tmp/sqlc.tar.gz -C /usr/local/bin sqlc
+    - make sqlc-check SQLC=sqlc
 
 test:
   stage: test
+  tags: *go-cache-runner
   services:
-    - name: postgres:17
-      alias: postgres
+    - *postgres
   variables:
     POSTGRES_DB: playcue_test
     POSTGRES_USER: playcue
     POSTGRES_PASSWORD: playcue
     # 需要資料庫的測試讀取這個變數，未設定時略過。
     PLAYCUE_TEST_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue_test?sslmode=disable
+    # 只重複使用編譯的結果；-count=1 讓測試一律重新執行，不使用 GOCACHE 中上一次的測試結果。
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+    GOFLAGS: -mod=readonly -count=1
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key:
+        files:
+          - go.sum
+        prefix: test-race
+      paths:
+        - .cache/go-build/
   script:
     - make test
 
@@ -87,15 +124,15 @@ runner-compat:
     - python3 -m venv .venv
     - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
     - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
-    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/...
+    # 只列出有 TestCompat* 的套件：./internal/executor/... 會另外編譯 receptor（數分鐘），但沒有測試可以執行。
+    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/
 
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
 # collection 的版本固定在 requirements.yml；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
 collection-compat:
   stage: test
   services:
-    - name: postgres:17
-      alias: postgres
+    - *postgres
   variables:
     POSTGRES_DB: playcue
     POSTGRES_USER: playcue

@@ -3,7 +3,6 @@ package rbac_test
 import (
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"reflect"
 	"slices"
 	"testing"
@@ -16,8 +15,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/settings"
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 type env struct {
@@ -30,15 +28,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	ctx := t.Context()
-	pool, err := store.Open(ctx, storetest.NewDatabase(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatal(err)
-	}
+	pool := migrated.NewPool(t)
 	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
 	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil)
 	return &env{t: t, pool: pool, ids: identity.New(pool, password.New(fast, 0), nil), rbac: rbac.New(pool, st), settings: st}

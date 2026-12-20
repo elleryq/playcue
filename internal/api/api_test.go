@@ -10,8 +10,7 @@ import (
 	"testing"
 
 	"github.com/elleryq/playcue/internal/settings"
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 func newTestHandler(t *testing.T, withDB bool) http.Handler {
@@ -19,14 +18,7 @@ func newTestHandler(t *testing.T, withDB bool) http.Handler {
 	logger := slog.New(slog.DiscardHandler)
 	o := Options{Version: "1.2.3", Node: "node-1", Logger: logger}
 	if withDB {
-		pool, err := store.Open(t.Context(), storetest.NewDatabase(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(pool.Close)
-		if err := store.Migrate(t.Context(), pool, logger); err != nil {
-			t.Fatal(err)
-		}
+		pool := migrated.NewPool(t)
 		o.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	}
 	return NewHandler(o)

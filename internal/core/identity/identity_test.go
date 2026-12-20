@@ -16,8 +16,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/query"
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 // fast 是測試用的小參數。
@@ -26,15 +25,7 @@ var fast = password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen:
 // newDB 建立已套用 migration 的測試資料庫。
 func newDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	ctx := t.Context()
-	pool, err := store.Open(ctx, storetest.NewDatabase(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatal(err)
-	}
+	pool := migrated.NewPool(t)
 	return pool
 }
 
