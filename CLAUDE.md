@@ -31,7 +31,7 @@ make image                     # 以 deploy/container/Containerfile 建置映像
 
 - `make lint` 預設以 `go run` 執行固定版本的 golangci-lint，第一次會比較久；本機已安裝時可用 `make lint GOLANGCI_LINT=golangci-lint`。
 - 升級 golangci-lint 時，Makefile 的 `GOLANGCI_LINT_VERSION` 與 `.gitlab-ci.yml` 的映像檔 tag 要一起改。
-- sqlc 也以 `go run` 執行固定版本（`SQLC_VERSION`），需要 cgo，第一次建置約兩分鐘。升級時同時修改 `.gitlab-ci.yml` 的 cache key。
+- sqlc 也以 `go run` 執行固定版本（`SQLC_VERSION`），需要 cgo，第一次建置約兩分鐘。CI 改為下載發行的執行檔（#79），升級時同時修改 `.gitlab-ci.yml` 的 `SQLC_VERSION` 與 `SQLC_SHA256`。
 - 需要資料庫的測試用 `internal/store/storetest`：`storetest.NewDatabase(t)` 建立該測試專用的空資料庫並回傳連線字串，測試結束時刪除；沒有設定 `PLAYCUE_TEST_DATABASE_URL` 時略過測試。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
 - 本機測試資料庫：
 
