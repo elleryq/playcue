@@ -44,7 +44,8 @@ Go is not on PATH: run `export PATH=/usr/lib/go-1.26/bin:$PATH` first.
   `internal/store/queries/` or `sqlc.yaml` changed (runs `sqlc diff`; slow the
   first time because sqlc needs cgo).
 - `go test -race -count=1 ./<changed packages>/...`
-  - Tests that need PostgreSQL call `storetest.NewDatabase(t)` and skip when
+  - Tests that need PostgreSQL call `migrated.NewPool(t)` (or
+    `storetest.NewDatabase(t)` for an empty database) and skip when
     `PLAYCUE_TEST_DATABASE_URL` is unset. If it is unset, state clearly which
     DB tests were skipped and are therefore unverified. Do not start containers
     (`make test-db-up`) yourself; suggest it instead.
@@ -177,8 +178,10 @@ Do not install anything.
 ### Tests
 - New behaviour without tests; table-driven tests with `t.Run` where it fits.
 - Use `t.Context()`, `t.TempDir()`, `t.Setenv()`, `t.Cleanup()`; `t.Helper()` in helpers.
-- DB tests use `storetest.NewDatabase(t)` (own throwaway database) and run
-  migrations through `store.Migrate`; never share a database between tests or
+- DB tests use `migrated.NewPool(t)` (`internal/store/storetest/migrated`: own
+  throwaway database with all migrations applied, copied from a template).
+  Tests of migrations themselves, or that need an empty database, use
+  `storetest.NewDatabase(t)`. Never share a database between tests or
   rely on execution order.
 - Concurrency-sensitive code (locks, migrations, settings writes) should have a
   test that runs it concurrently under `-race`.
@@ -203,7 +206,7 @@ Do not install anything.
   Design decisions → new ADR plus an entry in `docs/design/adr/README.md`;
   adopted ADRs are not rewritten (supersede them instead).
 - Pinned tool versions stay in sync: `GOLANGCI_LINT_VERSION` with the lint image
-  tag, `SQLC_VERSION` with the sqlc CI cache key in `.gitlab-ci.yml`.
+  tag, `SQLC_VERSION` with `SQLC_VERSION` and `SQLC_SHA256` in `.gitlab-ci.yml`.
 - Commit messages and MR descriptions follow the existing style (Conventional
   Commits prefix, Traditional Chinese body, `Closes #N` in the MR).
 
