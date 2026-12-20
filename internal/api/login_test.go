@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -87,6 +89,38 @@ func TestLoginWhilePasswordChanges(t *testing.T) {
 				t.Errorf("sessions = %d, records = %d, logins = %d, want %d", sessions, records, logins, want)
 			}
 		})
+	}
+}
+
+// 登入先鎖住使用者時，重設密碼等它結束，再刪除它剛建立的 session。
+func TestPasswordResetWhileLoggingIn(t *testing.T) {
+	e := apitest.New(t)
+	ctx := t.Context()
+	_, version, err := e.IDs.AuthenticateVersion(ctx, "memberA", apitest.Password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck // commit 之後沒有作用
+	if _, err := auth.NewSessions(tx, true).Login(ctx, auth.LoginParams{
+		UserID: e.MemberA.ID, PasswordVersion: version, Age: time.Hour, RemoteAddr: "192.0.2.1:1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	done := e.Async(&e.Super, http.MethodPatch, fmt.Sprintf("/api/gateway/v1/users/%d/", e.MemberA.ID), map[string]any{"password": "New-pw-1"})
+	e.WaitForLockWaiters(1)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.Await(done); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	var n int
+	if err := e.Pool.QueryRow(ctx, "SELECT count(*) FROM sessions WHERE user_id = $1", e.MemberA.ID).Scan(&n); err != nil || n != 0 {
+		t.Errorf("sessions = %d, want 0, %v", n, err)
 	}
 }
 

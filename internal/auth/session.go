@@ -109,7 +109,8 @@ type LoginParams struct {
 //
 // 先以 FOR SHARE 鎖住使用者，再確認密碼的版本：驗證之後密碼被重設時，重設已經刪除現有的 session，不能再以
 // 舊密碼建立新的。密碼已經被修改或使用者已經被刪除時回傳 identity.ErrInvalidCredentials，不留下 session 與紀錄。
-// 鎖的順序是使用者、session，與修改密碼時相同。
+// 鎖的順序是使用者、session，與修改密碼時相同。p.Old 屬於別人時沒有鎖住那個使用者：同時刪除他，而 p.UserID
+// 由他建立或修改過時，外鍵的 SET NULL 要等這裡的鎖，極少數情況會 deadlock，其中一個請求回 500，重試即可。
 func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 	var sess *Session
 	err := pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
@@ -136,12 +137,14 @@ func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 // identity.ErrInvalidCredentials。
 func (s *Sessions) checkPassword(ctx context.Context, userID, version int64) error {
 	_, err := s.q.ShareLockUser(ctx, userID)
-	var cur int64
-	if err == nil {
-		// 鎖住之後另外讀取，才是修改密碼的交易結束後的值。
-		cur, err = s.q.GetUserPasswordVersion(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return identity.ErrInvalidCredentials
 	}
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && cur != version {
+	if err != nil {
+		return err
+	}
+	same, err := samePassword(ctx, s.q, userID, version)
+	if err == nil && !same {
 		return identity.ErrInvalidCredentials
 	}
 	return err
