@@ -57,6 +57,7 @@ var templates struct {
 }
 
 // templateLockID 是建立 template 時取得的 advisory lock ID：go test 同時執行多個套件，只有一個負責建立。
+// advisory lock 以資料庫為範圍，所以同一個 PostgreSQL 的測試要使用相同的連線字串。
 const templateLockID int64 = 0x706c6179747064 // "playtpd"
 
 func ensureTemplate(ctx context.Context, base, name string, prepare func(context.Context, string) error) error {
@@ -92,6 +93,10 @@ func ensureTemplate(ctx context.Context, base, name string, prepare func(context
 			return err
 		}
 		if err := prepare(ctx, dsn); err != nil {
+			return err
+		}
+		// 有其他連線時不能複製；禁止連線也避免內容被改掉。
+		if _, err := conn.Exec(ctx, "ALTER DATABASE "+ident+" WITH ALLOW_CONNECTIONS false"); err != nil {
 			return err
 		}
 		if _, err := conn.Exec(ctx, "ALTER DATABASE "+ident+" RENAME TO "+pgx.Identifier{name}.Sanitize()); err != nil {

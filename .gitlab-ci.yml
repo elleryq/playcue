@@ -15,10 +15,11 @@ variables:
   # 因此不會被 vet、lint、test 掃到。
   GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
   GOFLAGS: -mod=readonly
-  # 保存 cache 的時間多半花在壓縮；cache 只存在本機的 runner，壓縮率不重要。
+  # 保存 cache 的時間多半花在壓縮。沒有設定共用 cache，只有 docker runner 會留在本機重複使用，壓縮率不重要；
+  # Kubernetes runner 每次都沒有 cache（#79）。
   CACHE_COMPRESSION_LEVEL: fastest
 
-# 測試用的 PostgreSQL 不需要在當機後保留資料：關閉同步寫入。建立與刪除資料庫都會觸發 checkpoint，
+# 測試用的 PostgreSQL 不需要在當機後保留資料：關閉同步寫入。刪除資料庫會觸發 checkpoint，
 # 磁碟慢的 runner 上，同步寫入占了測試大部分的時間，也曾讓刪除資料庫逾時（#79）。
 .postgres: &postgres
   name: postgres:17
