@@ -18,13 +18,25 @@ const (
 	gw = "/api/gateway/v1/"
 )
 
-// list 回傳列表的結果。
+// list 回傳列表的結果。測試的紀錄很少，列表先篩選再排序（query.Schema.FilterFirst）；同時以 count_disabled
+// 查詢（不知道筆數，直接排序），確認兩種查詢的結果相同。
 func (f *fixture) list(u identity.User, path string) []obj {
 	f.T.Helper()
-	m := apitest.Want(f.T, f.Do(&u, http.MethodGet, path, nil), http.StatusOK)
-	out := []obj{}
-	for _, r := range m["results"].([]any) {
-		out = append(out, r.(obj))
+	get := func(path string) []obj {
+		m := apitest.Want(f.T, f.Do(&u, http.MethodGet, path, nil), http.StatusOK)
+		out := []obj{}
+		for _, r := range m["results"].([]any) {
+			out = append(out, r.(obj))
+		}
+		return out
+	}
+	out := get(path)
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	if other := get(path + sep + "count_disabled=1"); !reflect.DeepEqual(other, out) {
+		f.T.Errorf("%s with count_disabled = %v\nwant %v", path, other, out)
 	}
 	return out
 }
@@ -293,22 +305,23 @@ func TestFilters(t *testing.T) {
 	}
 	teamPath := "content_type=shared.team&object_id=" + team
 	for path, want := range map[string][]string{
-		v2 + "activity_stream/?team=" + team:                                       {"create", "update", "associate"}, // 由舊到新
-		v2 + "activity_stream/?team__name=ops&operation=update":                    {"update"},
-		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&object2=team": {"associate"},
-		v2 + "activity_stream/?search=needle":                                      {"update"},
-		v2 + "activity_stream/?actor=" + apitest.ID(f.Super.ID):                    {"update", "associate"},
-		v2 + "activity_stream/?actor__username=super&order_by=-id":                 {"associate", "update"},
-		v2 + "activity_stream/?actor__isnull=true&object1=team":                    {"create"},
-		v2 + "activity_stream/?timestamp__lt=2000-01-01T00:00:00Z":                 {},
-		v2 + "teams/" + team + "/activity_stream/":                                 {"create", "update", "associate"},
-		v2 + "users/" + apitest.ID(f.Super.ID) + "/activity_stream/":               {"create", "update", "associate"}, // 操作者也算
-		v2 + "users/" + apitest.ID(f.MemberA.ID) + "/activity_stream/":             {"create", "associate", "associate"},
-		v2 + "organizations/" + apitest.ID(f.OrgB.ID) + "/activity_stream/":        {"create"},
-		gw + "activitystream/?" + teamPath:                                         {"update", "create"}, // 由新到舊
-		gw + "activitystream/?related_content_type=shared.team":                    {"associate"},
-		gw + "activitystream/?created_by__username=super&operation=update":         {"update"},
-		gw + "activitystream/?created__gt=2000-01-01T00:00:00Z&search=needle":      {"update"},
+		v2 + "activity_stream/?team=" + team:                                            {"create", "update", "associate"}, // 由舊到新
+		v2 + "activity_stream/?team__name=ops&operation=update":                         {"update"},
+		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&object2=team":      {"associate"},
+		v2 + "activity_stream/?user=" + apitest.ID(f.MemberA.ID) + "&not__team=" + team: {"create", "associate"},
+		v2 + "activity_stream/?search=needle":                                           {"update"},
+		v2 + "activity_stream/?actor=" + apitest.ID(f.Super.ID):                         {"update", "associate"},
+		v2 + "activity_stream/?actor__username=super&order_by=-id":                      {"associate", "update"},
+		v2 + "activity_stream/?actor__isnull=true&object1=team":                         {"create"},
+		v2 + "activity_stream/?timestamp__lt=2000-01-01T00:00:00Z":                      {},
+		v2 + "teams/" + team + "/activity_stream/":                                      {"create", "update", "associate"},
+		v2 + "users/" + apitest.ID(f.Super.ID) + "/activity_stream/":                    {"create", "update", "associate"}, // 操作者也算
+		v2 + "users/" + apitest.ID(f.MemberA.ID) + "/activity_stream/":                  {"create", "associate", "associate"},
+		v2 + "organizations/" + apitest.ID(f.OrgB.ID) + "/activity_stream/":             {"create"},
+		gw + "activitystream/?" + teamPath:                                              {"update", "create"}, // 由新到舊
+		gw + "activitystream/?related_content_type=shared.team":                         {"associate"},
+		gw + "activitystream/?created_by__username=super&operation=update":              {"update"},
+		gw + "activitystream/?created__gt=2000-01-01T00:00:00Z&search=needle":           {"update"},
 	} {
 		if got := ops(path); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s = %v, want %v", path, got, want)

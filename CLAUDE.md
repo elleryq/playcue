@@ -132,7 +132,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 記錄的欄位與敏感欄位以 `audit.Define` 宣告（`identity/audit.go`、`rbac/activity.go`、`auth/token.go`），沒有宣告的欄位不會記錄。敏感欄位只記下有修改，不可把值或雜湊傳給 `audit`。
   - 修改與刪除先鎖住資料列、讀出舊值，以 `Schema.Diff` 計算差異；沒有改變時不寫入也不記錄。刪除操作者自己時，要在刪除之前記錄（帳號由資料庫讀出）。
   - 操作者（`actor`）為 nil 表示系統（CLI）；節點名稱由 `api` 以 `audit.WithNode` 放進 context。
-  - 可見範圍由紀錄的 `Organizations`、`Subject` 與 `rbac.VisibleActivity` 決定。新增資源時要決定它所屬的組織。
+  - 可見範圍由紀錄的 `Organizations`、`Subject` 與 `rbac.VisibleActivity` 決定（先查出可以存取的 id，再以實際的值組成條件，#77）。新增資源時要決定它所屬的組織。
   - `Cleaner` 由 `worker`、`all` 角色執行，依設定 `ACTIVITY_STREAM_RETENTION_DAYS`（預設 365，0 為永久保留）分批刪除；設定不合格時不刪除。
 - `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。寫入方法的 actor 不是存在的使用者時回傳 `core.ErrUnknownActor`，以 `core.IsActorConstraint` 判斷外鍵名稱；新增有 `created_by_id`／`modified_by_id` 的資料表時要更新 `core/actor.go` 的清單，`TestActorConstraints` 會從資料庫核對。
   - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統；actor 不是存在的使用者時回傳 `ErrUnknownActor`（即 `core.ErrUnknownActor`）。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
@@ -145,7 +145,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 權限在查詢時以 SQL 計算，不預先展開：`Has`（單一物件；`add_<type>` 檢查父物件）、`HasGlobal`、`HasAnywhere`、`Visible`（列表的 `query.Cond`，給 `Resource.Visible`）、`VisibleUsers`／`VisibleTeams`／`CanChangeUser`／`CanAdministerUser`（不含修改自己）／`CanAddUser`／`CanManageTeams`（DAB 的政策，`CanManageTeams` 依 AWX，讀取 `ORG_ADMINS_CAN_SEE_ALL_USERS`、`MANAGE_ORGANIZATION_AUTH`；`CanChangeUser` 比 DAB 嚴格，actor 要涵蓋 target 所有的權限：每個指派的物件上的 `change_<type>` 與角色中的每個 permission，見 ADR 0026、0027）、`CanManageAssignment`／`CanAssignUser`（誰可以指派角色：actor 要有物件的 `change_<type>` 與角色中的每個 permission，指派含 `member_organization` 的角色時另外要涵蓋對象的權限，ADR 0029）、`PlatformAuditors`。superuser 一律通過。
     - `VisibleAssignments` 是角色指派的可見範圍（看得到物件就看得到指派）；`ModifyRoleDefinition` 以鎖住後的內容修改角色。
     - 新增 RBAC 資源時：在 `registry.go` 註冊（含 slug 的前綴）、在 `rbacapi` 的 `objectPaths` 加上 URL 名稱、在 `activityapi` 的 `paths` 與兩套 API 的 `activity.go` 加上類型、資料表加上 trigger、以 migration 更新內建角色。
-- `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
+- `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`。`Private` 欄位（密碼等）不可篩選或排序。`Relation.Embedded` 是目前資料列中當作關聯資源的幾組欄位（稽核紀錄的物件與關聯物件），條件直接比較這些欄位，可以使用索引。列表先算好總數（`Query.SetCount`），不超過 `Schema.FilterFirst` 時先在 materialized CTE 中篩選再排序，避免 planner 高估筆數時依排序的索引掃描整個資料表（#77）。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
   - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。

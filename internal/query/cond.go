@@ -18,6 +18,14 @@ type Cond interface {
 type builder struct {
 	args    []any
 	aliases int
+	// embedded 是 Relation.Embedded 的別名：欄位要換成目前資料列的運算式。
+	embedded map[string]embedding
+}
+
+// embedding 是別名代表的一組欄位，以及目前資源的別名。
+type embedding struct {
+	outer   string
+	columns map[string]string
 }
 
 // arg 加入一個參數並回傳它的佔位符（$1、$2…）。
@@ -83,6 +91,21 @@ type existsCond struct {
 }
 
 func (c existsCond) build(b *builder, t string) string {
+	if _, ok := b.embedded[t]; ok {
+		panic("query: a relation inside an embedded relation is not supported")
+	}
+	if len(c.rel.Embedded) > 0 {
+		parts := make([]string, len(c.rel.Embedded))
+		for i, e := range c.rel.Embedded {
+			r := b.alias()
+			if b.embedded == nil {
+				b.embedded = map[string]embedding{}
+			}
+			b.embedded[r] = embedding{outer: t, columns: e.Columns}
+			parts[i] = "(" + strings.ReplaceAll(e.Where, "{t}", t) + " AND " + c.inner.build(b, r) + ")"
+		}
+		return "(" + strings.Join(parts, " OR ") + ")"
+	}
 	r := b.alias()
 	from := strings.ReplaceAll(c.rel.From, "{r}", r)
 	where := strings.NewReplacer("{r}", r, "{t}", t).Replace(c.rel.Where)
@@ -98,6 +121,13 @@ type leafCond struct {
 
 func (c leafCond) build(b *builder, t string) string {
 	col := strings.ReplaceAll(c.column, "{t}", t)
+	if e, ok := b.embedded[t]; ok {
+		mapped, ok := e.columns[c.column]
+		if !ok {
+			panic("query: embedded relation has no column for " + c.column)
+		}
+		col = strings.ReplaceAll(mapped, "{t}", e.outer)
+	}
 	switch c.lookup {
 	case "exact":
 		if c.value == nil {

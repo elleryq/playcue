@@ -230,6 +230,7 @@ func (a *API) writePage(w http.ResponseWriter, r *http.Request, c *Context, res 
 			return
 		}
 		count = n
+		q.SetCount(n)
 	}
 	page, err := pageNumber(v, count, size)
 	if err != nil {
