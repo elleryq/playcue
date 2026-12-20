@@ -1,39 +1,232 @@
-# 暫時的測試：確認兩台 runner 共用 cache（#80），合併前會還原。
-stages: [save, restore]
+# lint、test、build。工具與規則見 docs/design/adr/0019-lint-golangci-lint.md。
+# 有這個檔案後，GitLab 不會再套用 Auto DevOps。
 
-.probe:
-  image: alpine:3.22
+default:
+  image: golang:1.26
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .cache/go-mod/
+
+variables:
+  # GitLab 只能 cache 專案目錄內的檔案。以 . 開頭的目錄不在 ./... 內，
+  # 因此不會被 vet、lint、test 掃到。
+  GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
+  GOFLAGS: -mod=readonly
+  # 保存 cache 的時間多半花在壓縮。沒有設定共用 cache，只有 docker runner 會留在本機重複使用，壓縮率不重要；
+  # Kubernetes runner 每次都沒有 cache（#79）。
+  CACHE_COMPRESSION_LEVEL: fastest
+
+# 編譯量最大的 job 固定在會保留 cache 的 docker runner：Kubernetes runner 沒有共用 cache，每次都要從頭編譯
+# （test 11～15 分鐘，大部分是編譯）。docker runner 的 cache 也依同時執行的
+# 編號（concurrent-N）分開，所以不是每次都有。設定共用 cache 之後可以拿掉。
+.go-cache-runner: &go-cache-runner
+  - docker
+
+# 測試用的 PostgreSQL 不需要在當機後保留資料：關閉同步寫入。刪除資料庫會觸發 checkpoint，
+# 磁碟慢的 runner 上，同步寫入占了測試大部分的時間，也曾讓刪除資料庫逾時（#79）。
+.postgres: &postgres
+  name: postgres:17
+  alias: postgres
+  command: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
   variables:
-    GIT_STRATEGY: none
+    POSTGRES_INITDB_ARGS: --no-sync
 
-save-docker:
-  extends: .probe
-  stage: save
-  tags: [docker]
-  cache: {key: "probe-docker-$CI_PIPELINE_ID", paths: [probe/], policy: push}
+stages:
+  - test
+  - cross
+
+lint:
+  stage: test
+  tags: *go-cache-runner
+  image: golangci/golangci-lint:v2.15.0 # 與 Makefile 的 GOLANGCI_LINT_VERSION 一致
+  variables:
+    GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.cache/golangci-lint
+    # golangci-lint 需要相依套件的編譯結果，不保留時每次都重新編譯。
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: golangci-lint
+      paths:
+        - .cache/golangci-lint/
+        - .cache/go-build/
   script:
-    - mkdir -p probe && echo "docker $CI_PIPELINE_ID" > probe/from && pwd
+    - golangci-lint run
 
-save-k8s:
-  extends: .probe
-  stage: save
+# 下載 sqlc 發行的執行檔：以 go run 建置需要 cgo 與 15 萬個檔案的 cache，還原與保存 cache 就要數分鐘。
+.off-sqlc:
+  stage: test
+  variables:
+    SQLC_VERSION: "1.31.1" # 與 Makefile 的 SQLC_VERSION 一致；升級時一起修改 SHA-256
+    SQLC_SHA256: 497ae4fcdfa64c5b0c311ffe4c2bd991e43991e82e5367792ed78bc2dca27354
+  cache: []
+  script:
+    - curl -fsSL --retry 3 -o /tmp/sqlc.tar.gz "https://github.com/sqlc-dev/sqlc/releases/download/v${SQLC_VERSION}/sqlc_${SQLC_VERSION}_linux_amd64.tar.gz"
+    - echo "$SQLC_SHA256  /tmp/sqlc.tar.gz" | sha256sum -c -
+    - tar -xzf /tmp/sqlc.tar.gz -C /usr/local/bin sqlc
+    - make sqlc-check SQLC=sqlc
+
+test:
+  stage: test
+  tags: *go-cache-runner
+  services:
+    - *postgres
+  variables:
+    POSTGRES_DB: playcue_test
+    POSTGRES_USER: playcue
+    POSTGRES_PASSWORD: playcue
+    # 需要資料庫的測試讀取這個變數，未設定時略過。
+    PLAYCUE_TEST_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue_test?sslmode=disable
+    # 只重複使用編譯的結果；-count=1 讓測試一律重新執行，不使用 GOCACHE 中上一次的測試結果。
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+    GOFLAGS: -mod=readonly -count=1
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key:
+        files:
+          - go.sum
+        prefix: test-race
+      paths:
+        - .cache/go-build/
+  script:
+    - make test
+
+# 與實際的 ansible-runner worker 做相容測試（internal/runner 與 executortest，見 ADR 0006）。
+# 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
+.off-runner-compat:
+  stage: test
+  variables:
+    ANSIBLE_RUNNER_VERSION: "2.4.3"
+    ANSIBLE_CORE_VERSION: "2.18.17"
+    PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+    PLAYCUE_TEST_RUNNER_WORKER: $CI_PROJECT_DIR/.venv/bin/ansible-runner worker
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: runner-compat-pip
+      paths:
+        - .cache/pip/
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
+    - python3 -m venv .venv
+    - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
+    - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
+    # 只列出有 TestCompat* 的套件：./internal/executor/... 會另外編譯 receptor（數分鐘），但沒有測試可以執行。
+    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/
+
+# 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
+# collection 的版本固定在 requirements.yml；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
+.off-collection-compat:
+  stage: test
+  services:
+    - *postgres
+  variables:
+    POSTGRES_DB: playcue
+    POSTGRES_USER: playcue
+    POSTGRES_PASSWORD: playcue
+    ANSIBLE_CORE_VERSION: "2.18.17"
+    REQUESTS_VERSION: "2.34.2"
+    PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+    GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+    PLAYCUE_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue?sslmode=disable
+    PLAYCUE_COMPAT_URL: http://127.0.0.1:8080
+    PLAYCUE_COMPAT_USERNAME: admin
+    # 只在這個 job 的暫時環境中使用。
+    PLAYCUE_COMPAT_PASSWORD: compat-admin-password
+  cache:
+    - key:
+        files:
+          - go.sum
+      paths:
+        - .cache/go-mod/
+    - key: collection-compat
+      paths:
+        - .cache/pip/
+        - .cache/go-build/
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
+    - python3 -m venv .venv
+    - .venv/bin/pip install --quiet "ansible-core==${ANSIBLE_CORE_VERSION}" "requests==${REQUESTS_VERSION}"
+    - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
+    - make build
+    - ./bin/playcue migrate
+    - PLAYCUE_USER_PASSWORD="$PLAYCUE_COMPAT_PASSWORD" ./bin/playcue user create --superuser --username "$PLAYCUE_COMPAT_USERNAME"
+    - ./bin/playcue serve --role api --listen 127.0.0.1:8080 >playcue.log 2>&1 &
+    - for i in $(seq 30); do curl -sf -o /dev/null "$PLAYCUE_COMPAT_URL/api/gateway/v1/" && break; sleep 1; done
+    # 迴圈逾時也會成功結束，這裡再確認一次；啟動失敗時把 log 輸出到 job log。
+    - curl -sf -o /dev/null "$PLAYCUE_COMPAT_URL/api/gateway/v1/" || { cat playcue.log; exit 1; }
+    - test/compat/collections/run.sh
+  after_script:
+    - if [ "$CI_JOB_STATUS" != success ]; then tail -n 50 playcue.log; fi
+  artifacts:
+    when: always
+    paths:
+      - playcue.log
+    expire_in: 1 week
+
+.off-build:
+  stage: build
+  script:
+    - make build
+    - ./bin/playcue version
+  artifacts:
+    paths:
+      - bin/playcue
+    expire_in: 1 week
+
+# 建置容器映像檔並推到 GitLab Container Registry，tag 是 git tag 或 commit 的短 SHA，不推 latest。
+# Kubernetes runner 沒有 privileged，不能用 docker:dind 或 buildah，改用 kaniko。
+# Google 的 kaniko 已封存，這裡用持續維護的 fork；一般版沒有 shell，要用 -debug 版。
+.off-build-image:
+  stage: build
+  tags:
+    - k8s
+  image:
+    name: ghcr.io/osscontainertools/kaniko:v1.29.3-debug
+    entrypoint: [""]
+  # 相依套件在 Containerfile 中下載，用不到 default 的 module cache。
+  cache: []
+  variables:
+    IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+      variables:
+        IMAGE_TAG: $CI_COMMIT_TAG
+  script:
+    # 帳密只寫進 kaniko 的設定檔，不輸出到 job log。
+    - mkdir -p /kaniko/.docker
+    - AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+    - printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" "$AUTH" > /kaniko/.docker/config.json
+    - >-
+      /kaniko/executor
+      --context "$CI_PROJECT_DIR"
+      --dockerfile "$CI_PROJECT_DIR/deploy/container/Containerfile"
+      --build-arg "VERSION=$IMAGE_TAG"
+      --destination "$CI_REGISTRY_IMAGE:$IMAGE_TAG"
+
+# 暫時的量測（#80），合併前會還原：Kubernetes 使用 docker runner 存的 cache。
+test-k8s:
+  extends: test
+  stage: cross
   tags: [k8s]
-  cache: {key: "probe-k8s-$CI_PIPELINE_ID", paths: [probe/], policy: push}
-  script:
-    - mkdir -p probe && echo "k8s $CI_PIPELINE_ID" > probe/from && pwd
+  needs: [test]
 
-k8s-reads-docker:
-  extends: .probe
-  stage: restore
+lint-k8s:
+  extends: lint
+  stage: cross
   tags: [k8s]
-  cache: {key: "probe-docker-$CI_PIPELINE_ID", paths: [probe/], policy: pull}
-  script:
-    - grep "docker $CI_PIPELINE_ID" probe/from
-
-docker-reads-k8s:
-  extends: .probe
-  stage: restore
-  tags: [docker]
-  cache: {key: "probe-k8s-$CI_PIPELINE_ID", paths: [probe/], policy: pull}
-  script:
-    - grep "k8s $CI_PIPELINE_ID" probe/from
+  needs: [lint]
