@@ -61,15 +61,9 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	u, err := h.users.Authenticate(ctx, in.Username, in.Password)
+	u, version, err := h.users.AuthenticateVersion(ctx, in.Username, in.Password)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
-		if in.Username != "" {
-			h.logger.WarnContext(ctx, "authentication failed",
-				"method", "login", "username", in.Username, "remote_addr", r.RemoteAddr)
-		}
-		// 401 要帶 WWW-Authenticate（RFC 9110）；login 不是 endpoint，自行設定。
-		w.Header().Set("WWW-Authenticate", challengeFor(r.URL.Path).Header)
-		render.JSON(w, http.StatusUnauthorized, render.Detail{Detail: auth.ErrInvalidCredentials.Detail})
+		h.invalidCredentials(w, r, in.Username)
 		return
 	}
 	if err != nil {
@@ -86,7 +80,14 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(auth.CookieName); err == nil {
 		old = c.Value
 	}
-	sess, err := h.sessions.Login(ctx, u.ID, age, old, r.RemoteAddr)
+	sess, err := h.sessions.Login(ctx, auth.LoginParams{
+		UserID: u.ID, PasswordVersion: version, Age: age, Old: old, RemoteAddr: r.RemoteAddr,
+	})
+	if errors.Is(err, identity.ErrInvalidCredentials) {
+		// 驗證之後密碼被修改或使用者被刪除。
+		h.invalidCredentials(w, r, in.Username)
+		return
+	}
 	if err != nil {
 		render.ServerError(w, r, h.logger, err)
 		return
@@ -101,6 +102,17 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, h.sessions.Cookie(sess))
 	w.Header().Set("X-API-Session-Cookie-Name", auth.CookieName)
 	http.Redirect(w, r, safeNext(in.Next), http.StatusFound)
+}
+
+// invalidCredentials 記錄登入失敗並回 401。
+func (h *loginHandler) invalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
+	if username != "" {
+		h.logger.WarnContext(r.Context(), "authentication failed",
+			"method", "login", "username", username, "remote_addr", r.RemoteAddr)
+	}
+	// 401 要帶 WWW-Authenticate（RFC 9110）；login 不是 endpoint，自行設定。
+	w.Header().Set("WWW-Authenticate", challengeFor(r.URL.Path).Header)
+	render.JSON(w, http.StatusUnauthorized, render.Detail{Detail: auth.ErrInvalidCredentials.Detail})
 }
 
 // logout 刪除 session 並讓 cookie 失效，再轉址到 next。與 AWX 相同接受 GET 與 POST。

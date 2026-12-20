@@ -59,7 +59,7 @@ func TestSessionLifecycle(t *testing.T) {
 	u := newUser(t, users, "alice")
 	const age = 30 * time.Minute
 
-	sess, err := s.Login(ctx, u.ID, age, "", "192.0.2.1:1")
+	sess, err := s.Login(ctx, LoginParams{UserID: u.ID, Age: age, RemoteAddr: "192.0.2.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,9 +127,9 @@ func TestDeleteSessions(t *testing.T) {
 	pool, users := newDB(t)
 	s := NewSessions(pool, false)
 	alice, bob := newUser(t, users, "alice"), newUser(t, users, "bob")
-	a1, _ := s.Login(ctx, alice.ID, time.Hour, "", "192.0.2.1:1")
-	a2, _ := s.Login(ctx, alice.ID, time.Hour, "", "192.0.2.1:1")
-	b1, err := s.Login(ctx, bob.ID, time.Hour, "", "192.0.2.1:1")
+	a1, _ := s.Login(ctx, LoginParams{UserID: alice.ID, Age: time.Hour, RemoteAddr: "192.0.2.1:1"})
+	a2, _ := s.Login(ctx, LoginParams{UserID: alice.ID, Age: time.Hour, RemoteAddr: "192.0.2.1:1"})
+	b1, err := s.Login(ctx, LoginParams{UserID: bob.ID, Age: time.Hour, RemoteAddr: "192.0.2.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestMaxAgeSession(t *testing.T) {
 	s := NewSessions(pool, false)
 	u := newUser(t, users, "alice")
 	age := ageFromSeconds(30_000_000_000)
-	sess, err := s.Login(ctx, u.ID, age, "", "192.0.2.1:1")
+	sess, err := s.Login(ctx, LoginParams{UserID: u.ID, Age: age, RemoteAddr: "192.0.2.1:1"})
 	if err != nil {
 		t.Fatal(err)
 	}

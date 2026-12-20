@@ -124,7 +124,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 回應的欄位名稱與順序以 AWX 為準，用 struct 定義欄位順序。
 - `internal/auth/`：可串接的驗證器（ADR 0024）。`Authenticator` 有三種結果：沒有這種憑證（`nil, nil`，交給下一個）、成功（`*Identity`）、憑證錯誤（`*auth.Error`，401／403，不再嘗試）；其他錯誤由 API 層回 500。`Chain` 的順序是 Basic、token（都是 `Authorization` header）、session（cookie）。
   - `Basic`：訊息同 DRF；`AUTH_BASIC_ENABLED` 為 false 時視為沒有憑證；不建立 session、不更新 `last_login`。驗證失敗記 warning（帳號、來源位址），不記密碼。
-  - `Sessions`：session 存在 `sessions` 表，cookie（`playcue_sessionid`）是隨機 token，資料庫只存 SHA-256。閒置逾時為 `SESSION_COOKIE_AGE`，剩餘時間少於逾時減 1 分鐘時才延長（避免每個請求都寫入），是否延長以資料庫的時間判斷，在 CSRF 檢查之後才延長。`Session` 的 `String`／`LogValue` 不輸出 token。`DeleteUser` 給修改密碼時使用。
+  - `Sessions`：session 存在 `sessions` 表，cookie（`playcue_sessionid`）是隨機 token，資料庫只存 SHA-256。閒置逾時為 `SESSION_COOKIE_AGE`，剩餘時間少於逾時減 1 分鐘時才延長（避免每個請求都寫入），是否延長以資料庫的時間判斷，在 CSRF 檢查之後才延長。`Session` 的 `String`／`LogValue` 不輸出 token。`DeleteUser` 給修改密碼時使用。`Login` 在交易中以 `FOR SHARE` 鎖住使用者並比對密碼的版本（`LoginParams.PasswordVersion`，來自 `identity.AuthenticateVersion`），驗證之後密碼被修改或使用者被刪除時回傳 `identity.ErrInvalidCredentials`，登入回 401。
   - `Tokens`／`TokenAuth`：personal access token（`Authorization: Bearer playcue_pat_...`，ADR 0032）。`tokens` 表只存 SHA-256。不存在、過期或格式不正確都是 401 `Invalid token.`，不退回 session。`last_used` 最多每分鐘更新一次；有效期間由設定 `OAUTH2_PROVIDER` 決定，建立時計算。scope 只有 `read`、`write`（包含 `read`），以 `ParseScope` 檢查。`Create` 在交易中鎖住使用者並以 `Recheck` 確認憑證。
   - `Recheck`：在交易中、鎖住使用者之後，確認請求的憑證沒有在驗證之後被撤銷（session、token 的資料列還在且沒有過期、token 仍有 write scope，Basic 的 `users.password_version` 沒有改變），無效時回傳 `core.ErrUnknownActor`。
   - `SessionAuth`：無效或過期的 session 視為沒有憑證；寫入請求以 `http.CrossOriginProtection` 檢查 CSRF（不發 csrftoken）。Basic 與 token 不檢查 CSRF。
