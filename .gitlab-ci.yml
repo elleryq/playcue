@@ -15,15 +15,9 @@ variables:
   # 因此不會被 vet、lint、test 掃到。
   GOMODCACHE: $CI_PROJECT_DIR/.cache/go-mod
   GOFLAGS: -mod=readonly
-  # 保存 cache 的時間多半花在壓縮。沒有設定共用 cache，只有 docker runner 會留在本機重複使用，壓縮率不重要；
-  # Kubernetes runner 每次都沒有 cache（#79）。
+  # 所有 runner 共用同一個 cache（S3 相容的儲存，設定在 runner，不在本 repo，#80）。
+  # cache 在內網傳輸，保存的時間多半花在壓縮，壓縮率不重要。
   CACHE_COMPRESSION_LEVEL: fastest
-
-# 編譯量最大的 job 固定在會保留 cache 的 docker runner：Kubernetes runner 沒有共用 cache，每次都要從頭編譯
-# （test 11～15 分鐘，大部分是編譯）。docker runner 的 cache 也依同時執行的
-# 編號（concurrent-N）分開，所以不是每次都有。設定共用 cache 之後可以拿掉。
-.go-cache-runner: &go-cache-runner
-  - docker
 
 # 測試用的 PostgreSQL 不需要在當機後保留資料：關閉同步寫入。刪除資料庫會觸發 checkpoint，
 # 磁碟慢的 runner 上，同步寫入占了測試大部分的時間，也曾讓刪除資料庫逾時（#79）。
@@ -36,11 +30,10 @@ variables:
 
 stages:
   - test
-  - cross
+  - build
 
 lint:
   stage: test
-  tags: *go-cache-runner
   image: golangci/golangci-lint:v2.15.0 # 與 Makefile 的 GOLANGCI_LINT_VERSION 一致
   variables:
     GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.cache/golangci-lint
@@ -60,7 +53,7 @@ lint:
     - golangci-lint run
 
 # 下載 sqlc 發行的執行檔：以 go run 建置需要 cgo 與 15 萬個檔案的 cache，還原與保存 cache 就要數分鐘。
-.off-sqlc:
+sqlc:
   stage: test
   variables:
     SQLC_VERSION: "1.31.1" # 與 Makefile 的 SQLC_VERSION 一致；升級時一起修改 SHA-256
@@ -74,7 +67,6 @@ lint:
 
 test:
   stage: test
-  tags: *go-cache-runner
   services:
     - *postgres
   variables:
@@ -103,7 +95,7 @@ test:
 
 # 與實際的 ansible-runner worker 做相容測試（internal/runner 與 executortest，見 ADR 0006）。
 # 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
-.off-runner-compat:
+runner-compat:
   stage: test
   variables:
     ANSIBLE_RUNNER_VERSION: "2.4.3"
@@ -129,7 +121,7 @@ test:
 
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
 # collection 的版本固定在 requirements.yml；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
-.off-collection-compat:
+collection-compat:
   stage: test
   services:
     - *postgres
@@ -177,7 +169,7 @@ test:
       - playcue.log
     expire_in: 1 week
 
-.off-build:
+build:
   stage: build
   script:
     - make build
@@ -190,7 +182,7 @@ test:
 # 建置容器映像檔並推到 GitLab Container Registry，tag 是 git tag 或 commit 的短 SHA，不推 latest。
 # Kubernetes runner 沒有 privileged，不能用 docker:dind 或 buildah，改用 kaniko。
 # Google 的 kaniko 已封存，這裡用持續維護的 fork；一般版沒有 shell，要用 -debug 版。
-.off-build-image:
+build-image:
   stage: build
   tags:
     - k8s
@@ -217,16 +209,3 @@ test:
       --dockerfile "$CI_PROJECT_DIR/deploy/container/Containerfile"
       --build-arg "VERSION=$IMAGE_TAG"
       --destination "$CI_REGISTRY_IMAGE:$IMAGE_TAG"
-
-# 暫時的量測（#80），合併前會還原：Kubernetes 使用 docker runner 存的 cache。
-test-k8s:
-  extends: test
-  stage: cross
-  tags: [k8s]
-  needs: [test]
-
-lint-k8s:
-  extends: lint
-  stage: cross
-  tags: [k8s]
-  needs: [lint]
