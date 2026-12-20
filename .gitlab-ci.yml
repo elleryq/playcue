@@ -19,6 +19,11 @@ variables:
   # Kubernetes runner 每次都沒有 cache（#79）。
   CACHE_COMPRESSION_LEVEL: fastest
 
+# 編譯量最大的 job 固定在會保留 cache 的 docker runner：Kubernetes runner 沒有共用 cache，每次都要從頭編譯
+# （test 11～15 分鐘，大部分是編譯）。設定共用 cache 之後可以拿掉。
+.go-cache-runner: &go-cache-runner
+  - docker
+
 # 測試用的 PostgreSQL 不需要在當機後保留資料：關閉同步寫入。刪除資料庫會觸發 checkpoint，
 # 磁碟慢的 runner 上，同步寫入占了測試大部分的時間，也曾讓刪除資料庫逾時（#79）。
 .postgres: &postgres
@@ -34,6 +39,7 @@ stages:
 
 lint:
   stage: test
+  tags: *go-cache-runner
   image: golangci/golangci-lint:v2.15.0 # 與 Makefile 的 GOLANGCI_LINT_VERSION 一致
   variables:
     GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.cache/golangci-lint
@@ -67,6 +73,7 @@ sqlc:
 
 test:
   stage: test
+  tags: *go-cache-runner
   services:
     - *postgres
   variables:
