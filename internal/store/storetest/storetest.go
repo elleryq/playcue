@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,9 +30,84 @@ func URL(t testing.TB) string {
 
 // NewDatabase 建立一個只給這個測試使用的空資料庫，測試結束時刪除，
 // 並回傳它的連線字串。未設定 PLAYCUE_TEST_DATABASE_URL 時略過測試。
+// 需要 schema 的測試改用 storetest/migrated，不必每次執行 migration。
 func NewDatabase(t testing.TB) string {
 	t.Helper()
+	return newDatabase(t, URL(t), "")
+}
+
+// NewDatabaseFromTemplate 同 NewDatabase，內容從 template 複製。template 以 key 識別，不存在時建立並以
+// prepare 準備內容；prepare 回傳前要關閉它的連線。
+//
+// template 由使用同一個 PostgreSQL 的所有測試行程共用，不會刪除。
+func NewDatabaseFromTemplate(t testing.TB, key string, prepare func(ctx context.Context, dsn string) error) string {
+	t.Helper()
 	base := URL(t)
+	name := "playcue_template_" + key
+	if err := ensureTemplate(context.Background(), base, name, prepare); err != nil {
+		t.Fatalf("prepare template database: %v", err)
+	}
+	return newDatabase(t, base, name)
+}
+
+// templates 是這個行程已經確認存在的 template。
+var templates struct {
+	sync.Mutex
+	ready map[string]bool
+}
+
+// templateLockID 是建立 template 時取得的 advisory lock ID：go test 同時執行多個套件，只有一個負責建立。
+const templateLockID int64 = 0x706c6179747064 // "playtpd"
+
+func ensureTemplate(ctx context.Context, base, name string, prepare func(context.Context, string) error) error {
+	templates.Lock()
+	defer templates.Unlock()
+	if templates.ready[name] {
+		return nil
+	}
+	conn, err := pgx.Connect(ctx, base)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(ctx) }() // 關閉連線時放開 advisory lock
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", templateLockID); err != nil {
+		return err
+	}
+	var exists bool
+	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1)", name).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		// 準備好之後才改成正式的名稱，中斷時不會留下不完整的 template。
+		tmp := name + "_new"
+		ident := pgx.Identifier{tmp}.Sanitize()
+		dsn, err := replaceDatabase(base, tmp)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.Exec(ctx, "DROP DATABASE IF EXISTS "+ident+" WITH (FORCE)"); err != nil {
+			return err
+		}
+		if _, err := conn.Exec(ctx, "CREATE DATABASE "+ident); err != nil {
+			return err
+		}
+		if err := prepare(ctx, dsn); err != nil {
+			return err
+		}
+		if _, err := conn.Exec(ctx, "ALTER DATABASE "+ident+" RENAME TO "+pgx.Identifier{name}.Sanitize()); err != nil {
+			return err
+		}
+	}
+	if templates.ready == nil {
+		templates.ready = map[string]bool{}
+	}
+	templates.ready[name] = true
+	return nil
+}
+
+// newDatabase 建立測試用的資料庫；template 為空字串時是空的資料庫。
+func newDatabase(t testing.TB, base, template string) string {
+	t.Helper()
 	ctx := context.Background()
 
 	cfg, err := pgx.ParseConfig(base)
@@ -46,7 +122,11 @@ func NewDatabase(t testing.TB) string {
 
 	name := "playcue_test_" + rand.Text()[:16]
 	ident := pgx.Identifier{name}.Sanitize()
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+ident); err != nil {
+	create := "CREATE DATABASE " + ident
+	if template != "" {
+		create += " TEMPLATE " + pgx.Identifier{template}.Sanitize()
+	}
+	if _, err := conn.Exec(ctx, create); err != nil {
 		t.Fatalf("create test database: %v", err)
 	}
 	t.Cleanup(func() {

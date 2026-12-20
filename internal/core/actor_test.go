@@ -1,27 +1,18 @@
 package core_test
 
 import (
-	"log/slog"
 	"slices"
 	"testing"
 
 	"github.com/elleryq/playcue/internal/core"
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 // core.ActorConstraints 要與資料庫中 created_by_id／modified_by_id 指向 users 的外鍵完全一致：
 // 新增有這兩個欄位的資料表時，這個測試提醒要把外鍵加入清單（或另外處理）。
 func TestActorConstraints(t *testing.T) {
 	ctx := t.Context()
-	pool, err := store.Open(ctx, storetest.NewDatabase(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatal(err)
-	}
+	pool := migrated.NewPool(t)
 
 	rows, err := pool.Query(ctx, `
 		SELECT c.conname

@@ -24,8 +24,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/settings"
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 // Password 是 Env 建立的使用者的密碼。
@@ -55,17 +54,8 @@ type Env struct {
 // New 建立測試專用的資料庫與 Env；沒有設定 PLAYCUE_TEST_DATABASE_URL 時略過測試。
 func New(t *testing.T) *Env {
 	t.Helper()
-	ctx := t.Context()
-	url := storetest.NewDatabase(t)
-	pool, err := store.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatal(err)
-	}
-	e := &Env{T: t, URL: url, Pool: pool}
+	pool := migrated.NewPool(t)
+	e := &Env{T: t, URL: pool.Config().ConnString(), Pool: pool}
 	e.H = e.Handler(pool)
 	e.IDs = NewIdentity(pool)
 	e.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, slog.New(slog.DiscardHandler))

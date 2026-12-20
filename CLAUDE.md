@@ -32,7 +32,7 @@ make image                     # 以 deploy/container/Containerfile 建置映像
 - `make lint` 預設以 `go run` 執行固定版本的 golangci-lint，第一次會比較久；本機已安裝時可用 `make lint GOLANGCI_LINT=golangci-lint`。
 - 升級 golangci-lint 時，Makefile 的 `GOLANGCI_LINT_VERSION` 與 `.gitlab-ci.yml` 的映像檔 tag 要一起改。
 - sqlc 也以 `go run` 執行固定版本（`SQLC_VERSION`），需要 cgo，第一次建置約兩分鐘。CI 改為下載發行的執行檔（#79），升級時同時修改 `.gitlab-ci.yml` 的 `SQLC_VERSION` 與 `SQLC_SHA256`。
-- 需要資料庫的測試用 `internal/store/storetest`：`storetest.NewDatabase(t)` 建立該測試專用的空資料庫並回傳連線字串，測試結束時刪除；沒有設定 `PLAYCUE_TEST_DATABASE_URL` 時略過測試。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
+- 需要資料庫的測試用 `internal/store/storetest/migrated`：`migrated.NewPool(t)` 建立該測試專用、已套用所有 migration 的資料庫並回傳連線池，測試結束時刪除。migration 只在共用的 template database（`playcue_template_<migration 的雜湊>`，不會刪除）中執行一次，各測試再從它複製。測試 migration 本身或需要空的資料庫時用 `storetest.NewDatabase(t)`（回傳連線字串）；沒有設定 `PLAYCUE_TEST_DATABASE_URL` 時略過測試。CI 的 test job 有 PostgreSQL 17 service 並設定這個變數。
 - 本機測試資料庫：
 
   ```sh
@@ -61,7 +61,7 @@ make image                     # 以 deploy/container/Containerfile 建置映像
 
 - `test/compat/collections/`：以 `ansible.platform` 與 `awx.awx` collection（GPL-3.0，只在測試時安裝到 `.cache/collections`，版本固定在 `requirements.yml`）對實際的 playcue 做相容測試，Basic 與 token 各跑一次（`awx.awx` 以 Basic 換 token 後都用 token，controller API 的 Basic 另外以 `uri` 檢查）。修改之後以相同的參數再執行一次確認沒有變更，權限不足的檢查要讓只有被測的那一項會擋（例如 read token 用 superuser 的）。`run.sh` 讀取 `PLAYCUE_COMPAT_URL`／`_USERNAME`／`_PASSWORD`（已啟動的 playcue 與 superuser），本機的執行方式見該目錄的 README。修改身分、RBAC、token 端點的行為時要跑這個測試。
 
-CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat`、`collection-compat` 並行，通過後跑 `build`；預設分支與 git tag 另外跑 `build-image`，在 tag 為 `k8s` 的 runner（沒有 privileged）以 kaniko 建置映像檔並推到 GitLab Container Registry（tag 是 git tag 或 commit 的短 SHA，不推 `latest`）。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。`collection-compat` 建置並啟動 playcue（PostgreSQL service）後執行 `test/compat/collections/run.sh`，playcue 的 log 保留為 artifact。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
+CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat`、`collection-compat` 並行，通過後跑 `build`；預設分支與 git tag 另外跑 `build-image`，在 tag 為 `k8s` 的 runner（沒有 privileged）以 kaniko 建置映像檔並推到 GitLab Container Registry（tag 是 git tag 或 commit 的短 SHA，不推 `latest`）。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。`collection-compat` 建置並啟動 playcue（PostgreSQL service）後執行 `test/compat/collections/run.sh`，playcue 的 log 保留為 artifact。測試用的 PostgreSQL 關閉同步寫入（`.postgres`）。`runner-compat` 只列出有 `TestCompat*` 的套件，在其他套件新增時要加進去。`test` 保留 `GOCACHE`，以 `-count=1` 避免使用上一次的測試結果。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
 ## 程式結構
 

@@ -9,22 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
-	ctx := t.Context()
 	logger := slog.New(slog.DiscardHandler)
-	pool, err := store.Open(ctx, storetest.NewDatabase(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := store.Migrate(ctx, pool, logger); err != nil {
-		t.Fatal(err)
-	}
+	pool := migrated.NewPool(t)
 	return NewStore(newTestRegistry(t), pool, logger)
 }
 

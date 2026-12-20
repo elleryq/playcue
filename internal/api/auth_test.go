@@ -21,8 +21,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/settings"
-	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/store/storetest"
+	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
 
 // authEnv 是以實際資料庫組成的 API handler，另外掛上需要驗證的測試 endpoint：
@@ -40,20 +39,14 @@ type authEnv struct {
 func newAuthEnv(t *testing.T) *authEnv {
 	t.Helper()
 	ctx := t.Context()
-	pool, err := store.Open(ctx, storetest.NewDatabase(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := store.Migrate(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatal(err)
-	}
+	pool := migrated.NewPool(t)
 	e := &authEnv{log: &syncBuffer{}, pool: pool}
 	logger := slog.New(slog.NewTextHandler(e.log, nil))
 	e.settings = settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
 	e.users = identity.New(pool, password.New(fast, 0), logger)
 	e.sessions = auth.NewSessions(pool, true)
+	var err error
 	e.alice, err = e.users.CreateUser(ctx, nil, identity.User{Username: "alice"}, "s3cret")
 	if err != nil {
 		t.Fatal(err)
