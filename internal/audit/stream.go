@@ -45,6 +45,8 @@ func List(ctx context.Context, conn db.DBTX, q *query.Query, limit, offset int) 
 }
 
 // ActorField 是操作者的篩選欄位。只能以 id 與當時的帳號篩選，避免以條件猜出看不到的 email 等欄位。
+// 操作者的欄位在同一列，以 query.Relation.Embedded 直接比較：以 id 與帳號的 exact、in 篩選和排序可以使用
+// 索引（#82），iexact、icontains 等不行。
 func ActorField(name string) query.Field {
 	return query.Field{
 		Name: name, Column: "{t}.actor_id", Type: query.Ref,
@@ -52,11 +54,13 @@ func ActorField(name string) query.Field {
 			Schema: &query.Schema{
 				Model: "User", Type: "user",
 				Fields: []query.Field{
-					{Name: "id", Column: "{t}.actor_id", Type: query.Int},
-					{Name: "username", Column: "{t}.actor_username", Type: query.String},
+					{Name: "id", Column: "{t}.id", Type: query.Int},
+					{Name: "username", Column: "{t}.username", Type: query.String},
 				},
 			},
-			From: "activity_stream {r}", Where: "{r}.id = {t}.id",
+			Embedded: []query.Embedded{{
+				Columns: map[string]string{"{t}.id": "{t}.actor_id", "{t}.username": "{t}.actor_username"},
+			}},
 		},
 	}
 }

@@ -102,7 +102,14 @@ func (c existsCond) build(b *builder, t string) string {
 				b.embedded = map[string]embedding{}
 			}
 			b.embedded[r] = embedding{outer: t, columns: e.Columns}
+			if e.Where == "" {
+				parts[i] = c.inner.build(b, r)
+				continue
+			}
 			parts[i] = "(" + strings.ReplaceAll(e.Where, "{t}", t) + " AND " + c.inner.build(b, r) + ")"
+		}
+		if len(parts) == 1 {
+			return parts[0]
 		}
 		return "(" + strings.Join(parts, " OR ") + ")"
 	}

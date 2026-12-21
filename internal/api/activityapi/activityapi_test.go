@@ -337,6 +337,9 @@ func TestFilters(t *testing.T) {
 		v2 + "activity_stream/?actor=" + apitest.ID(f.Super.ID):                           {"update", "associate"},
 		v2 + "activity_stream/?actor__username=super&order_by=-id":                        {"associate", "update"},
 		v2 + "activity_stream/?actor__isnull=true&object1=team":                           {"create"},
+		v2 + "activity_stream/?team=" + team + "&not__actor__username=super":              {"create"}, // 包含系統
+		v2 + "activity_stream/?team=" + team + "&actor__username__isnull=true":            {"create"},
+		v2 + "activity_stream/?team=" + team + "&actor__username__in=super,x":             {"update", "associate"},
 		v2 + "activity_stream/?timestamp__lt=2000-01-01T00:00:00Z":                        {},
 		v2 + "teams/" + team + "/activity_stream/":                                        {"create", "update", "associate"},
 		v2 + "users/" + apitest.ID(f.Super.ID) + "/activity_stream/":                      {"create", "update", "associate"}, // 操作者也算
@@ -345,6 +348,7 @@ func TestFilters(t *testing.T) {
 		gw + "activitystream/?" + teamPath:                                                {"update", "create"}, // 由新到舊
 		gw + "activitystream/?related_content_type=shared.team":                           {"associate"},
 		gw + "activitystream/?created_by__username=super&operation=update":                {"update"},
+		gw + "activitystream/?not__created_by__username=super&" + teamPath:                {"create"},
 		gw + "activitystream/?created__gt=2000-01-01T00:00:00Z&search=needle":             {"update"},
 	} {
 		if got := ops(path); !reflect.DeepEqual(got, want) {

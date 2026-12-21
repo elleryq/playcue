@@ -48,3 +48,4 @@
 | [0032](0032-personal-access-token.md) | personal access token：只存雜湊，scope 由 API 框架統一檢查 | 已採用 |
 | [0033](0033-activity-stream.md) | 稽核：在寫入的交易中明確記錄，一份紀錄以兩套 API 的格式輸出 | 已採用 |
 | [0034](0034-list-query-large-tables.md) | 大量資料的列表查詢：同一列的關聯不用 EXISTS，符合的筆數少時先篩選再排序 | 已採用 |
+| [0035](0035-embedded-to-one-relation.md) | 同一列中只有一組欄位的關聯可以當作外鍵排序 | 已採用 |
