@@ -75,20 +75,24 @@ type Relation struct {
 	// Embedded 不是空的時候，關聯資源是目前資料列中的幾組欄位（例如稽核紀錄的物件與關聯物件），
 	// 不使用 From 與 Where。條件套用在每一組上、以 OR 連接，與 EXISTS 走到任一組的結果相同，
 	// 但條件直接比較目前資料列的欄位，可以使用它們的索引。Schema 的欄位不可再有關聯。
+	//
+	// 只有一組、而且它的 Where 是空字串時，欄位可以有 Column（例如稽核紀錄的操作者），與外鍵相同：
+	// 可以直接比較 id，也可以依它與關聯資源的欄位排序（排序時直接使用對應的運算式）。
 	Embedded []Embedded
 }
 
 // Embedded 是目前資料列中當作關聯資源的一組欄位。
 type Embedded struct {
-	// Where 是這一組存在的條件，以 {t} 代表目前資源的別名，例如 "{t}.object_type = 'team'"。
+	// Where 是這一組存在的條件，以 {t} 代表目前資源的別名，例如 "{t}.object_type = 'team'"；
+	// 空字串表示一定存在。
 	Where string
 	// Columns 把關聯資源 Schema 中每個欄位的 Column 對應到目前資料列的運算式，例如
 	// "{t}.name" → "{t}.object_name"，兩邊的 {t} 分別是關聯資源與目前資源。
 	Columns map[string]string
 }
 
-// Check 檢查 Schema 與它走得到的關聯是否宣告正確，給註冊端點時使用；目前檢查 Relation.Embedded：欄位
-// 不可有 Column（不能當作外鍵排序），關聯資源的欄位不可再有關聯，每個欄位的 Column 在每一組都有對應。
+// Check 檢查 Schema 與它走得到的關聯是否宣告正確，給註冊端點時使用；目前檢查 Relation.Embedded：欄位有
+// Column 時只能有一組且沒有 Where，關聯資源的欄位不可再有關聯，每個欄位的 Column 在每一組都有對應。
 func (s *Schema) Check() error { return s.check(map[*Schema]bool{}) }
 
 func (s *Schema) check(seen map[*Schema]bool) error {
@@ -107,8 +111,9 @@ func (s *Schema) check(seen map[*Schema]bool) error {
 			}
 			continue
 		}
-		if f.Column != "" {
-			return fmt.Errorf("query: %s.%s: an embedded relation cannot have a column", s.Model, f.Name)
+		// 有 Column 時以它比較與排序，不看 Where，所以只能有一組且一定存在。
+		if f.Column != "" && (len(rel.Embedded) > 1 || rel.Embedded[0].Where != "") {
+			return fmt.Errorf("query: %s.%s: an embedded relation with a column must have one group without a condition", s.Model, f.Name)
 		}
 		for _, rf := range rel.Schema.Fields {
 			if rf.Relation != nil {

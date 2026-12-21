@@ -339,6 +339,53 @@ func TestEmbeddedRelation(t *testing.T) {
 	}
 }
 
+// 只有一組的嵌入關聯可以有 Column：與外鍵相同，可以直接比較與排序，經過它排序時直接使用對應的運算式。
+func TestEmbeddedToOne(t *testing.T) {
+	user := &Schema{Model: "User", Fields: []Field{
+		{Name: "id", Column: "{t}.id", Type: Int},
+		{Name: "username", Column: "{t}.username", Type: String},
+	}}
+	columns := map[string]string{"{t}.id": "{t}.actor_id", "{t}.username": "{t}.actor_username"}
+	schema := func(groups ...Embedded) *Schema {
+		return &Schema{Model: "Entry", Table: "entries {t}", Fields: []Field{
+			{Name: "id", Column: "{t}.id", Type: Int},
+			{Name: "actor", Column: "{t}.actor_id", Type: Ref, Relation: &Relation{Schema: user, Embedded: groups}},
+		}}
+	}
+	always := schema(Embedded{Columns: columns})
+	if err := always.Check(); err != nil {
+		t.Error(err)
+	}
+	// 以 Column 比較時不看 Where，所以有 Column 時只能有一組且沒有 Where。
+	if schema(Embedded{Columns: columns}, Embedded{Columns: columns}).Check() == nil {
+		t.Error("Check passed several groups with a column")
+	}
+	if schema(Embedded{Where: "{t}.kind = 'u'", Columns: columns}).Check() == nil {
+		t.Error("Check passed a group with a condition and a column")
+	}
+	for _, c := range []struct {
+		schema       *Schema
+		query, where string
+		order        string
+	}{
+		{always, "actor=5", "t0.actor_id = $1", "t0.id"},
+		{always, "actor__username=a&order_by=-actor__username", "t0.actor_username = $1", "t0.actor_username DESC, t0.id"},
+		{always, "actor__username__isnull=true", "(t0.actor_username IS NOT NULL) IS NOT TRUE", "t0.id"},
+		{always, "order_by=actor", "TRUE", "t0.actor_id, t0.id"},
+		{always, "or__actor__id=5&or__id=1", "(t0.actor_id = $1 OR t0.id = $2)", "t0.id"},
+	} {
+		v, _ := url.ParseQuery(c.query)
+		q, err := Parse(c.schema, v)
+		if err != nil {
+			t.Fatalf("%s: %v", c.query, err)
+		}
+		want := "SELECT t0.id FROM entries t0 WHERE " + c.where + " ORDER BY " + c.order + " LIMIT 25"
+		if sql, _ := q.Select("{t}.id", 25, 0); sql != want {
+			t.Errorf("%s:\n%s\nwant\n%s", c.query, sql, want)
+		}
+	}
+}
+
 // 嵌入的關聯缺少欄位的對應，或在其中再走到關聯，都是程式錯誤。
 func TestEmbeddedRelationPanics(t *testing.T) {
 	team := embeddedSchema.Fields[1].Relation.Schema

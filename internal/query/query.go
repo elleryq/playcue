@@ -290,12 +290,24 @@ func (s *Schema) toOnePath(path string) bool {
 	return true
 }
 
-// orderExpr 回傳排序路徑的 SQL 運算式。經過外鍵時以純量子查詢取得關聯資源的欄位。
+// orderExpr 回傳排序路徑的 SQL 運算式。經過外鍵時以純量子查詢取得關聯資源的欄位；
+// 經過 Relation.Embedded 時直接使用對應的運算式（Check 保證只有一組、沒有 Where，欄位也沒有關聯）。
 func (s *Schema) orderExpr(b *builder, t, path string) string {
 	name, rest, nested := strings.Cut(path, "__")
 	f := s.field(name)
 	if !nested {
 		return strings.ReplaceAll(f.Column, "{t}", t)
+	}
+	if e := f.Relation.Embedded; len(e) > 0 {
+		if len(e) > 1 || e[0].Where != "" {
+			panic("query: ordering through an embedded relation needs one group without a condition")
+		}
+		column := f.Relation.Schema.field(rest).Column
+		mapped, ok := e[0].Columns[column]
+		if !ok {
+			panic("query: embedded relation has no column for " + column)
+		}
+		return strings.ReplaceAll(mapped, "{t}", t)
 	}
 	r := b.alias()
 	from := strings.ReplaceAll(f.Relation.From, "{r}", r)
