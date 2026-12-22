@@ -8,7 +8,9 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elleryq/playcue/internal/store/storetest"
@@ -61,6 +63,70 @@ func TestOpenSetsApplicationName(t *testing.T) {
 	}
 	if name != applicationName {
 		t.Errorf("application_name = %q, want %q", name, applicationName)
+	}
+}
+
+// timestamptz 不論主機的時區都讀成 UTC（#75）：pgx 預設的 time.Local 即使
+// 時區是 UTC 也是另一個 *time.Location，所以這裡比較指標。
+func TestOpenScansTimestamptzAsUTC(t *testing.T) {
+	pool := openTestDB(t)
+	var ts time.Time
+	var tss []time.Time
+	var nullable *time.Time
+	var pgs []pgtype.Timestamptz
+	err := pool.QueryRow(t.Context(),
+		"SELECT '2026-12-13 14:29:15.162875+08'::timestamptz, ARRAY[now()], now(), ARRAY[now()]").Scan(&ts, &tss, &nullable, &pgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, l := range []*time.Location{ts.Location(), tss[0].Location(), nullable.Location(), pgs[0].Time.Location()} {
+		if l != time.UTC {
+			t.Errorf("location %d = %v, want UTC", i, l)
+		}
+	}
+	if got, want := ts.Format(time.RFC3339Nano), "2026-12-13T06:29:15.162875Z"; got != want {
+		t.Errorf("ts = %s, want %s", got, want)
+	}
+}
+
+// session 的時區預設為 UTC：時間轉成文字（篩選的 startswith 等）與 API 的輸出一致。
+// 資料庫的預設時區是其他時區時也一樣；連線字串指定時保留。
+func TestOpenSetsUTCTimeZone(t *testing.T) {
+	const query = "SELECT '2026-12-13 14:29:15+08'::timestamptz::text"
+	url := storetest.NewDatabase(t)
+	text := func(url string) string {
+		t.Helper()
+		pool, err := Open(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		var got string
+		if err := pool.QueryRow(t.Context(), query).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	pool, err := Open(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(t.Context(), "DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET timezone = %L', current_database(), 'America/New_York'); END$$")
+	pool.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := text(url), "2026-12-13 06:29:15+00"; got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	if got, want := text(url+sep+"timezone=Asia/Taipei"), "2026-12-13 14:29:15+08"; got != want {
+		t.Errorf("text with timezone=Asia/Taipei = %q, want %q", got, want)
 	}
 }
 
