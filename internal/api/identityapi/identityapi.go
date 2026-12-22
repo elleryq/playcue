@@ -53,7 +53,8 @@ func ActorID(ctx context.Context) *int64 {
 }
 
 // UserSummary 是 summary_fields 中的使用者摘要，AWX 的 SUMMARIZABLE_FK_FIELDS['user'] 與
-// django-ansible-base 的 user_summary_fields 相同。
+// django-ansible-base 的 user_summary_fields 相同。經過關聯篩選使用者時可以使用的欄位（identity.UserRef）
+// 與它相同，修改時兩邊要一起改（ADR 0036）。
 type UserSummary struct {
 	ID        int64  `json:"id"`
 	Username  string `json:"username"`

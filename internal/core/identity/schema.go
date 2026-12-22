@@ -13,7 +13,8 @@ var (
 )
 
 // userRefSchema 是經過關聯篩選使用者時可以使用的欄位：只有 summary_fields 中本來就有的欄位，避免以條件
-// 猜出看不到的使用者的 email 等欄位（ADR 0036）。不再有關聯。
+// 猜出看不到的使用者的 email 等欄位（ADR 0036）。不再有關聯。欄位與 identityapi.UserSummary 相同，修改時
+// 兩邊要一起改。
 var userRefSchema = &query.Schema{
 	Model: "User", Type: "user", Table: "users {t}",
 	Fields: []query.Field{
@@ -25,7 +26,7 @@ var userRefSchema = &query.Schema{
 }
 
 // UserRef 回傳指向使用者的關聯欄位（created_by、角色指派的 user 等），column 是外鍵欄位。經過它只能以
-// id、username、first_name、last_name 篩選與排序（ADR 0036）；所有指向使用者的關聯都要使用它。
+// id、username、first_name、last_name 篩選與排序（ADR 0036）；以 EXISTS 指向使用者的關聯都要使用它。
 func UserRef(name, column string) query.Field {
 	return query.Field{
 		Name: name, Column: "{t}." + column, Type: query.Ref,

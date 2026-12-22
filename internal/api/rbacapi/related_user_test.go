@@ -9,6 +9,7 @@ import (
 )
 
 // 經過關聯篩選使用者時只能用摘要中的欄位，看不到的使用者的 email 不能以條件猜出（ADR 0036，#73）。
+// 洩漏的情境在角色指派，所以放在這裡；也一併確認身分與 token 的端點。
 func TestRelatedUserFilterFields(t *testing.T) {
 	e := newEnv(t)
 	e.Setting("ORG_ADMINS_CAN_SEE_ALL_USERS", false)
@@ -26,6 +27,12 @@ func TestRelatedUserFilterFields(t *testing.T) {
 	}
 	body(t, e.Do(&e.MemberA, http.MethodGet, q+"&user__email__startswith=s", nil),
 		http.StatusBadRequest, `{"detail":"User has no field named 'email'"}`)
+	body(t, e.Do(&e.Super, http.MethodGet, v2+"organizations/?order_by=created_by__email", nil),
+		http.StatusBadRequest, `{"detail":"User has no field named 'email'"}`)
+	// password 在關聯的 Schema 中不存在，所以是 400；使用者列表本身仍是 403（Private）。
+	body(t, e.Do(&e.Super, http.MethodGet, gateway+"role_user_assignments/?user__password=x", nil),
+		http.StatusBadRequest, `{"detail":"User has no field named 'password'"}`)
+	e.do(e.Super, http.MethodGet, gateway+"users/?password=x", nil, http.StatusForbidden)
 
 	rd := id(e.role(rbac.TeamMember))
 	for _, prefix := range []string{v2, gateway} {

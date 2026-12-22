@@ -35,7 +35,7 @@ DAB 與 AWX 的篩選沒有這個限制（閱讀程式碼，沒有實際執行�
 採用 A。
 
 - `identity.UserRef(name, column)` 是指向使用者的關聯欄位。關聯資源的 Schema 只有 `id`、`username`、`first_name`、`last_name`，沒有再往下的關聯。
-- 所有指向使用者的關聯都使用它：`created_by`、`modified_by`、角色指派的 `user`、token 的 `user`。新增指向使用者的關聯時也要使用它。
+- 以 `EXISTS` 指向 `users` 資料表的關聯都使用它：`created_by`、`modified_by`、角色指派的 `user`、token 的 `user`。新增這種關聯時也要使用它。同一列中的嵌入欄位可以更嚴格，例如稽核紀錄的操作者只能以 id 與帳號篩選（ADR 0033、0035），不要改成 `UserRef`。
 - 其他欄位（`email`、`last_login`、`is_superuser`、`created`、`created_by` 等）經過關聯時回 400（`User has no field named 'email'`），篩選與排序都一樣。
 - 使用者列表本身（`users/`）已經套用可見範圍，仍可以用使用者的所有欄位篩選，包括 `email`。
 
@@ -44,4 +44,6 @@ DAB 與 AWX 的篩選沒有這個限制（閱讀程式碼，沒有實際執行�
 - 經過關聯無法再猜出看不到的使用者的 email 等欄位。
 - 與 AWX、DAB 不同：`organizations/?created_by__email=...`、`role_user_assignments/?user__is_superuser=true` 等回 400。需要時可以先在 `users/` 以這些欄位查出 id，再以 id 篩選。
 - `created_by__created_by__username` 這類經過兩層使用者的條件也不再支援。
+- 經過關聯的 `password` 由 403（`Filtering on field password is not allowed.`，ADR 0022 的 `Private` 欄位）改成 400，因為關聯的 Schema 中沒有這個欄位。使用者列表本身的 `password` 仍是 403。
+- 團隊與組織有同樣的問題，這份 ADR 不處理：看得到指派不代表看得到指派的團隊所屬的組織，例如 `role_team_assignments/?team__organization__teams__name__startswith=x` 可以猜出看不到的組織的團隊名稱。由 #83 處理。
 - 之後若需要以其他欄位篩選，再評估選項 B。
