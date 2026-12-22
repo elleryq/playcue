@@ -86,7 +86,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `identityapi/`：身分資源在兩套 API 共用的讀寫流程（ADR 0028）：`CurrentUser`、`ActorID`、created_by／modified_by 的使用者摘要（`WithCommon`），以及使用者的寫入（`CreateUser`／`UpdateUser`／`DeleteUser`）。各 API 只負責表示、欄位的取值、錯誤訊息與檢查順序，以檢查函式（`CreateCheck`／`UpdateCheck`）傳入交易中重新檢查。
     - 建立：雜湊在交易外算好，交易中以 `identity.ShareLockUser`（`FOR SHARE`）鎖住 actor、呼叫檢查函式後以 `CreateUserWithHash` 寫入。
     - 修改、刪除：交易中以 `identity.LockUser` 依 id 的順序鎖住 target 與 actor（避免互相修改時 deadlock），以鎖住後重新讀取的 target 與 actor、`rbac.WithTx` 呼叫檢查函式後寫入。
-    - `rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic；rbac 讀取的設定以 `policySetting` 常數表示（新增時加在 `numPolicySettings` 之前並填寫 `policySettingKeys`），`PinSettings` 讀取全部。
+    - `rbac.WithTx` 要先以 `PinSettings` 在交易外讀好設定（`settings.Store` 用連線池，交易中讀取可能用盡連線池而卡住），否則 panic；rbac 讀取的設定以 `policySetting` 常數表示（新增時加在 `numPolicySettings` 之前並填寫 `policySettingKeys`），`PinSettings` 讀取全部；不要在 rbac 中直接呼叫 `settings.Store` 的方法。
     - 指派與撤銷角色（`SetGrant`，多個使用者時為 `SetGrants`）先以 `rbac.LockObject` 鎖住物件，再與修改使用者使用相同的鎖（順序為物件 → 使用者 → 角色，ADR 0031）；建立使用者時以 `Grant` 在同一個交易中指派。指派給使用者一律經過這裡，不要在請求中直接呼叫 `rbac.AssignUser`（鎖的順序，#49）。
     - 密碼雜湊在交易外以 `HashPassword` 先算好，修改密碼時在同一個交易中刪除該使用者其他的 session（`Sessions.WithTx`）；修改別人的密碼時也撤銷他所有的 token（ADR 0032）。鎖的順序是使用者 → token。
     - 鎖住 actor 之後以 `auth.Recheck` 確認請求的憑證還有效（驗證之後可能被撤銷，ADR 0032）；新增鎖住 actor 的寫入流程時也要呼叫。`UserChanges.IsAuditor`（controller 的 `is_system_auditor`）在同一個交易中以 `rbac.SetPlatformAuditor` 寫入。

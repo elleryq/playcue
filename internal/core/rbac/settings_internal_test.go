@@ -15,8 +15,10 @@ func TestPolicySettingKeys(t *testing.T) {
 			continue
 		}
 		d, ok := reg.Lookup(key)
-		if !ok || d.Type != settings.Bool {
-			t.Errorf("%s: defined = %v, type = %v, want a bool setting", key, ok, d.Type)
+		if !ok {
+			t.Errorf("%s is not a built-in setting", key)
+		} else if d.Type != settings.Bool {
+			t.Errorf("%s: type = %v, want bool", key, d.Type)
 		}
 	}
 }

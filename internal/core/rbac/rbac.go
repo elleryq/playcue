@@ -34,6 +34,7 @@ type Service struct {
 
 // policySetting 是權限計算讀取的執行期設定。setting 只接受這個型別，PinSettings 讀取全部，
 // 新增的設定不會漏讀（#50）：加在 numPolicySettings 之前，並在 policySettingKeys 填上 key。
+// 不要在本套件中直接呼叫 s.settings 的方法：會繞過 PinSettings 讀好的值，在交易中改用連線池讀取。
 type policySetting int
 
 const (

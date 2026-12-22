@@ -478,8 +478,8 @@ func TestWithTxRequiresPinnedSettings(t *testing.T) {
 	}
 }
 
-// 所有讀設定的公開方法，在 pinned 的 Service 上都不會因為設定沒有讀好而失敗：
-// 新增讀取的設定時要加進 policySettings。以非 superuser 呼叫，才會走到讀設定的路徑。
+// 讀好設定的 Service 在交易中呼叫讀設定的公開方法都不會出錯（smoke test；設定一定都讀好，
+// 見 policySetting）。以非 superuser 呼叫，才會走到讀設定的路徑。
 func TestPinnedSettingsCoverAllReads(t *testing.T) {
 	w := newWorld(t)
 	ctx := t.Context()
