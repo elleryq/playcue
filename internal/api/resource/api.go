@@ -98,43 +98,25 @@ type MessagesError struct {
 
 func (e *MessagesError) Error() string { return "bad request: " + strings.Join(e.Messages, "; ") }
 
-// ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。
-type ValidationError struct {
-	Fields   map[string][]string
-	NonField []string
-}
-
-func (e *ValidationError) Error() string {
-	var parts []string
-	for k, v := range e.Fields {
-		parts = append(parts, k+": "+strings.Join(v, " "))
-	}
-	parts = append(parts, e.NonField...)
-	return "validation failed: " + strings.Join(parts, "; ")
-}
+// ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。與 core.ValidationError
+// 是同一個型別（#32），資源回傳哪一個都相同；Error() 的欄位依名稱排序，順序固定。
+type ValidationError = core.ValidationError
 
 // FieldError 回傳只有一個欄位錯誤的 ValidationError。
-func FieldError(field, msg string) *ValidationError {
-	return &ValidationError{Fields: map[string][]string{field: {msg}}}
-}
+func FieldError(field, msg string) *ValidationError { return core.FieldError(field, msg) }
 
 // NonFieldError 回傳一個不屬於特定欄位的 ValidationError。
-func NonFieldError(msg string) *ValidationError {
-	return &ValidationError{NonField: []string{msg}}
-}
+func NonFieldError(msg string) *ValidationError { return core.NonFieldError(msg) }
 
 // writeError 依錯誤種類寫出回應；未知的錯誤記錄後回 500。
-// core 回傳的 *core.ValidationError 與 core.ErrNotFound 和本套件的錯誤相同處理，
+// core.ErrNotFound 和本套件的 ErrNotFound 相同處理（ValidationError 是同一個型別），
 // 資源可以直接回傳 core 的錯誤。
 func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	ve, isValidation := errors.AsType[*ValidationError](err)
 	me, isMessages := errors.AsType[*MessagesError](err)
-	cve, isCoreValidation := errors.AsType[*core.ValidationError](err)
 	switch {
 	case isValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
-	case isCoreValidation:
-		render.ValidationErrors(w, a.NonFieldErrorsKey, cve.Fields, cve.NonField)
 	case isMessages:
 		render.JSON(w, http.StatusBadRequest, me.Messages)
 	case errors.Is(err, ErrNotFound), errors.Is(err, core.ErrNotFound):

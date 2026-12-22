@@ -63,3 +63,10 @@ func FieldError(field, msg string) *ValidationError {
 	e.AddField(field, msg)
 	return e
 }
+
+// NonFieldError 回傳只有一個不屬於特定欄位的錯誤的 ValidationError。
+func NonFieldError(msg string) *ValidationError {
+	e := &ValidationError{}
+	e.AddNonField(msg)
+	return e
+}
