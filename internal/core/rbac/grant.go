@@ -23,7 +23,7 @@ func (s *Service) CanManageAssignment(ctx context.Context, actor identity.User, 
 		return false, nil
 	}
 	if rd.HasPermission(MemberOrganization) || rd.HasPermission(MemberTeam) {
-		if manage, err := s.setting(ctx, "MANAGE_ORGANIZATION_AUTH"); err != nil || !manage {
+		if manage, err := s.setting(ctx, manageOrganizationAuth); err != nil || !manage {
 			return false, err
 		}
 	}

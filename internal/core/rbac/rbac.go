@@ -29,11 +29,24 @@ type Service struct {
 	q        *db.Queries
 	settings *settings.Store
 	// pinned 是 PinSettings 讀好的設定；nil 時每次從 settings 讀取。
-	pinned map[string]bool
+	pinned *[numPolicySettings]bool
 }
 
-// policySettings 是權限計算讀取的執行期設定。
-var policySettings = []string{"ORG_ADMINS_CAN_SEE_ALL_USERS", "MANAGE_ORGANIZATION_AUTH"}
+// policySetting 是權限計算讀取的執行期設定。setting 只接受這個型別，PinSettings 讀取全部，
+// 新增的設定不會漏讀（#50）：加在 numPolicySettings 之前，並在 policySettingKeys 填上 key。
+type policySetting int
+
+const (
+	orgAdminsCanSeeAllUsers policySetting = iota
+	manageOrganizationAuth
+	numPolicySettings
+)
+
+// policySettingKeys 是各設定在 settings 中的 key；TestPolicySettingKeys 確認都有填寫且是 bool 的設定。
+var policySettingKeys = [numPolicySettings]string{
+	orgAdminsCanSeeAllUsers: "ORG_ADMINS_CAN_SEE_ALL_USERS",
+	manageOrganizationAuth:  "MANAGE_ORGANIZATION_AUTH",
+}
 
 // New 建立 Service。conn 可以是連線池或交易；settings 提供 ORG_ADMINS_CAN_SEE_ALL_USERS
 // 與 MANAGE_ORGANIZATION_AUTH。
@@ -44,16 +57,16 @@ func New(conn store.Conn, s *settings.Store) *Service {
 // PinSettings 回傳先讀好權限計算所需設定的 Service，之後不再讀取設定，給 WithTx 使用。
 // 只給單一請求使用，不要保存：之後修改的設定不會反映在回傳的 Service 中。
 func (s *Service) PinSettings(ctx context.Context) (*Service, error) {
-	pinned := map[string]bool{}
-	for _, key := range policySettings {
+	var pinned [numPolicySettings]bool
+	for i, key := range policySettingKeys {
 		v, err := s.settings.Bool(ctx, key)
 		if err != nil {
 			return nil, err
 		}
-		pinned[key] = v
+		pinned[i] = v
 	}
 	c := *s
-	c.pinned = pinned
+	c.pinned = &pinned
 	return &c, nil
 }
 
@@ -73,17 +86,11 @@ func (s *Service) WithTx(tx pgx.Tx) *Service {
 }
 
 // setting 回傳權限計算所需的設定。
-func (s *Service) setting(ctx context.Context, key string) (bool, error) {
+func (s *Service) setting(ctx context.Context, key policySetting) (bool, error) {
 	if s.pinned != nil {
-		v, ok := s.pinned[key]
-		if !ok {
-			// 程式錯誤（新增讀取的設定沒有加進 policySettings）；回傳錯誤讓 API 回 500，
-			// 不在請求中 panic。TestPinnedSettingsCoverAllReads 檢查所有讀設定的方法。
-			return false, fmt.Errorf("rbac: setting %s is not in policySettings", key)
-		}
-		return v, nil
+		return s.pinned[key], nil
 	}
-	return s.settings.Bool(ctx, key)
+	return s.settings.Bool(ctx, policySettingKeys[key])
 }
 
 // inTx 在交易中執行 fn；fn 回傳錯誤時 rollback。s 已經在交易中（WithTx）時直接使用它，不另外建立
