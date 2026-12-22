@@ -94,9 +94,7 @@ func init() {
 		Fields: []query.Field{
 			{Name: "id", Column: "{t}.id", Type: query.Int},
 			roleDefinitionField(),
-			{Name: "team", Column: "{t}.team_id", Type: query.Ref, Relation: &query.Relation{
-				Schema: identity.TeamSchema, From: "teams {r}", Where: "{r}.id = {t}.team_id",
-			}},
+			identity.TeamRef("team", "team_id"),
 			contentTypeField(),
 			{Name: "object_id", Column: "{t}.object_id", Type: query.Int},
 			{Name: "created", Column: "{t}.created", Type: query.Time},

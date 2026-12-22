@@ -430,13 +430,21 @@ func TestOrganizationsAndTeams(t *testing.T) {
 		t.Errorf("teams = %v, want %v", got, want)
 	}
 
-	q, err := query.Parse(identity.OrganizationSchema, url.Values{"teams__name": {"dev"}})
+	// 經過關聯只能用組織的摘要欄位；組織不能以團隊篩選（ADR 0037）。
+	q, err := query.Parse(identity.TeamSchema, url.Values{"organization__name": {org.Name}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	orgs, err := s.ListOrganizations(ctx, q, -1, 0)
-	if err != nil || len(orgs) != 1 || orgs[0].ID != org.ID {
-		t.Errorf("organizations with team dev = %+v, %v", orgs, err)
+	if teams, err := s.ListTeams(ctx, q, -1, 0); err != nil || len(teams) != 1 || teams[0].Name != "dev" {
+		t.Errorf("teams of %s = %+v, %v", org.Name, teams, err)
+	}
+	for schema, key := range map[*query.Schema]string{
+		identity.OrganizationSchema: "teams__name",
+		identity.TeamSchema:         "organization__max_hosts",
+	} {
+		if _, err := query.Parse(schema, url.Values{key: {"1"}}); err == nil {
+			t.Errorf("%s: no error", key)
+		}
 	}
 
 	// 刪除組織時一併刪除團隊。

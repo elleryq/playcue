@@ -34,6 +34,45 @@ func UserRef(name, column string) query.Field {
 	}
 }
 
+// organizationRefSchema 與 teamRefSchema 是經過關聯篩選組織、團隊時可以使用的欄位：只有 summary_fields
+// 中的欄位，不再有關聯，避免以條件猜出看不到的物件的其他欄位或與它關聯的物件（ADR 0037）。
+var (
+	organizationRefSchema = &query.Schema{
+		Model: "Organization", Type: "organization", Table: "organizations {t}",
+		Fields: []query.Field{
+			{Name: "id", Column: "{t}.id", Type: query.Int},
+			{Name: "name", Column: "{t}.name", Type: query.String},
+			{Name: "description", Column: "{t}.description", Type: query.String},
+		},
+	}
+	teamRefSchema = &query.Schema{
+		Model: "Team", Type: "team", Table: "teams {t}",
+		Fields: []query.Field{
+			{Name: "id", Column: "{t}.id", Type: query.Int},
+			{Name: "name", Column: "{t}.name", Type: query.String},
+			{Name: "description", Column: "{t}.description", Type: query.String},
+		},
+	}
+)
+
+// OrganizationRef 回傳指向組織的關聯欄位，column 是外鍵欄位。經過它只能以 id、name、description 篩選與排序
+// （ADR 0037）；以 EXISTS 指向組織的關聯都要使用它。
+func OrganizationRef(name, column string) query.Field {
+	return query.Field{
+		Name: name, Column: "{t}." + column, Type: query.Ref,
+		Relation: &query.Relation{Schema: organizationRefSchema, From: "organizations {r}", Where: "{r}.id = {t}." + column},
+	}
+}
+
+// TeamRef 回傳指向團隊的關聯欄位，column 是外鍵欄位。經過它只能以 id、name、description 篩選與排序
+// （ADR 0037）；以 EXISTS 指向團隊的關聯都要使用它。
+func TeamRef(name, column string) query.Field {
+	return query.Field{
+		Name: name, Column: "{t}." + column, Type: query.Ref,
+		Relation: &query.Relation{Schema: teamRefSchema, From: "teams {r}", Where: "{r}.id = {t}." + column},
+	}
+}
+
 func init() {
 	*UserSchema = query.Schema{
 		Model: "User", Type: "user", Table: "users {t}",
@@ -67,9 +106,6 @@ func init() {
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
 			UserRef("created_by", "created_by_id"),
 			UserRef("modified_by", "modified_by_id"),
-			{Name: "teams", Relation: &query.Relation{
-				Schema: TeamSchema, From: "teams {r}", Where: "{r}.organization_id = {t}.id",
-			}},
 		},
 		Search: []string{"name", "description"},
 		Order:  []string{"name"},
@@ -81,9 +117,7 @@ func init() {
 			{Name: "id", Column: "{t}.id", Type: query.Int},
 			{Name: "name", Column: "{t}.name", Type: query.String},
 			{Name: "description", Column: "{t}.description", Type: query.String},
-			{Name: "organization", Column: "{t}.organization_id", Type: query.Ref, Relation: &query.Relation{
-				Schema: OrganizationSchema, From: "organizations {r}", Where: "{r}.id = {t}.organization_id",
-			}},
+			OrganizationRef("organization", "organization_id"),
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
 			UserRef("created_by", "created_by_id"),
