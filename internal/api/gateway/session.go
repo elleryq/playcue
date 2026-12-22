@@ -4,7 +4,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"time"
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
 	"github.com/elleryq/playcue/internal/api/render"
@@ -55,7 +54,8 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		w.Header().Del("Set-Cookie")
 		http.SetCookie(w, s.Sessions.Cookie(sess))
 	}
-	secs := int64(math.Round(time.Until(sess.Expires).Seconds()))
+	// 剩餘時間以資料庫的時間計算，與過期、延長的判斷相同（#43）。
+	secs := int64(math.Round(sess.Remaining.Seconds()))
 	render.JSON(w, http.StatusOK, sessionJSON{ExpiresInSeconds: max(secs, 0)})
 }
 
