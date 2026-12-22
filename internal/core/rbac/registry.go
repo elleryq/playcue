@@ -201,7 +201,7 @@ func ManagedRoles() []ManagedRole {
 	for _, perms := range AllowedPermissions(TypeOrganization) {
 		orgAdmin = append(orgAdmin, perms...)
 	}
-	sortPerms(orgAdmin)
+	slices.Sort(orgAdmin)
 	teamAdmin := AllowedPermissions(TypeTeam)[TypeTeam]
 	return []ManagedRole{
 		{PlatformAuditor, "Has view permissions to all objects", "", sorted(auditor)},
@@ -223,8 +223,6 @@ func ManagedRoles() []ManagedRole {
 
 func sorted(s []string) []string {
 	s = slices.Clone(s)
-	sortPerms(s)
+	slices.Sort(s)
 	return s
 }
-
-func sortPerms(s []string) { slices.Sort(s) }
