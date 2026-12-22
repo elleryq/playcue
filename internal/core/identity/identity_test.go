@@ -438,12 +438,16 @@ func TestOrganizationsAndTeams(t *testing.T) {
 	if teams, err := s.ListTeams(ctx, q, -1, 0); err != nil || len(teams) != 1 || teams[0].Name != "dev" {
 		t.Errorf("teams of %s = %+v, %v", org.Name, teams, err)
 	}
-	for schema, key := range map[*query.Schema]string{
-		identity.OrganizationSchema: "teams__name",
-		identity.TeamSchema:         "organization__max_hosts",
+	for _, c := range []struct {
+		schema *query.Schema
+		key    string
+	}{
+		{identity.OrganizationSchema, "teams__name"},
+		{identity.TeamSchema, "organization__max_hosts"},
+		{identity.TeamSchema, "organization__created_by__username"},
 	} {
-		if _, err := query.Parse(schema, url.Values{key: {"1"}}); err == nil {
-			t.Errorf("%s: no error", key)
+		if _, err := query.Parse(c.schema, url.Values{c.key: {"1"}}); err == nil {
+			t.Errorf("%s: no error", c.key)
 		}
 	}
 

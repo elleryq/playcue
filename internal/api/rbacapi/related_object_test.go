@@ -36,8 +36,20 @@ func TestRelatedObjectFilterFields(t *testing.T) {
 	e.Team("hidden", e.OrgA)
 	e.Assign(rbac.TeamMember, e.Outsider, &ta.ID)
 	e.do(e.Outsider, http.MethodGet, v2+"organizations/"+id(e.OrgA.ID)+"/", nil, http.StatusNotFound)
+	// 看得到組織，但看不到它的團隊。
+	viewer := e.User("viewer", false)
+	if _, err := e.RBAC.AssignUser(t.Context(), nil, e.role("Viewer"), viewer.ID, &e.OrgA.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.do(viewer, http.MethodGet, v2+"organizations/"+id(e.OrgA.ID)+"/", nil, http.StatusOK)
+	e.do(viewer, http.MethodGet, v2+"teams/"+id(ta.ID)+"/", nil, http.StatusNotFound)
+	body(t, e.Do(&viewer, http.MethodGet, gateway+"organizations/?teams__name=hidden", nil),
+		http.StatusBadRequest, `{"detail":"Organization has no field named 'teams'"}`)
+
+	rd := id(e.role("Viewer"))
 	for _, prefix := range []string{v2, gateway} {
 		for _, path := range []string{
+			"role_definitions/" + rd + "/team_assignments/?team__organization__name=B",
 			"teams/?organization__teams__name__startswith=h",
 			"teams/?organization__max_hosts=0",
 			"teams/?order_by=organization__created",

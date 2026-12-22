@@ -16,6 +16,8 @@
 
 前兩種是一對一的關聯，問題出在摘要沒有的欄位，以及從那裡再往下走到的關聯。第三種是一對多的關聯：看不到的團隊本身就不該出現，只開放摘要中的欄位也擋不住。
 
+[ADR 0022](0022-list-query-and-resource-endpoints.md) 決定跨關聯的條件沿用 DAB 的語意，並以 `teams__name=x` 為例。[ADR 0031](0031-role-access-and-gateway-members.md) 與 0036 已經在個別的地方限制只能用輸出（摘要）中的欄位。
+
 DAB 與 AWX 沒有這個限制。`awx.awx` 24.6.1 與 `ansible.platform` 的模組沒有使用這些跨關聯篩選，只用 `organization=<id>` 這類外鍵本身。
 
 ## 考慮過的選項
@@ -43,5 +45,7 @@ DAB 與 AWX 沒有這個限制。`awx.awx` 24.6.1 與 `ansible.platform` 的模�
 - 與 AWX、DAB 不同：
   - `role_team_assignments/?team__organization=<id>` 回 400。需要時可以先在 `teams/` 以 `organization` 查出團隊的 id，再以 `team__in` 篩選。
   - `organizations/?teams__name=` 回 400。需要時可以先在 `teams/` 以 `name` 查出 `organization`。
-- 0036 與這份 ADR 合起來的規則是：經過關聯只能使用摘要中的欄位，而且只走一層。之後新增資源（inventory、project 等）的關聯時，依同樣的規則宣告關聯資源的 Schema。
+- 0036 與這份 ADR 合起來的規則是：關聯的對象有可見範圍時，經過關聯只能使用摘要中的欄位，而且只走一層。之後新增資源（inventory、project 等）的關聯時，依同樣的規則宣告關聯資源的 Schema。
+- 關聯的對象是所有已驗證的使用者都看得到的資源時不受這個規則限制，例如角色指派的 `role_definition`（role definition 列表沒有可見範圍）與 `content_type`（由 registry 組成）。所以 `role_definition__created`、`role_definition__created_by__username` 等仍可以使用，與 DAB 相同；經過它們走到有可見範圍的資源時，仍使用 `UserRef` 等。
+- 這部分改變了 ADR 0022：跨關聯的條件仍沿用 DAB 的語意，但關聯資源可以使用的欄位與關聯依上面的規則限制，0022 的例子 `teams__name=x` 現在回 400。
 - 之後若需要保留一對多的篩選，再評估選項 B。

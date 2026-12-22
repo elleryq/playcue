@@ -2,7 +2,8 @@ package identity
 
 import "github.com/elleryq/playcue/internal/query"
 
-// 互相關聯的 Schema 先宣告，在 init 中填入內容，避免初始化循環。
+// 列表的 Schema 先宣告，在 init 中填入內容。它們之間的關聯都經過 UserRef 等，目前沒有互相引用；之後有互相
+// 引用的關聯時，以這個寫法避免初始化循環。
 var (
 	// UserSchema 是使用者可以篩選、排序與搜尋的欄位。password 不可篩選。
 	UserSchema = new(query.Schema)
@@ -35,7 +36,8 @@ func UserRef(name, column string) query.Field {
 }
 
 // organizationRefSchema 與 teamRefSchema 是經過關聯篩選組織、團隊時可以使用的欄位：只有 summary_fields
-// 中的欄位，不再有關聯，避免以條件猜出看不到的物件的其他欄位或與它關聯的物件（ADR 0037）。
+// 中的欄位，不再有關聯，避免以條件猜出看不到的物件的其他欄位或與它關聯的物件（ADR 0037）。欄位與 controller
+// API 的摘要相同（團隊的 orgSummary、角色指派的 rbacapi.objectSummary），修改時要一起改。
 var (
 	organizationRefSchema = &query.Schema{
 		Model: "Organization", Type: "organization", Table: "organizations {t}",
