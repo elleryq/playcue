@@ -21,6 +21,12 @@ UPDATE sessions SET expires = now() + make_interval(secs => @age_seconds::bigint
 WHERE key_hash = @key_hash AND expires > now()
 RETURNING expires;
 
+-- name: ShortenSession :one
+-- 把到期時間縮短到不超過閒置逾時（逾時被調短時），不會延長；已經過期的 session 不處理。
+UPDATE sessions SET expires = LEAST(expires, now() + make_interval(secs => @age_seconds::bigint))
+WHERE key_hash = @key_hash AND expires > now()
+RETURNING expires, EXTRACT(EPOCH FROM expires - now())::float8 AS remaining_seconds;
+
 -- name: LockSession :one
 -- 在交易中鎖住還沒有過期的 session 直到交易結束：擋住登出與刪除，但不擋延長（見 auth.Recheck）。
 SELECT 1 FROM sessions WHERE key_hash = @key_hash AND expires > now() FOR KEY SHARE;

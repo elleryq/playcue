@@ -141,6 +141,30 @@ func (q *Queries) LockSession(ctx context.Context, keyHash []byte) (int32, error
 	return column_1, err
 }
 
+const shortenSession = `-- name: ShortenSession :one
+UPDATE sessions SET expires = LEAST(expires, now() + make_interval(secs => $1::bigint))
+WHERE key_hash = $2 AND expires > now()
+RETURNING expires, EXTRACT(EPOCH FROM expires - now())::float8 AS remaining_seconds
+`
+
+type ShortenSessionParams struct {
+	AgeSeconds int64
+	KeyHash    []byte
+}
+
+type ShortenSessionRow struct {
+	Expires          time.Time
+	RemainingSeconds float64
+}
+
+// 把到期時間縮短到不超過閒置逾時（逾時被調短時），不會延長；已經過期的 session 不處理。
+func (q *Queries) ShortenSession(ctx context.Context, arg ShortenSessionParams) (ShortenSessionRow, error) {
+	row := q.db.QueryRow(ctx, shortenSession, arg.AgeSeconds, arg.KeyHash)
+	var i ShortenSessionRow
+	err := row.Scan(&i.Expires, &i.RemainingSeconds)
+	return i, err
+}
+
 const touchSession = `-- name: TouchSession :one
 UPDATE sessions SET expires = now() + make_interval(secs => $1::bigint)
 WHERE key_hash = $2 AND expires > now()

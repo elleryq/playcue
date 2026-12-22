@@ -45,8 +45,9 @@ type Session struct {
 	// Refreshed 表示這次延長了到期時間，回應要重送 cookie。
 	Refreshed bool
 
-	stale   bool // lookup 判斷需要延長或縮短，由 refresh 處理
-	overAge bool // 到期時間超過閒置逾時（逾時被調短）
+	stale       bool // lookup 判斷需要延長或縮短，由 refresh 處理
+	overAge     bool // 到期時間超過閒置逾時（逾時被調短）
+	shortenOnly bool // refresh 只縮短、不延長（SessionAuth.NoRefresh）
 }
 
 // String 實作 fmt.Stringer，不含 token。
@@ -196,7 +197,7 @@ func (s *Sessions) lookup(ctx context.Context, token string, age time.Duration) 
 		return 0, nil, err
 	}
 	return row.UserID, &Session{
-		Token: token, Expires: row.Expires, Remaining: time.Duration(row.RemainingSeconds * float64(time.Second)), Age: age,
+		Token: token, Expires: row.Expires, Remaining: secondsToDuration(row.RemainingSeconds), Age: age,
 		stale: row.Idle || row.OverAge, overAge: row.OverAge,
 	}, nil
 }
@@ -205,6 +206,17 @@ func (s *Sessions) lookup(ctx context.Context, token string, age time.Duration) 
 // 或閒置逾時被調短而超過逾時。session 在這之間過期或被刪除時回傳 errNoSession。
 func (s *Sessions) refresh(ctx context.Context, sess *Session) error {
 	if !sess.stale {
+		return nil
+	}
+	if sess.shortenOnly {
+		row, err := s.q.ShortenSession(ctx, db.ShortenSessionParams{KeyHash: keyHash(sess.Token), AgeSeconds: int64(sess.Age / time.Second)})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNoSession
+		}
+		if err != nil {
+			return err
+		}
+		sess.Expires, sess.Remaining, sess.Refreshed, sess.stale, sess.overAge = row.Expires, secondsToDuration(row.RemainingSeconds), true, false, false
 		return nil
 	}
 	expires, err := s.q.TouchSession(ctx, db.TouchSessionParams{KeyHash: keyHash(sess.Token), AgeSeconds: int64(sess.Age / time.Second)})
@@ -217,6 +229,12 @@ func (s *Sessions) refresh(ctx context.Context, sess *Session) error {
 	// TouchSession 以 now() + 逾時寫入，剩餘時間就是逾時。
 	sess.Expires, sess.Remaining, sess.Refreshed, sess.stale, sess.overAge = expires, sess.Age, true, false, false
 	return nil
+}
+
+// secondsToDuration 把資料庫算出的秒數轉成 time.Duration，超過能表示的範圍時以上限為準
+// （例如手動改成很久以後的 expires）。
+func secondsToDuration(secs float64) time.Duration {
+	return time.Duration(min(secs, float64(maxAgeSeconds)) * float64(time.Second))
 }
 
 // Extend 延長 session 的到期時間（不論剩餘時間），例如 gateway API 的 POST session/。
@@ -367,7 +385,7 @@ func (a *SessionAuth) Authenticate(r *http.Request) (*Identity, error) {
 		return nil, ErrCSRF
 	}
 	if a.NoRefresh != nil && a.NoRefresh(r) {
-		sess.stale = sess.overAge
+		sess.stale, sess.shortenOnly = sess.overAge, true
 	}
 	err = a.Sessions.refresh(ctx, sess)
 	if errors.Is(err, errNoSession) {

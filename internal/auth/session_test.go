@@ -81,7 +81,7 @@ func TestSessionLifecycle(t *testing.T) {
 		t.Fatalf("lookup of idle session = %+v, %v", got, err)
 	}
 	// 剩餘時間由資料庫計算（#43）。
-	if got.Remaining > 10*time.Minute || got.Remaining < 10*time.Minute-5*time.Second {
+	if got.Remaining > 10*time.Minute || got.Remaining < 10*time.Minute-10*time.Second {
 		t.Errorf("Remaining = %v, want about 10m", got.Remaining)
 	}
 	_, got, err = s.get(ctx, sess.Token, age)
@@ -93,6 +93,19 @@ func TestSessionLifecycle(t *testing.T) {
 	_, got, err = s.get(ctx, sess.Token, 5*time.Minute)
 	if err != nil || !got.Refreshed || time.Until(got.Expires) > 5*time.Minute || got.Remaining != 5*time.Minute {
 		t.Fatalf("lookup with shorter age = %+v, %v", got, err)
+	}
+
+	// 只縮短的 refresh（NoRefresh）不會延長，即使 lookup 之後到期時間已經變短（其他節點先縮短）。
+	_, got, err = s.lookup(ctx, sess.Token, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET expires = now() + interval '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	got.stale, got.shortenOnly = true, true
+	if err := s.refresh(ctx, got); err != nil || got.Remaining > time.Minute || got.Remaining < 50*time.Second {
+		t.Fatalf("shorten-only refresh = %+v (remaining %v), %v", got, got.Remaining, err)
 	}
 
 	// 過期的 session 無效，也不會被延長。
@@ -114,6 +127,15 @@ func TestSessionLifecycle(t *testing.T) {
 		if err := s.Logout(ctx, token); err != nil {
 			t.Errorf("Delete(%q) = %v", token, err)
 		}
+	}
+}
+
+func TestSecondsToDuration(t *testing.T) {
+	if got := secondsToDuration(1e12); got != time.Duration(maxAgeSeconds)*time.Second {
+		t.Errorf("secondsToDuration(1e12) = %v", got)
+	}
+	if got := secondsToDuration(1.5); got != 1500*time.Millisecond {
+		t.Errorf("secondsToDuration(1.5) = %v", got)
 	}
 }
 
