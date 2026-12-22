@@ -68,19 +68,12 @@ var TokenSchema = &query.Schema{
 		{Name: "last_used", Column: "{t}.last_used", Type: query.Time},
 		{Name: "created", Column: "{t}.created", Type: query.Time},
 		{Name: "modified", Column: "{t}.modified", Type: query.Time},
-		tokenUser("user", "user_id"),
-		tokenUser("created_by", "created_by_id"),
-		tokenUser("modified_by", "modified_by_id"),
+		identity.UserRef("user", "user_id"),
+		identity.UserRef("created_by", "created_by_id"),
+		identity.UserRef("modified_by", "modified_by_id"),
 	},
 	Search: []string{"description"},
 	Order:  []string{"id"},
-}
-
-func tokenUser(name, column string) query.Field {
-	return query.Field{
-		Name: name, Column: "{t}." + column, Type: query.Ref,
-		Relation: &query.Relation{Schema: identity.UserSchema, From: "users {r}", Where: "{r}.id = {t}." + column},
-	}
 }
 
 // ParseScope 檢查並正規化 scope：以空白分開的 read、write，不能重複或是空的。

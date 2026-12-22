@@ -12,11 +12,24 @@ var (
 	TeamSchema = new(query.Schema)
 )
 
-// byUser 回傳 created_by、modified_by 這類指向使用者的欄位。
-func byUser(name, column string) query.Field {
+// userRefSchema 是經過關聯篩選使用者時可以使用的欄位：只有 summary_fields 中本來就有的欄位，避免以條件
+// 猜出看不到的使用者的 email 等欄位（ADR 0036）。不再有關聯。
+var userRefSchema = &query.Schema{
+	Model: "User", Type: "user", Table: "users {t}",
+	Fields: []query.Field{
+		{Name: "id", Column: "{t}.id", Type: query.Int},
+		{Name: "username", Column: "{t}.username", Type: query.String},
+		{Name: "first_name", Column: "{t}.first_name", Type: query.String},
+		{Name: "last_name", Column: "{t}.last_name", Type: query.String},
+	},
+}
+
+// UserRef 回傳指向使用者的關聯欄位（created_by、角色指派的 user 等），column 是外鍵欄位。經過它只能以
+// id、username、first_name、last_name 篩選與排序（ADR 0036）；所有指向使用者的關聯都要使用它。
+func UserRef(name, column string) query.Field {
 	return query.Field{
 		Name: name, Column: "{t}." + column, Type: query.Ref,
-		Relation: &query.Relation{Schema: UserSchema, From: "users {r}", Where: "{r}.id = {t}." + column},
+		Relation: &query.Relation{Schema: userRefSchema, From: "users {r}", Where: "{r}.id = {t}." + column},
 	}
 }
 
@@ -34,8 +47,8 @@ func init() {
 			{Name: "last_login", Column: "{t}.last_login", Type: query.Time},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
-			byUser("created_by", "created_by_id"),
-			byUser("modified_by", "modified_by_id"),
+			UserRef("created_by", "created_by_id"),
+			UserRef("modified_by", "modified_by_id"),
 		},
 		// AWX UserList 的 search_fields。
 		Search: []string{"username", "first_name", "last_name", "email"},
@@ -51,8 +64,8 @@ func init() {
 			{Name: "max_hosts", Column: "{t}.max_hosts", Type: query.Int},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
-			byUser("created_by", "created_by_id"),
-			byUser("modified_by", "modified_by_id"),
+			UserRef("created_by", "created_by_id"),
+			UserRef("modified_by", "modified_by_id"),
 			{Name: "teams", Relation: &query.Relation{
 				Schema: TeamSchema, From: "teams {r}", Where: "{r}.organization_id = {t}.id",
 			}},
@@ -72,8 +85,8 @@ func init() {
 			}},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
-			byUser("created_by", "created_by_id"),
-			byUser("modified_by", "modified_by_id"),
+			UserRef("created_by", "created_by_id"),
+			UserRef("modified_by", "modified_by_id"),
 		},
 		Search: []string{"name", "description"},
 		// AWX Team 的 Meta.ordering。
