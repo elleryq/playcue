@@ -123,6 +123,8 @@ runner-compat:
 # collection 的版本固定在 requirements.yml；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
 collection-compat:
   stage: test
+  tags:
+    - docker
   services:
     - *postgres
   variables:
