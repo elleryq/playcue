@@ -17,13 +17,6 @@ var (
 	TeamAssignmentSchema = new(query.Schema)
 )
 
-func byUser(name, column string) query.Field {
-	return query.Field{
-		Name: name, Column: "{t}." + column, Type: query.Ref,
-		Relation: &query.Relation{Schema: identity.UserSchema, From: "users {r}", Where: "{r}.id = {t}." + column},
-	}
-}
-
 func roleDefinitionField() query.Field {
 	return query.Field{
 		Name: "role_definition", Column: "{t}.role_definition_id", Type: query.Ref,
@@ -74,8 +67,8 @@ func init() {
 			contentTypeField(),
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
-			byUser("created_by", "created_by_id"),
-			byUser("modified_by", "modified_by_id"),
+			identity.UserRef("created_by", "created_by_id"),
+			identity.UserRef("modified_by", "modified_by_id"),
 		},
 		Search: []string{"name", "description"},
 		// DAB RoleDefinition 的 Meta.ordering。
@@ -87,13 +80,11 @@ func init() {
 		Fields: []query.Field{
 			{Name: "id", Column: "{t}.id", Type: query.Int},
 			roleDefinitionField(),
-			{Name: "user", Column: "{t}.user_id", Type: query.Ref, Relation: &query.Relation{
-				Schema: identity.UserSchema, From: "users {r}", Where: "{r}.id = {t}.user_id",
-			}},
+			identity.UserRef("user", "user_id"),
 			contentTypeField(),
 			{Name: "object_id", Column: "{t}.object_id", Type: query.Int},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
-			byUser("created_by", "created_by_id"),
+			identity.UserRef("created_by", "created_by_id"),
 		},
 		Order: []string{"id"},
 	}
@@ -109,7 +100,7 @@ func init() {
 			contentTypeField(),
 			{Name: "object_id", Column: "{t}.object_id", Type: query.Int},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
-			byUser("created_by", "created_by_id"),
+			identity.UserRef("created_by", "created_by_id"),
 		},
 		Order: []string{"id"},
 	}
