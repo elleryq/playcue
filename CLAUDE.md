@@ -115,7 +115,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
     - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。
-    - 回傳 `*ValidationError`（或 `*core.ValidationError`）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，`endpoint.WriteActorGone`：帶 `WWW-Authenticate`，detail 依驗證方式與下一個請求相同）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
+    - 回傳 `*ValidationError`（與 `core.ValidationError` 是同一個型別）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，`endpoint.WriteActorGone`：帶 `WWW-Authenticate`，detail 依驗證方式與下一個請求相同）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`、AWX 的 OPTIONS metadata）、`GatewayAPI`（每頁 50、`non_field_errors`、DRF 的 `SimpleMetadata`：`actions` 只有有權限的 POST／PUT，欄位依 `Fields` 的順序）。
     - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息），`*BadRequestError` 為 400 的 `{"detail": ...}`（DRF 的 `ParseError`），`*MessagesError` 為 400 的訊息陣列（DRF 以字串建立的 `ValidationError`）。
     - OPTIONS 的 `POST`／`PUT` 在兩種格式都依 `CanCreate`／`CanUpdate` 決定是否列出（DRF 的 `SimpleMetadata` 與 AWX 的 `determine_actions`）。

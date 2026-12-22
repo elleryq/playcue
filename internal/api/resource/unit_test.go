@@ -364,3 +364,17 @@ func TestWriteUnknownActor(t *testing.T) {
 		})
 	}
 }
+
+// Error() 的欄位依名稱排序，有多個欄位錯誤時順序固定（#32）。
+func TestValidationErrorOrder(t *testing.T) {
+	const want = "validation failed: a: x; b: y; m: z1; m: z2; z: w; general"
+	for range 20 {
+		e := &ValidationError{Fields: map[string][]string{"z": {"w"}, "m": {"z1", "z2"}, "a": {"x"}, "b": {"y"}}, NonField: []string{"general"}}
+		if got := e.Error(); got != want {
+			t.Fatalf("Error() = %q, want %q", got, want)
+		}
+	}
+	if got := NonFieldError("n").Error(); got != "validation failed: n" {
+		t.Errorf("NonFieldError = %q", got)
+	}
+}
