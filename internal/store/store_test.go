@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -61,6 +62,26 @@ func TestOpenSetsApplicationName(t *testing.T) {
 	}
 	if name != applicationName {
 		t.Errorf("application_name = %q, want %q", name, applicationName)
+	}
+}
+
+// timestamptz 不論主機的時區都讀成 UTC（#75）：pgx 預設的 time.Local 即使
+// 時區是 UTC 也是另一個 *time.Location，所以這裡比較指標。
+func TestOpenScansTimestamptzAsUTC(t *testing.T) {
+	pool := openTestDB(t)
+	var ts time.Time
+	var tss []time.Time
+	var nullable *time.Time
+	err := pool.QueryRow(t.Context(),
+		"SELECT '2026-12-13 14:29:15.162875+08'::timestamptz, ARRAY[now()], now()").Scan(&ts, &tss, &nullable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ts.Location() != time.UTC || tss[0].Location() != time.UTC || nullable.Location() != time.UTC {
+		t.Errorf("locations = %v, %v, %v, want UTC", ts.Location(), tss[0].Location(), nullable.Location())
+	}
+	if got, want := ts.Format(time.RFC3339Nano), "2026-12-13T06:29:15.162875Z"; got != want {
+		t.Errorf("ts = %s, want %s", got, want)
 	}
 }
 

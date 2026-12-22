@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,6 +21,9 @@ var ErrNoDatabaseURL = errors.New("database URL is not set")
 //
 // 連線字串可以是 URL（postgres://...）或 key=value 格式，並可用 pgxpool 的
 // 參數調整連線池，例如 pool_max_conns。回傳的錯誤不會包含密碼。
+//
+// timestamptz 一律讀成 UTC 的 time.Time（不依主機的時區），API 輸出的時間
+// 因此與 AWX 相同，以 Z 結尾（#75）。
 func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if url == "" {
 		return nil, ErrNoDatabaseURL
@@ -29,6 +35,10 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if _, ok := cfg.ConnConfig.RuntimeParams["application_name"]; !ok {
 		cfg.ConnConfig.RuntimeParams["application_name"] = applicationName
 	}
+	cfg.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+		scanUTC(conn.TypeMap())
+		return nil
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create connection pool: %w", err)
@@ -38,4 +48,13 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
 	return pool, nil
+}
+
+// scanUTC 讓 timestamptz 讀成 UTC 的 time.Time。pgx 預設使用 time.Local。
+func scanUTC(m *pgtype.Map) {
+	m.RegisterType(&pgtype.Type{
+		Name:  "timestamptz",
+		OID:   pgtype.TimestamptzOID,
+		Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC},
+	})
 }
