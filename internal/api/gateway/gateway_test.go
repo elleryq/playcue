@@ -12,11 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/elleryq/playcue/internal/api/apitest"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/store"
 )
 
 // 共用的測試環境（apitest）。
@@ -733,12 +732,11 @@ func TestUserCreateRechecksSuperuserUnderLock(t *testing.T) {
 func TestUserUpdateDoesNotNeedPoolInTx(t *testing.T) {
 	e := newEnv(t)
 	ctx := t.Context()
-	cfg, err := pgxpool.ParseConfig(e.URL)
-	if err != nil {
-		t.Fatal(err)
+	sep := "?"
+	if strings.Contains(e.URL, "?") {
+		sep = "&"
 	}
-	cfg.MaxConns = 2
-	small, err := pgxpool.NewWithConfig(ctx, cfg)
+	small, err := store.Open(ctx, e.URL+sep+"pool_max_conns=2")
 	if err != nil {
 		t.Fatal(err)
 	}

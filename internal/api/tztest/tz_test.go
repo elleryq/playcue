@@ -6,6 +6,8 @@ package tztest
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -51,20 +53,33 @@ func TestTimesAreUTC(t *testing.T) {
 	e := apitest.New(t)
 	team := e.Team("t", e.OrgA)
 	e.Assign(rbac.TeamMember, e.MemberA, &team.ID)
+	// 以 session 登入，讓 last_login 不是 null。
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/login/",
+		strings.NewReader(url.Values{"username": {e.Super.Username}, "password": {apitest.Password}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	login := httptest.NewRecorder()
+	e.H.ServeHTTP(login, req)
+	if login.Code != http.StatusFound {
+		t.Fatalf("login = %d %s", login.Code, login.Body)
+	}
 
 	for _, c := range []struct {
-		prefix string
-		paths  []string
+		prefix  string
+		gateway bool
+		paths   []string
 	}{
-		{"/api/v2/", []string{"users/", "organizations/", "teams/", "tokens/", "activity_stream/",
+		{"/api/v2/", false, []string{"users/", "organizations/", "teams/", "tokens/", "activity_stream/",
 			"role_definitions/", "role_user_assignments/", "me/"}},
-		{"/api/gateway/v1/", []string{"users/", "organizations/", "teams/", "tokens/", "activitystream/",
+		{"/api/gateway/v1/", true, []string{"users/", "organizations/", "teams/", "tokens/", "activitystream/",
 			"role_definitions/", "role_user_assignments/", "me/"}},
 	} {
 		t.Run(strings.Trim(c.prefix, "/"), func(t *testing.T) {
 			rec := e.Do(&e.Super, http.MethodPost, c.prefix+"tokens/", map[string]any{"scope": "read"})
 			created := apitest.Want(t, rec, http.StatusCreated)
 			got := timestamps(created)
+			// 以 token 送一次請求，讓 last_used 不是 null。
+			apitest.Want(t, e.Do(nil, http.MethodGet, c.prefix+"me/", nil,
+				"Authorization: Bearer "+created["token"].(string)), http.StatusOK)
 			for _, p := range c.paths {
 				rec := e.Do(&e.Super, http.MethodGet, c.prefix+p, nil)
 				var body any
@@ -76,6 +91,16 @@ func TestTimesAreUTC(t *testing.T) {
 					t.Errorf("GET %s: no timestamps", p)
 				}
 				got = append(got, ts...)
+			}
+			// 可以為 null 的時間要有值，才確實檢查到（controller 的 token 沒有 last_used，同 AWX）。
+			nullable := map[string]string{"users/?username=super": `"last_login":"`}
+			if c.gateway {
+				nullable["tokens/"] = `"last_used":"`
+			}
+			for p, field := range nullable {
+				if rec := e.Do(&e.Super, http.MethodGet, c.prefix+p, nil); !strings.Contains(rec.Body.String(), field) {
+					t.Errorf("GET %s: %s is null or missing: %s", p, field, rec.Body)
+				}
 			}
 			for _, ts := range got {
 				if !strings.HasSuffix(ts, "Z") {
