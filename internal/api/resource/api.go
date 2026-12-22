@@ -106,11 +106,7 @@ type ValidationError = core.ValidationError
 func FieldError(field, msg string) *ValidationError { return core.FieldError(field, msg) }
 
 // NonFieldError 回傳一個不屬於特定欄位的 ValidationError。
-func NonFieldError(msg string) *ValidationError {
-	e := &ValidationError{}
-	e.AddNonField(msg)
-	return e
-}
+func NonFieldError(msg string) *ValidationError { return core.NonFieldError(msg) }
 
 // writeError 依錯誤種類寫出回應；未知的錯誤記錄後回 500。
 // core.ErrNotFound 和本套件的 ErrNotFound 相同處理（ValidationError 是同一個型別），
