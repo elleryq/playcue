@@ -431,6 +431,17 @@ func TestSession(t *testing.T) {
 	if s := m["expires_in_seconds"].(float64); s < 1700 || rec.Header().Get("Set-Cookie") == "" {
 		t.Errorf("POST session = %v, Set-Cookie = %q", m, rec.Header().Get("Set-Cookie"))
 	}
+	// 逾時被調短而到期時間超過新的逾時：GET 也縮短，回報的剩餘時間不大於逾時（#43）。
+	e.Setting("SESSION_COOKIE_AGE", 600)
+	rec = e.Do(nil, http.MethodGet, v1+"session/", nil, cookie)
+	m = want(t, rec, http.StatusOK)
+	if s := m["expires_in_seconds"].(float64); s > 600 || s < 590 {
+		t.Errorf("GET session after shortening = %v", m)
+	}
+	var left float64
+	if err := e.Pool.QueryRow(ctx, "SELECT EXTRACT(EPOCH FROM max(expires) - now()) FROM sessions").Scan(&left); err != nil || left > 600 {
+		t.Errorf("stored remaining = %v, %v", left, err)
+	}
 	// 其他驗證方式沒有 session。
 	want(t, e.Do(&e.MemberA, http.MethodGet, v1+"session/", nil), http.StatusNotFound)
 

@@ -80,6 +80,10 @@ func TestSessionLifecycle(t *testing.T) {
 	if err != nil || !got.stale || got.Refreshed || time.Until(got.Expires) > 10*time.Minute {
 		t.Fatalf("lookup of idle session = %+v, %v", got, err)
 	}
+	// 剩餘時間由資料庫計算（#43）。
+	if got.Remaining > 10*time.Minute || got.Remaining < 10*time.Minute-5*time.Second {
+		t.Errorf("Remaining = %v, want about 10m", got.Remaining)
+	}
 	_, got, err = s.get(ctx, sess.Token, age)
 	if err != nil || !got.Refreshed || time.Until(got.Expires) <= age-time.Minute {
 		t.Fatalf("lookup after idle = %+v, %v", got, err)
@@ -87,7 +91,7 @@ func TestSessionLifecycle(t *testing.T) {
 
 	// 逾時被調短時，到期時間跟著縮短。
 	_, got, err = s.get(ctx, sess.Token, 5*time.Minute)
-	if err != nil || !got.Refreshed || time.Until(got.Expires) > 5*time.Minute {
+	if err != nil || !got.Refreshed || time.Until(got.Expires) > 5*time.Minute || got.Remaining != 5*time.Minute {
 		t.Fatalf("lookup with shorter age = %+v, %v", got, err)
 	}
 

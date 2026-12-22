@@ -39,11 +39,14 @@ var tokenEncoding = base64.RawURLEncoding
 type Session struct {
 	Token   string // cookie 的值；資料庫只存它的 SHA-256
 	Expires time.Time
-	Age     time.Duration // 閒置逾時（SESSION_COOKIE_AGE）
+	// Remaining 是讀取或延長當下的剩餘時間，以資料庫的時間計算（各節點的時鐘可能與資料庫不同）。
+	Remaining time.Duration
+	Age       time.Duration // 閒置逾時（SESSION_COOKIE_AGE）
 	// Refreshed 表示這次延長了到期時間，回應要重送 cookie。
 	Refreshed bool
 
-	stale bool // lookup 判斷需要延長，由 refresh 處理
+	stale   bool // lookup 判斷需要延長或縮短，由 refresh 處理
+	overAge bool // 到期時間超過閒置逾時（逾時被調短）
 }
 
 // String 實作 fmt.Stringer，不含 token。
@@ -170,7 +173,7 @@ func (s *Sessions) create(ctx context.Context, userID int64, age time.Duration) 
 	if err != nil {
 		return nil, err
 	}
-	return &Session{Token: token, Expires: expires, Age: age, Refreshed: true}, nil
+	return &Session{Token: token, Expires: expires, Remaining: age, Age: age, Refreshed: true}, nil
 }
 
 // errNoSession 表示 token 不是有效的 session（不存在、已過期或格式不正確）。
@@ -192,7 +195,10 @@ func (s *Sessions) lookup(ctx context.Context, token string, age time.Duration) 
 	if err != nil {
 		return 0, nil, err
 	}
-	return row.UserID, &Session{Token: token, Expires: row.Expires, Age: age, stale: row.Stale}, nil
+	return row.UserID, &Session{
+		Token: token, Expires: row.Expires, Remaining: time.Duration(row.RemainingSeconds * float64(time.Second)), Age: age,
+		stale: row.Idle || row.OverAge, overAge: row.OverAge,
+	}, nil
 }
 
 // refresh 在 lookup 判斷需要時延長到期時間：剩餘時間少於閒置逾時減 refreshMargin，
@@ -208,7 +214,8 @@ func (s *Sessions) refresh(ctx context.Context, sess *Session) error {
 	if err != nil {
 		return err
 	}
-	sess.Expires, sess.Refreshed, sess.stale = expires, true, false
+	// TouchSession 以 now() + 逾時寫入，剩餘時間就是逾時。
+	sess.Expires, sess.Remaining, sess.Refreshed, sess.stale, sess.overAge = expires, sess.Age, true, false, false
 	return nil
 }
 
@@ -326,6 +333,7 @@ type SessionAuth struct {
 	CSRF     *http.CrossOriginProtection
 	// NoRefresh 回傳 true 的請求不延長 session，例如查詢剩餘時間的 GET session/
 	// （客戶端定期輪詢，若延長就永遠不會閒置逾時，ADR 0026）。nil 表示一律延長。
+	// 逾時被調短而到期時間超過新的逾時時仍然縮短，回報的剩餘時間不會大於逾時。
 	NoRefresh func(*http.Request) bool
 }
 
@@ -359,7 +367,7 @@ func (a *SessionAuth) Authenticate(r *http.Request) (*Identity, error) {
 		return nil, ErrCSRF
 	}
 	if a.NoRefresh != nil && a.NoRefresh(r) {
-		sess.stale = false
+		sess.stale = sess.overAge
 	}
 	err = a.Sessions.refresh(ctx, sess)
 	if errors.Is(err, errNoSession) {
