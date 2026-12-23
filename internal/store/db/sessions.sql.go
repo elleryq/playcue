@@ -32,11 +32,15 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (t
 }
 
 const deleteExpiredSessions = `-- name: DeleteExpiredSessions :execrows
-DELETE FROM sessions WHERE expires <= now()
+DELETE FROM sessions WHERE key_hash IN (
+    SELECT s.key_hash FROM sessions s WHERE s.expires <= now()
+    ORDER BY s.expires LIMIT $1 FOR UPDATE SKIP LOCKED
+)
 `
 
-func (q *Queries) DeleteExpiredSessions(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteExpiredSessions)
+// 刪除一批過期的 session（由舊到新）；略過其他交易鎖住的（例如正在登出），留到下一輪。
+func (q *Queries) DeleteExpiredSessions(ctx context.Context, batch int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredSessions, batch)
 	if err != nil {
 		return 0, err
 	}

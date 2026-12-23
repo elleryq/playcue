@@ -72,7 +72,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
-  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色定期刪除過期的 session 與 token，以及超過保留天數的稽核紀錄。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
+  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色定期刪除過期的 session 與 token，以及超過保留天數的稽核紀錄（都分批刪除，以 advisory lock 讓同一時間只有一個副本執行）。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。

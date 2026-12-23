@@ -261,9 +261,11 @@ func tokenError(err error) error {
 	return err
 }
 
-// DeleteExpired 刪除已過期的 token，回傳刪除的數量。
+// DeleteExpired 分批刪除已過期的 token，回傳刪除的數量。其他副本正在清理時停止，由它繼續。
 func (t *Tokens) DeleteExpired(ctx context.Context) (int64, error) {
-	return t.q.DeleteExpiredTokens(ctx)
+	return deleteExpired(ctx, t.conn, tokenCleanupLockID, func(q *db.Queries, batch int32) (int64, error) {
+		return q.DeleteExpiredTokens(ctx, batch)
+	})
 }
 
 // RunCleanup 每隔 interval 刪除過期的 token，直到 ctx 取消（由 worker 角色執行，ADR 0008）。

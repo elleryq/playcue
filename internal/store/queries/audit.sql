@@ -13,10 +13,6 @@ SELECT @operation, @node, u.id, u.username, u.first_name, u.last_name,
 FROM (SELECT sqlc.narg(actor_id)::bigint AS id) a LEFT JOIN users u ON u.id = a.id
 WHERE a.id IS NULL OR u.id IS NOT NULL;
 
--- name: TryLockActivityCleanup :one
--- 同一時間只有一個副本清理；鎖在交易結束時放開。
-SELECT pg_try_advisory_xact_lock(@key::bigint);
-
 -- name: DeleteOldActivity :execrows
 -- 刪除一批超過保留天數的紀錄，由舊到新。
 DELETE FROM activity_stream WHERE id IN (

@@ -48,5 +48,9 @@ SELECT id FROM users WHERE id = @id FOR SHARE;
 SELECT scope FROM tokens WHERE id = @id AND expires > now() FOR SHARE;
 
 -- name: DeleteExpiredTokens :execrows
--- 略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token 的交易互相等待；留到下一輪。
-DELETE FROM tokens WHERE id IN (SELECT t.id FROM tokens t WHERE t.expires <= now() FOR UPDATE SKIP LOCKED);
+-- 刪除一批過期的 token（由舊到新）。略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token
+-- 的交易互相等待；留到下一輪。
+DELETE FROM tokens WHERE id IN (
+    SELECT t.id FROM tokens t WHERE t.expires <= now()
+    ORDER BY t.expires LIMIT @batch FOR UPDATE SKIP LOCKED
+);
