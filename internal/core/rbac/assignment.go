@@ -287,10 +287,11 @@ func validateTeamRole(rd *RoleDefinition) error {
 	return ve.Err()
 }
 
-// insertAssignment 建立指派。物件以 FOR KEY SHARE 鎖住，避免同時被刪除而留下指派；
+// insertAssignment 建立指派。subjectColumn／subjectID 是被指派的對象（user_id 或 team_id），
+// createdBy 是執行操作的使用者。物件以 FOR KEY SHARE 鎖住，避免同時被刪除而留下指派；
 // 物件不存在時不插入。相同的指派已經存在時回傳既有的指派，created 為 false；在讀取之前又被同時撤銷時重新插入。
-func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColumn, columns string,
-	rd RoleDefinition, actorID int64, obj *Object, createdBy *int64, errs map[string]func() *core.ValidationError,
+func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, subjectColumn, columns string,
+	rd RoleDefinition, subjectID int64, obj *Object, createdBy *int64, errs map[string]func() *core.ValidationError,
 ) (a T, created bool, err error) {
 	var zero T
 	var contentType *string
@@ -302,10 +303,10 @@ func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColu
 		exists = "EXISTS (SELECT 1 FROM " + types[obj.Type].table + " WHERE id = $4 FOR KEY SHARE)"
 	}
 	cols := expand(columns, table)
-	insert := "INSERT INTO " + table + " (role_definition_id, " + actorColumn + ", content_type, object_id, created_by_id) " +
+	insert := "INSERT INTO " + table + " (role_definition_id, " + subjectColumn + ", content_type, object_id, created_by_id) " +
 		"SELECT $1::bigint, $2::bigint, $3::text, $4::bigint, $5::bigint WHERE " + exists +
 		" ON CONFLICT DO NOTHING RETURNING " + cols
-	existing := "SELECT " + cols + " FROM " + table + " WHERE role_definition_id = $1 AND " + actorColumn + " = $2 " +
+	existing := "SELECT " + cols + " FROM " + table + " WHERE role_definition_id = $1 AND " + subjectColumn + " = $2 " +
 		"AND content_type IS NOT DISTINCT FROM $3::text AND object_id IS NOT DISTINCT FROM $4::bigint"
 	// 讀取角色之後被刪除。
 	errs[table+"_role_definition_id_fkey"] = func() *core.ValidationError {
@@ -319,7 +320,7 @@ func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColu
 		return pgx.CollectRows(rows, pgx.RowToStructByName[T])
 	}
 	for range 2 {
-		items, err := query(insert, rd.ID, actorID, contentType, objectID, createdBy)
+		items, err := query(insert, rd.ID, subjectID, contentType, objectID, createdBy)
 		if err != nil {
 			return zero, false, constraintError(err, errs)
 		}
@@ -327,7 +328,7 @@ func insertAssignment[T any](ctx context.Context, conn db.DBTX, table, actorColu
 			return items[0], true, nil
 		}
 		// 沒有插入：已經有相同的指派，或物件不存在。
-		items, err = query(existing, rd.ID, actorID, contentType, objectID)
+		items, err = query(existing, rd.ID, subjectID, contentType, objectID)
 		if err != nil {
 			return zero, false, err
 		}
