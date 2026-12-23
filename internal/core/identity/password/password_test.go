@@ -225,3 +225,31 @@ func TestHashDecodes(t *testing.T) {
 		})
 	}
 }
+
+// Placeholder 產生的字串以目前的參數解析成功，不對應任何密碼，也不需要重新雜湊。
+func TestPlaceholder(t *testing.T) {
+	h := New(fast, 0)
+	a, b := h.Placeholder(), h.Placeholder()
+	if a == b {
+		t.Error("Placeholder returned the same string twice")
+	}
+	p, _, _, err := decode(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != fast {
+		t.Errorf("params = %+v, want %+v", p, fast)
+	}
+	if ok, err := h.Verify(t.Context(), "", a); err != nil || ok {
+		t.Errorf("Verify = %v, %v; want false, nil", ok, err)
+	}
+	if h.NeedsRehash(a) {
+		t.Error("NeedsRehash = true")
+	}
+	// 不取得名額：名額全部被佔住時也能產生。
+	if err := h.sem.Acquire(t.Context(), h.capacity); err != nil {
+		t.Fatal(err)
+	}
+	defer h.sem.Release(h.capacity)
+	_ = h.Placeholder()
+}

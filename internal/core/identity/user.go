@@ -276,11 +276,7 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 	}
 	if err != nil || row.Password == nil {
 		// 消耗與驗證密碼相同的時間。
-		dummy, derr := s.dummy()
-		if derr != nil {
-			return User{}, 0, derr
-		}
-		if _, verr := s.hasher.Verify(ctx, pw, dummy); verr != nil {
+		if _, verr := s.hasher.Verify(ctx, pw, s.dummy); verr != nil {
 			return User{}, 0, verr
 		}
 		return User{}, 0, ErrInvalidCredentials
