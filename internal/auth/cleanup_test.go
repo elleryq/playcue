@@ -64,8 +64,25 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 				t.Errorf("rows after locked cleanup = %d, want %d", got, expired+1)
 			}
 
-			if n, err := c.remove(ctx); err != nil || n != expired {
-				t.Errorf("DeleteExpired = %d, %v; want %d", n, err, expired)
+			// 其他交易鎖住的過期資料略過，其餘全部刪除；放開後下一輪刪除。
+			tx, err = pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, "SELECT 1 FROM "+c.table+" WHERE expires <= now() ORDER BY expires LIMIT 1 FOR UPDATE"); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.remove(ctx); err != nil || n != expired-1 {
+				t.Errorf("DeleteExpired with a locked row = %d, %v; want %d", n, err, expired-1)
+			}
+			if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := count(); got != 2 {
+				t.Errorf("rows after cleanup = %d, want 2 (the locked and the valid one)", got)
+			}
+			if n, err := c.remove(ctx); err != nil || n != 1 {
+				t.Errorf("DeleteExpired after unlock = %d, %v; want 1", n, err)
 			}
 			if got := count(); got != 1 {
 				t.Errorf("rows after cleanup = %d, want 1 (the valid one)", got)

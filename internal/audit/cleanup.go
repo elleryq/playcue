@@ -69,7 +69,7 @@ func (c *Cleaner) Clean(ctx context.Context) (int64, error) {
 func (c *Cleaner) batch(ctx context.Context, days int64) (n int64, err error) {
 	err = pgx.BeginFunc(ctx, c.Conn, func(tx pgx.Tx) error {
 		q := db.New(tx)
-		ok, err := q.TryLockActivityCleanup(ctx, cleanupLockID)
+		ok, err := q.TryAdvisoryXactLock(ctx, cleanupLockID)
 		if err != nil || !ok {
 			return err
 		}

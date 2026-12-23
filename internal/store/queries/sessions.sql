@@ -49,7 +49,3 @@ DELETE FROM sessions WHERE key_hash IN (
     SELECT s.key_hash FROM sessions s WHERE s.expires <= now()
     ORDER BY s.expires LIMIT @batch FOR UPDATE SKIP LOCKED
 );
-
--- name: TryLockCleanup :one
--- 同一時間只有一個副本清理過期的 session 或 token；鎖在交易結束時放開。
-SELECT pg_try_advisory_xact_lock(@key::bigint);

@@ -86,15 +86,3 @@ func (q *Queries) RecordActivity(ctx context.Context, arg RecordActivityParams) 
 	}
 	return result.RowsAffected(), nil
 }
-
-const tryLockActivityCleanup = `-- name: TryLockActivityCleanup :one
-SELECT pg_try_advisory_xact_lock($1::bigint)
-`
-
-// 同一時間只有一個副本清理；鎖在交易結束時放開。
-func (q *Queries) TryLockActivityCleanup(ctx context.Context, key int64) (bool, error) {
-	row := q.db.QueryRow(ctx, tryLockActivityCleanup, key)
-	var pg_try_advisory_xact_lock bool
-	err := row.Scan(&pg_try_advisory_xact_lock)
-	return pg_try_advisory_xact_lock, err
-}

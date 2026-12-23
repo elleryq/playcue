@@ -302,14 +302,16 @@ const (
 )
 
 // deleteExpired 以多個交易分批刪除（每批 cleanupBatch 筆，remove 回傳刪除的數量），直到不足一批。
-// 每個交易先以 advisory lock 確認沒有其他副本正在清理，有的話停止（#34）。
+// 每個交易先以 advisory lock 確認沒有其他副本正在清理，有的話停止（#34）。被其他交易鎖住的資料列
+// 略過，留到下一輪。conn 是 pgx.Tx 時每批是 savepoint，所有批次與鎖都到外層交易結束才放開，
+// 分批沒有效果；定期清理以連線池呼叫。中途失敗時回傳已經刪除（commit）的數量與錯誤。
 func deleteExpired(ctx context.Context, conn store.Conn, lockID int64, remove func(q *db.Queries, batch int32) (int64, error)) (int64, error) {
 	var total int64
 	for {
 		var n int64
 		err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 			q := db.New(tx)
-			ok, err := q.TryLockCleanup(ctx, lockID)
+			ok, err := q.TryAdvisoryXactLock(ctx, lockID)
 			if err != nil || !ok {
 				return err
 			}
@@ -332,10 +334,11 @@ func runCleanup(ctx context.Context, interval time.Duration, logger *slog.Logger
 	defer t.Stop()
 	for {
 		n, err := remove(ctx)
-		switch {
-		case err != nil && ctx.Err() == nil:
+		if err != nil && ctx.Err() == nil {
 			logger.WarnContext(ctx, "delete expired "+what, "error", err)
-		case n > 0:
+		}
+		// 分批刪除：失敗之前的批次已經 commit，也要記錄。
+		if n > 0 {
 			logger.DebugContext(ctx, "deleted expired "+what, "count", n)
 		}
 		select {
