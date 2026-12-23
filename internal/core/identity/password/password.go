@@ -116,6 +116,18 @@ func (h *Hasher) Hash(ctx context.Context, password string) (string, error) {
 	return encode(h.params, salt, key), nil
 }
 
+// Placeholder 回傳以目前的參數、隨機的 salt 與雜湊值組成的 PHC 字串，不對應任何密碼。
+// 沒有可驗證的密碼時，以它做一次 Verify 來消耗與驗證密碼相同的時間（ADR 0023）。
+// 不做 argon2id 計算、不取得 semaphore，所以可以在建立時同步產生。
+func (h *Hasher) Placeholder() string {
+	salt := make([]byte, h.params.SaltLen)
+	key := make([]byte, h.params.KeyLen)
+	// crypto/rand.Read 不會回傳錯誤（失敗時讓程式結束）。
+	_, _ = rand.Read(salt)
+	_, _ = rand.Read(key)
+	return encode(h.params, salt, key)
+}
+
 // Verify 回傳密碼是否符合雜湊字串。字串格式不正確時回傳 ErrMalformed。
 func (h *Hasher) Verify(ctx context.Context, password, encoded string) (bool, error) {
 	p, salt, key, err := decode(encoded)

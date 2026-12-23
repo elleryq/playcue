@@ -35,23 +35,23 @@ type Service struct {
 	hasher *password.Hasher
 	logger *slog.Logger
 
-	// dummy 是沒有可驗證的密碼時用來消耗相同時間的雜湊（ADR 0023）。
-	dummy func() (string, error)
+	// dummy 是沒有可驗證的密碼時用來消耗相同時間的雜湊（ADR 0023）。在 New 中產生，
+	// 不需要計算，第一次驗證時只做一次可以取消的 Verify（#29）。
+	dummy string
 	// malformed 記錄已經記過 log 的格式錯誤雜湊（user id → 雜湊），同一筆只記一次。
 	// WithTx 的複本共用同一份。
 	malformed *sync.Map
 }
 
-// New 建立 Service。conn 可以是連線池或交易；logger 為 nil 時不輸出。
+// New 建立 Service。conn 可以是連線池或交易；hasher 不可為 nil；logger 為 nil 時不輸出。
 func New(conn store.Conn, hasher *password.Hasher, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Service{conn: conn, q: db.New(conn), hasher: hasher, logger: logger, malformed: &sync.Map{}}
-	s.dummy = sync.OnceValues(func() (string, error) {
-		return hasher.Hash(context.Background(), "playcue-dummy-password")
-	})
-	return s
+	return &Service{
+		conn: conn, q: db.New(conn), hasher: hasher, logger: logger,
+		dummy: hasher.Placeholder(), malformed: &sync.Map{},
+	}
 }
 
 // WithTx 回傳在交易 tx 中執行的 Service，共用同一個 Hasher。
