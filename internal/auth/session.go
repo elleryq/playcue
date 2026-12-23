@@ -280,15 +280,50 @@ func (s *Sessions) DeleteOtherUser(ctx context.Context, userID int64, keep *Sess
 	return s.q.DeleteOtherUserSessions(ctx, db.DeleteOtherUserSessionsParams{UserID: userID, KeyHash: keyHash(keep.Token)})
 }
 
-// DeleteExpired 刪除已過期的 session，回傳刪除的數量。
+// DeleteExpired 分批刪除已過期的 session，回傳刪除的數量。其他副本正在清理時停止，由它繼續。
 func (s *Sessions) DeleteExpired(ctx context.Context) (int64, error) {
-	return s.q.DeleteExpiredSessions(ctx)
+	return deleteExpired(ctx, s.conn, sessionCleanupLockID, func(q *db.Queries, batch int32) (int64, error) {
+		return q.DeleteExpiredSessions(ctx, batch)
+	})
 }
 
 // RunCleanup 每隔 interval 刪除過期的 session，直到 ctx 取消（由 worker 角色執行，ADR 0008）。
 // 失敗只記錄，下一輪再試。
 func (s *Sessions) RunCleanup(ctx context.Context, interval time.Duration, logger *slog.Logger) {
 	runCleanup(ctx, interval, logger, "sessions", s.DeleteExpired)
+}
+
+const (
+	// 清理過期的 session、token 時取得的 advisory lock，不可與 store 的 migration、audit 的清理相同。
+	sessionCleanupLockID int64 = 0x706c61797365 // "playse"
+	tokenCleanupLockID   int64 = 0x706c6179746b // "playtk"
+	// cleanupBatch 是每個交易刪除的筆數，避免一次刪除大量資料而長時間持有鎖、產生大量 WAL。
+	cleanupBatch = 1000
+)
+
+// deleteExpired 以多個交易分批刪除（每批 cleanupBatch 筆，remove 回傳刪除的數量），直到不足一批。
+// 每個交易先以 advisory lock 確認沒有其他副本正在清理，有的話停止（#34）。
+func deleteExpired(ctx context.Context, conn store.Conn, lockID int64, remove func(q *db.Queries, batch int32) (int64, error)) (int64, error) {
+	var total int64
+	for {
+		var n int64
+		err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			q := db.New(tx)
+			ok, err := q.TryLockCleanup(ctx, lockID)
+			if err != nil || !ok {
+				return err
+			}
+			n, err = remove(q, cleanupBatch)
+			return err
+		})
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < cleanupBatch {
+			return total, nil
+		}
+	}
 }
 
 // runCleanup 每隔 interval 呼叫 remove（回傳刪除的數量），直到 ctx 取消；what 是 log 中的名稱。

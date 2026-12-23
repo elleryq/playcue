@@ -44,4 +44,12 @@ DELETE FROM sessions WHERE user_id = @user_id;
 DELETE FROM sessions WHERE user_id = @user_id AND key_hash <> @key_hash;
 
 -- name: DeleteExpiredSessions :execrows
-DELETE FROM sessions WHERE expires <= now();
+-- 刪除一批過期的 session（由舊到新）；略過其他交易鎖住的（例如正在登出），留到下一輪。
+DELETE FROM sessions WHERE key_hash IN (
+    SELECT s.key_hash FROM sessions s WHERE s.expires <= now()
+    ORDER BY s.expires LIMIT @batch FOR UPDATE SKIP LOCKED
+);
+
+-- name: TryLockCleanup :one
+-- 同一時間只有一個副本清理過期的 session 或 token；鎖在交易結束時放開。
+SELECT pg_try_advisory_xact_lock(@key::bigint);

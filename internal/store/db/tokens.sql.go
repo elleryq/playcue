@@ -68,12 +68,16 @@ func (q *Queries) CreateToken(ctx context.Context, arg CreateTokenParams) (Creat
 }
 
 const deleteExpiredTokens = `-- name: DeleteExpiredTokens :execrows
-DELETE FROM tokens WHERE id IN (SELECT t.id FROM tokens t WHERE t.expires <= now() FOR UPDATE SKIP LOCKED)
+DELETE FROM tokens WHERE id IN (
+    SELECT t.id FROM tokens t WHERE t.expires <= now()
+    ORDER BY t.expires LIMIT $1 FOR UPDATE SKIP LOCKED
+)
 `
 
-// 略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token 的交易互相等待；留到下一輪。
-func (q *Queries) DeleteExpiredTokens(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteExpiredTokens)
+// 刪除一批過期的 token（由舊到新）。略過其他交易鎖住的 token，不與同時刪除同一個使用者多個 token
+// 的交易互相等待；留到下一輪。
+func (q *Queries) DeleteExpiredTokens(ctx context.Context, batch int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredTokens, batch)
 	if err != nil {
 		return 0, err
 	}
