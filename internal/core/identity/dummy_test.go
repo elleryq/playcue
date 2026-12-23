@@ -22,7 +22,7 @@ func TestAuthenticateFirstDummyIsCancellable(t *testing.T) {
 	blocker := make(chan struct{})
 	go func() {
 		defer close(blocker)
-		_, _ = h.Hash(context.Background(), "x")
+		_, _ = h.Hash(t.Context(), "x")
 	}()
 	// 等到名額被佔住：此時短逾時的計算會因為等不到名額而失敗。
 	for {

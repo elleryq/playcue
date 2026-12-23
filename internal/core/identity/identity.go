@@ -43,7 +43,7 @@ type Service struct {
 	malformed *sync.Map
 }
 
-// New 建立 Service。conn 可以是連線池或交易；logger 為 nil 時不輸出。
+// New 建立 Service。conn 可以是連線池或交易；hasher 不可為 nil；logger 為 nil 時不輸出。
 func New(conn store.Conn, hasher *password.Hasher, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
