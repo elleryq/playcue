@@ -35,12 +35,12 @@ func TestAuthenticateFirstDummyIsCancellable(t *testing.T) {
 	<-blocker
 }
 
-// 存下的雜湊格式錯誤時，也以防時間差的雜湊做一次計算（#85）：名額被佔住時要等到 ctx 逾時，
-// 不會立即回傳 ErrInvalidCredentials。
+// 存下的雜湊格式錯誤時，也以防時間差的雜湊做一次計算（#85）：名額被佔住時要等名額空出來，
+// 不會立即回傳。只檢查先後順序，不依賴計算花費的絕對時間。
 func TestAuthenticateMalformedHashSpendsTime(t *testing.T) {
 	pool := newDB(t)
 	ctx := t.Context()
-	slow := password.Params{Memory: 32 * 1024, Time: 16, Threads: 1, SaltLen: 16, KeyLen: 32}
+	slow := password.Params{Memory: 16 * 1024, Time: 16, Threads: 1, SaltLen: 16, KeyLen: 32}
 	h := password.New(slow, 1)
 	s := identity.New(pool, h, nil)
 	if _, err := identity.New(pool, password.New(fast, 0), nil).CreateUser(ctx, nil, identity.User{Username: "broken"}, "pw"); err != nil {
@@ -49,14 +49,13 @@ func TestAuthenticateMalformedHashSpendsTime(t *testing.T) {
 	queryString(t, pool, "UPDATE users SET password = 'garbage' WHERE username = 'broken' RETURNING username")
 
 	blocker := occupy(t, h)
-	actx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer cancel()
-	if _, err := s.Authenticate(actx, "broken", "pw"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Authenticate err = %v, want DeadlineExceeded", err)
+	_, err := s.Authenticate(ctx, "broken", "pw")
+	select {
+	case <-blocker:
+	default:
+		t.Fatal("Authenticate returned before the blocking hash finished: no hash was computed")
 	}
-	<-blocker
-	// 名額空出來之後回傳 ErrInvalidCredentials。
-	if _, err := s.Authenticate(ctx, "broken", "pw"); !errors.Is(err, identity.ErrInvalidCredentials) {
+	if !errors.Is(err, identity.ErrInvalidCredentials) {
 		t.Fatalf("Authenticate err = %v, want ErrInvalidCredentials", err)
 	}
 }
@@ -70,7 +69,8 @@ func occupy(t *testing.T, h *password.Hasher) <-chan struct{} {
 		defer close(blocker)
 		_, _ = h.Hash(t.Context(), "x")
 	}()
-	// 短逾時的計算因為等不到名額而失敗時，名額已被佔住。
+	// 短逾時的計算因為等不到名額而失敗時，名額已被佔住。probe 比 blocker 先取得名額時，
+	// 要等它做完一次完整的計算才進到下一輪（結果正確，只是比較慢）。
 	for {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
 		_, err := h.Hash(ctx, "probe")
