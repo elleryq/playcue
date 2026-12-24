@@ -172,7 +172,8 @@ func TestRoleDefinitionErrors(t *testing.T) {
 		{valid(obj{"content_type": "shared.team"}), `{"__all__":["Creating custom roles for teams is disabled"]}`},
 		{valid(obj{"name": "Organization Admin"}), `{"name":["Role definition with this name already exists."]}`},
 		{valid(obj{"permissions": []string{"shared.change_organization"}}), `{"permissions":["Permissions for model organization needs to include view, got: change_organization"]}`},
-		// 欄位本身的驗證失敗時不執行跨欄位的驗證（同 DRF，#39）。
+		// 欄位的驗證失敗時不執行跨欄位的驗證（同 DRF，#39）。名稱空白由 roleDefinitionInput 擋下
+		// （修改前就是這樣，留作回歸測試）；名稱重複由 rbac 在欄位驗證中查詢。
 		{valid(obj{"name": "", "content_type": nil}), `{"name":["This field may not be blank."]}`},
 		{valid(obj{"name": "", "content_type": "shared.team"}), `{"name":["This field may not be blank."]}`},
 		{valid(obj{"name": "", "permissions": []string{"shared.change_organization"}}), `{"name":["This field may not be blank."]}`},

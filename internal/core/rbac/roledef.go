@@ -216,7 +216,8 @@ func validateRoleDefinition(rd *RoleDefinition, taken func(name string) (bool, e
 	checkText(ve, "name", rd.Name, true)
 	checkText(ve, "description", rd.Description, false)
 	if len(ve.Fields["name"]) == 0 {
-		// DRF 的 UniqueValidator 是欄位的驗證，在欄位本身合法時執行。
+		// DRF 的 UniqueValidator 是欄位的驗證，在欄位本身合法時執行。checkText 的錯誤只寫入
+		// Fields["name"]，以此判斷名稱是否合法。
 		dup, err := taken(rd.Name)
 		if err != nil {
 			return nil, err

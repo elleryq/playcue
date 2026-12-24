@@ -37,8 +37,8 @@ func TestValidateRoleDefinitionFieldErrorsFirst(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := validateRoleDefinition(&c.rd, c.taken)
-			var ve *core.ValidationError
-			if !errors.As(err, &ve) {
+			ve, ok := errors.AsType[*core.ValidationError](err)
+			if !ok {
 				t.Fatalf("err = %v, want ValidationError", err)
 			}
 			if !reflect.DeepEqual(ve.Fields, c.want) || len(ve.NonField) > 0 {
@@ -52,8 +52,16 @@ func TestValidateRoleDefinitionFieldErrorsFirst(t *testing.T) {
 	}
 	// 名稱本身不合法時不查詢是否重複。
 	called := false
-	_, _ = validateRoleDefinition(&RoleDefinition{Name: "a\x00"}, func(string) (bool, error) { called = true; return false, nil })
+	_, err := validateRoleDefinition(&RoleDefinition{Name: "a\x00"}, func(string) (bool, error) { called = true; return false, nil })
 	if called {
 		t.Error("taken called for an invalid name")
+	}
+	if ve, ok := errors.AsType[*core.ValidationError](err); !ok || !reflect.DeepEqual(ve.Fields, map[string][]string{"name": {"Null characters are not allowed."}}) {
+		t.Errorf("err = %v, want the null character error", err)
+	}
+	// 查詢失敗時原樣回傳錯誤。
+	errBoom := errors.New("boom")
+	if _, err := validateRoleDefinition(&RoleDefinition{Name: "x"}, func(string) (bool, error) { return false, errBoom }); !errors.Is(err, errBoom) {
+		t.Errorf("err = %v, want %v", err, errBoom)
 	}
 }
