@@ -70,3 +70,8 @@ DELETE FROM role_team_assignments
 WHERE team_id = @team_id AND role_definition_id = @role_definition_id
     AND content_type IS NOT DISTINCT FROM sqlc.narg(content_type)
     AND object_id IS NOT DISTINCT FROM sqlc.narg(object_id);
+
+-- name: RoleDefinitionNameTaken :one
+-- 名稱是否已被 id 以外的角色使用。DRF 的 UniqueValidator 在欄位驗證中檢查，名稱重複時不執行
+-- 跨欄位的驗證（#39）；寫入時仍以 constraint 檢查，同時進行的寫入以它為準。
+SELECT EXISTS (SELECT 1 FROM role_definitions WHERE name = @name AND id <> @id)::bool AS taken;
