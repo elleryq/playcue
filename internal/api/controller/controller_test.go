@@ -61,6 +61,26 @@ func TestRoot(t *testing.T) {
 	if u := m["results"].([]any)[0].(map[string]any)["url"]; u != "/api/controller/v2/users/"+id(e.MemberA.ID)+"/" {
 		t.Errorf("url = %v", u)
 	}
+
+	// 與 users/ 的列表相同：查詢參數有作用、不合法的參數回 400（#71）。
+	if m := want(t, e.Do(&e.MemberA, http.MethodGet, v2+"me/?username=memberA", nil), http.StatusOK); m["count"].(float64) != 1 {
+		t.Errorf("me?username=memberA = %v", m)
+	}
+	if m := want(t, e.Do(&e.MemberA, http.MethodGet, v2+"me/?username=adminA", nil), http.StatusOK); m["count"].(float64) != 0 {
+		t.Errorf("me?username=adminA = %v", m)
+	}
+	want(t, e.Do(&e.MemberA, http.MethodGet, v2+"me/?page=2", nil), http.StatusNotFound)
+	want(t, e.Do(&e.MemberA, http.MethodGet, v2+"me/?order_by=nope", nil), http.StatusBadRequest)
+	want(t, e.Do(&e.MemberA, http.MethodGet, v2+"me/?password=x", nil), http.StatusForbidden)
+	// OPTIONS：GET 的欄位資訊、types、search_fields、max_page_size，沒有 POST。
+	m = want(t, e.Do(&e.MemberA, http.MethodOptions, v2+"me/", nil), http.StatusOK)
+	actions, _ := m["actions"].(map[string]any)
+	if _, ok := actions["GET"].(map[string]any)["username"]; !ok || actions["POST"] != nil {
+		t.Errorf("me OPTIONS actions = %v", actions)
+	}
+	if !reflect.DeepEqual(m["types"], []any{"user"}) || m["search_fields"] == nil || m["max_page_size"] == nil {
+		t.Errorf("me OPTIONS = %v", m)
+	}
 }
 
 func TestOrganizations(t *testing.T) {

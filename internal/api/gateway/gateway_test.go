@@ -329,6 +329,15 @@ func TestUsers(t *testing.T) {
 		t.Errorf("me = %v", m)
 	}
 	want(t, e.Do(nil, http.MethodGet, v1+"me/", nil), http.StatusUnauthorized)
+	// 與 users/ 的列表相同：查詢參數有作用、不合法的參數回 400；OPTIONS 沒有 actions（#71）。
+	if m := want(t, e.Do(&e.Auditor, http.MethodGet, v1+"me/?username=memberA", nil), http.StatusOK); m["count"].(float64) != 0 {
+		t.Errorf("me?username=memberA = %v", m)
+	}
+	want(t, e.Do(&e.Auditor, http.MethodGet, v1+"me/?order_by=nope", nil), http.StatusBadRequest)
+	m = want(t, e.Do(&e.Auditor, http.MethodOptions, v1+"me/", nil), http.StatusOK)
+	if _, ok := m["actions"]; ok || m["name"] != "Me" {
+		t.Errorf("me OPTIONS = %v", m)
+	}
 }
 
 // TestUserFieldErrorOrder 對照 DRF 的 Serializer.to_internal_value：欄位依序驗證，欄位本身的錯誤

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/elleryq/playcue/internal/api/endpoint"
@@ -28,33 +29,15 @@ func (s *Server) registerRoot(mux *http.ServeMux, prefix string) {
 	})
 }
 
-// mePage 是 me/ 的回應：只有一頁，與 AWX 的分頁格式相同。
-type mePage struct {
-	Count    int     `json:"count"`
-	Next     *string `json:"next"`
-	Previous *string `json:"previous"`
-	Results  []any   `json:"results"`
-}
-
-// registerMe 掛上 me/：分頁的列表，只有目前的使用者（AWX 的 UserMeList）。
+// registerMe 掛上 me/：AWX 的 UserMeList（ListAPIView），範圍只有目前的使用者。篩選、排序、分頁
+// 與 OPTIONS 都與 users/ 的列表相同，只是沒有 POST（#71）。
 func (s *Server) registerMe(mux *http.ServeMux, prefix string, users *resource.Resource[user]) {
-	endpoint.Register(mux, prefix+"me/{$}", endpoint.Endpoint{
-		Name: "Me",
-		Handlers: map[string]http.HandlerFunc{http.MethodGet: func(w http.ResponseWriter, r *http.Request) {
-			ctx := r.Context()
-			q := query.New(users.Schema)
-			q.And(users.Schema.Eq("id", currentUser(ctx).ID))
-			items, err := users.List(ctx, q, 1, 0)
-			if err != nil {
-				render.ServerError(w, r, s.Logger, err)
-				return
-			}
-			c := &resource.Context{Request: r, Prefix: prefix}
-			results := make([]any, len(items))
-			for i, u := range items {
-				results[i] = users.Render(c, u)
-			}
-			render.JSON(w, http.StatusOK, mePage{Count: len(results), Results: results})
-		}},
+	me := *users
+	me.Visible = func(ctx context.Context) (query.Cond, error) {
+		return users.Schema.Eq("id", currentUser(ctx).ID), nil
+	}
+	resource.RegisterListView(mux, s.api, prefix, "me/{$}", &resource.ListView[user]{
+		Name: "Me", Schema: users.Schema,
+		Resource: func(*http.Request) (*resource.Resource[user], error) { return &me, nil },
 	})
 }
