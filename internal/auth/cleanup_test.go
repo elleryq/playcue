@@ -16,22 +16,35 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 		name   string
 		insert string
 		table  string
-		lockID int64
-		remove func(context.Context) (int64, error)
+		// lockOne 鎖住一筆過期的資料列；空字串表示以 expires 欄位選擇。
+		lockOne string
+		lockID  int64
+		remove  func(context.Context) (int64, error)
 	}{
 		{
 			"sessions",
 			`INSERT INTO sessions (key_hash, user_id, expires)
 			 SELECT sha256(i::text::bytea), $1::bigint, now() - make_interval(secs => i) FROM generate_series(1, $2::int) i
 			 UNION ALL SELECT 'valid', $1::bigint, now() + interval '1 hour'`,
-			"sessions", sessionCleanupLockID, NewSessions(pool, false).DeleteExpired,
+			"sessions", "", sessionCleanupLockID, NewSessions(pool, false).DeleteExpired,
 		},
 		{
 			"tokens",
 			`INSERT INTO tokens (token_hash, user_id, expires)
 			 SELECT sha256(i::text::bytea), $1::bigint, now() - make_interval(secs => i) FROM generate_series(1, $2::int) i
 			 UNION ALL SELECT 'valid', $1::bigint, now() + interval '1 hour'`,
-			"tokens", tokenCleanupLockID, NewTokens(pool, nil).DeleteExpired,
+			"tokens", "", tokenCleanupLockID, NewTokens(pool, nil).DeleteExpired,
+		},
+		{
+			// 最後一次失敗超過 15 分鐘、沒有鎖定（或鎖定也已超過 15 分鐘）的計數（ADR 0041）。
+			"auth_failures",
+			`INSERT INTO auth_failures (key_hash, failures, last_failure, locked_until)
+			 SELECT sha256(i::text::bytea), 1, now() - interval '16 minutes' - make_interval(secs => i),
+			        CASE WHEN i % 2 = 0 THEN now() - interval '16 minutes' END
+			 FROM generate_series(1, $2::int) i WHERE $1::bigint IS NOT NULL
+			 UNION ALL SELECT 'valid', 5, now() - interval '20 minutes', now() + interval '1 hour'`,
+			"auth_failures", "SELECT 1 FROM auth_failures WHERE key_hash <> 'valid' ORDER BY last_failure LIMIT 1 FOR UPDATE",
+			authFailureCleanupLockID, NewLimiter(pool, nil).DeleteExpired,
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -69,7 +82,12 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.Exec(ctx, "SELECT 1 FROM "+c.table+" WHERE expires <= now() ORDER BY expires LIMIT 1 FOR UPDATE"); err != nil {
+			lockOne := c.lockOne
+			if lockOne == "" {
+				lockOne = "SELECT 1 FROM " + c.table + " WHERE expires <= now() ORDER BY expires LIMIT 1 FOR UPDATE"
+			}
+			if _, err := tx.Exec(ctx, lockOne); err != nil {
+				_ = tx.Rollback(ctx)
 				t.Fatal(err)
 			}
 			if n, err := c.remove(ctx); err != nil || n != expired-1 {

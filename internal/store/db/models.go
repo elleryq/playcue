@@ -31,6 +31,13 @@ type ActivityStream struct {
 	Changes         json.RawMessage
 }
 
+type AuthFailure struct {
+	KeyHash     []byte
+	Failures    int32
+	LastFailure time.Time
+	LockedUntil *time.Time
+}
+
 type Organization struct {
 	ID           int64
 	Name         string

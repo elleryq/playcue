@@ -3,6 +3,7 @@ package endpoint
 import (
 	"context"
 	"net/http"
+	"strconv"
 
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/auth"
@@ -39,6 +40,9 @@ func writeAuthError(w http.ResponseWriter, r *http.Request, e *auth.Error) {
 		c := challengeFrom(r.Context())
 		w.Header().Set("WWW-Authenticate", c.Header)
 		detail += c.Hint
+	}
+	if e.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(e.RetryAfter, 10))
 	}
 	render.JSON(w, e.Status, render.Detail{Detail: detail})
 }

@@ -53,6 +53,8 @@ func (id *Identity) Allows(method string) bool {
 type Error struct {
 	Status int
 	Detail string
+	// RetryAfter 不是 0 時回應帶 Retry-After（秒），給 429 使用。
+	RetryAfter int64
 }
 
 func (e *Error) Error() string { return e.Detail }

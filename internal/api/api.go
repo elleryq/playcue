@@ -26,6 +26,8 @@ type Options struct {
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
 	Tokens   *auth.Tokens
+	// Limiter 限制以帳密驗證的失敗次數（ADR 0041）；nil 表示不限制。
+	Limiter *auth.Limiter
 	// DB 開啟需要交易的寫入（例如同時修改使用者與密碼）。
 	DB     identityapi.DB
 	Logger *slog.Logger
@@ -39,7 +41,7 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	csrf := &auth.CSRF{Settings: o.Settings, Logger: o.Logger}
 	chain := auth.Chain{
 		// 先看 Authorization header，再看 session cookie（ADR 0024）。
-		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger},
+		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger, Limiter: o.Limiter},
 		&auth.TokenAuth{Tokens: o.Tokens, Users: o.Users, Logger: o.Logger},
 		&auth.SessionAuth{
 			Sessions: o.Sessions, Users: o.Users, Settings: o.Settings, CSRF: csrf,
@@ -62,7 +64,7 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Settings: o.Settings, Logger: o.Logger,
 	}
 	g.Register(mux)
-	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, logger: o.Logger}
+	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, limiter: o.Limiter, logger: o.Logger}
 	for _, prefix := range loginPrefixes {
 		mux.HandleFunc(prefix+"login/{$}", l.login)
 		mux.HandleFunc(prefix+"logout/{$}", l.logout)

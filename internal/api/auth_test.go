@@ -55,7 +55,7 @@ func newAuthEnv(t *testing.T) *authEnv {
 		id := auth.FromContext(r.Context()).Identity
 		render.JSON(w, http.StatusOK, map[string]string{"username": id.User.Username, "method": string(id.Method)})
 	}
-	e.h = newHandler(Options{Version: "1", Node: "n", Settings: e.settings, Users: e.users, Sessions: e.sessions, Tokens: auth.NewTokens(pool, e.settings), Logger: logger},
+	e.h = newHandler(Options{Version: "1", Node: "n", Settings: e.settings, Users: e.users, Sessions: e.sessions, Tokens: auth.NewTokens(pool, e.settings), Limiter: auth.NewLimiter(pool, logger), Logger: logger},
 		func(mux *http.ServeMux) {
 			endpoint.Register(mux, "/api/v2/secret/{$}", endpoint.Endpoint{
 				Name: "Secret", Handlers: map[string]http.HandlerFunc{http.MethodGet: whoami, http.MethodPost: whoami},
@@ -76,6 +76,10 @@ func (e *authEnv) request(t *testing.T, method, path, contentType, body string, 
 	}
 	for _, h := range headers {
 		k, v, _ := strings.Cut(h, ": ")
+		if k == "RemoteAddr" { // 不是 header：設定連線的來源位址
+			r.RemoteAddr = v
+			continue
+		}
 		r.Header.Add(k, v)
 	}
 	rec := httptest.NewRecorder()
@@ -683,5 +687,93 @@ func TestSessionsPerUserConcurrent(t *testing.T) {
 	var stored int
 	if err := e.pool.QueryRow(t.Context(), "SELECT count(*) FROM sessions WHERE user_id = $1", e.alice.ID).Scan(&stored); err != nil || stored != 1 {
 		t.Errorf("stored sessions = %d, %v; want 1", stored, err)
+	}
+}
+
+// 驗證失敗的次數限制（ADR 0041）：同一個帳號與來源位址失敗 5 次後鎖定，Basic 與 session 登入共用計數。
+func TestAuthFailureLimit(t *testing.T) {
+	e := newAuthEnv(t)
+	secret := func(pw string, headers ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		return e.request(t, http.MethodGet, "/api/v2/secret/", "", "", append([]string{basic("alice", pw)}, headers...)...)
+	}
+	login := func(pw string) *httptest.ResponseRecorder {
+		t.Helper()
+		return e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded", url.Values{"username": {"alice"}, "password": {pw}}.Encode())
+	}
+	for i := range 4 {
+		if rec := secret("wrong"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d: status = %d", i+1, rec.Code)
+		}
+	}
+	// 失敗之間成功一次會清除計數。
+	if rec := secret("s3cret"); rec.Code != http.StatusOK {
+		t.Fatalf("success: status = %d", rec.Code)
+	}
+	for range 4 {
+		secret("wrong")
+	}
+	if rec := login("wrong"); rec.Code != http.StatusUnauthorized { // 第 5 次（session 登入）
+		t.Fatalf("5th failure: status = %d", rec.Code)
+	}
+	for _, rec := range []*httptest.ResponseRecorder{secret("s3cret"), login("s3cret")} {
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" ||
+			!strings.HasPrefix(detail(t, rec), "Request was throttled. Expected available in ") {
+			t.Errorf("locked: status = %d, Retry-After = %q, body = %s", rec.Code, rec.Header().Get("Retry-After"), rec.Body)
+		}
+	}
+	// 其他來源位址不受影響。
+	if rec := secret("s3cret", "RemoteAddr: 198.51.100.7:1"); rec.Code != http.StatusOK {
+		t.Errorf("other address: status = %d", rec.Code)
+	}
+	// 鎖定結束後再失敗，鎖定的時間加倍。
+	if _, err := e.pool.Exec(t.Context(), "UPDATE auth_failures SET locked_until = now() - interval '1 second'"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := secret("wrong"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("after lock: status = %d", rec.Code)
+	}
+	if rec := secret("s3cret"); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "120" {
+		t.Errorf("second lock: status = %d, Retry-After = %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	// 最後一次失敗與鎖定都超過 15 分鐘後重新計算；成功時刪除計數。
+	if _, err := e.pool.Exec(t.Context(), "UPDATE auth_failures SET locked_until = now() - interval '16 minutes', last_failure = now() - interval '20 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	secret("wrong")
+	var failures int
+	if err := e.pool.QueryRow(t.Context(), "SELECT failures FROM auth_failures").Scan(&failures); err != nil || failures != 1 {
+		t.Errorf("failures after the window = %d, %v; want 1", failures, err)
+	}
+	if rec := secret("s3cret"); rec.Code != http.StatusOK {
+		t.Errorf("success: status = %d", rec.Code)
+	}
+	var rows int
+	if err := e.pool.QueryRow(t.Context(), "SELECT count(*) FROM auth_failures").Scan(&rows); err != nil || rows != 0 {
+		t.Errorf("rows after success = %d, %v", rows, err)
+	}
+}
+
+// 已有計數時，同時送出的嘗試依序保留：達到門檻之後的不再驗證（ADR 0041）。
+func TestAuthFailureLimitConcurrent(t *testing.T) {
+	e := newAuthEnv(t)
+	for range 4 {
+		e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("alice", "wrong"))
+	}
+	const n = 10
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			codes[i] = e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("alice", "wrong")).Code
+		})
+	}
+	wg.Wait()
+	count := map[int]int{}
+	for _, c := range codes {
+		count[c]++
+	}
+	if count[http.StatusUnauthorized] != 1 || count[http.StatusTooManyRequests] != n-1 {
+		t.Errorf("status codes = %v, want one 401 and %d 429", count, n-1)
 	}
 }
