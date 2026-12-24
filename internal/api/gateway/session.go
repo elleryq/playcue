@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -59,34 +60,17 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, http.StatusOK, sessionJSON{ExpiresInSeconds: max(secs, 0)})
 }
 
-// registerMe 掛上 me/：分頁的列表，只有目前的使用者（AWX 的 /api/v2/me/）。
+// registerMe 掛上 me/：分頁的列表，只有目前的使用者，與 controller API 的 me/ 相同。篩選、排序、
+// 分頁與 users/ 的列表相同，只是沒有 POST（#71）。
 func (s *Server) registerMe(mux *http.ServeMux, users *resource.Resource[user]) {
-	register(mux, "me/{$}", endpoint.Endpoint{
-		Name: "Me",
-		Handlers: map[string]http.HandlerFunc{http.MethodGet: func(w http.ResponseWriter, r *http.Request) {
-			ctx := r.Context()
-			q := query.New(users.Schema)
-			q.And(users.Schema.Eq("id", currentUser(ctx).ID))
-			items, err := users.List(ctx, q, 1, 0)
-			if err != nil {
-				s.serverError(w, r, err)
-				return
-			}
-			c := &resource.Context{Request: r, Prefix: Prefix}
-			results := make([]any, len(items))
-			for i, u := range items {
-				results[i] = users.Render(c, u)
-			}
-			render.JSON(w, http.StatusOK, mePage{Count: len(results), Results: results})
-		}},
+	me := *users
+	me.Visible = func(ctx context.Context) (query.Cond, error) {
+		return users.Schema.Eq("id", currentUser(ctx).ID), nil
+	}
+	resource.RegisterListView(mux, s.api, Prefix, "me/{$}", &resource.ListView[user]{
+		Name: "Me", Schema: users.Schema,
+		Resource: func(*http.Request) (*resource.Resource[user], error) { return &me, nil },
 	})
-}
-
-type mePage struct {
-	Count    int     `json:"count"`
-	Next     *string `json:"next"`
-	Previous *string `json:"previous"`
-	Results  []any   `json:"results"`
 }
 
 // rootPaths 是根路徑列出的端點（key 依字母排序）。
