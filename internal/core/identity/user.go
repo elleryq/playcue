@@ -251,8 +251,9 @@ func (s *Service) DeleteUser(ctx context.Context, actor *int64, id int64) error 
 	})
 }
 
-// Authenticate 以帳號與本地密碼驗證使用者，成功時回傳使用者。帳號不存在、沒有本地密碼
-// 或密碼錯誤時回傳 ErrInvalidCredentials，三種情況花費的時間相近。
+// Authenticate 以帳號與本地密碼驗證使用者，成功時回傳使用者。帳號不存在、沒有本地密碼、
+// 雜湊格式錯誤或密碼錯誤時回傳 ErrInvalidCredentials，這幾種情況花費的時間相近。
+// 計算期間 ctx 被取消時回傳 ctx 的錯誤，不是 ErrInvalidCredentials。
 //
 // 雜湊的參數與目前的不同時，以這次的密碼重新雜湊並寫回（ADR 0023）。
 // 不更新 last_login，由呼叫端（例如 session 登入）以 RecordLogin 決定。
@@ -275,11 +276,7 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 		return User{}, 0, err
 	}
 	if err != nil || row.Password == nil {
-		// 消耗與驗證密碼相同的時間。
-		if _, verr := s.hasher.Verify(ctx, pw, s.dummy); verr != nil {
-			return User{}, 0, verr
-		}
-		return User{}, 0, ErrInvalidCredentials
+		return User{}, 0, s.reject(ctx, pw)
 	}
 
 	ok, err := s.hasher.Verify(ctx, pw, *row.Password)
@@ -288,7 +285,8 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 		if prev, loaded := s.malformed.Swap(row.ID, *row.Password); !loaded || prev != *row.Password {
 			s.logger.ErrorContext(ctx, "stored password hash is malformed", "user_id", row.ID)
 		}
-		return User{}, 0, ErrInvalidCredentials
+		// 格式錯誤時 Verify 不做計算，回應會明顯比較快（#85）。
+		return User{}, 0, s.reject(ctx, pw)
 	}
 	if err != nil {
 		return User{}, 0, err
@@ -305,6 +303,20 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 		return User{}, 0, ErrInvalidCredentials
 	}
 	return u, row.PasswordVersion, err
+}
+
+// reject 在沒有可驗證的密碼時，以防時間差的雜湊做一次 Verify，消耗與驗證密碼相同的時間
+// （ADR 0023），再回傳 ErrInvalidCredentials；ctx 取消時回傳 ctx 的錯誤。
+//
+// 存下的雜湊參數與目前的不同時，驗證的時間仍與這裡不同，不另外處理（#85）：調整參數之後，
+// 較弱的雜湊在使用者再次登入（重新雜湊）時消失；滾動升級時舊版本會讀到新版本寫入的較強
+// 雜湊，版本回退後也會留到參數再調回來（NeedsRehash 只看較弱）。只透露帳號存在且雜湊與
+// 目前的參數不同；要消除就得對不存在的帳號模擬各種參數，做不到。
+func (s *Service) reject(ctx context.Context, pw string) error {
+	if _, err := s.hasher.Verify(ctx, pw, s.dummy); err != nil {
+		return err
+	}
+	return ErrInvalidCredentials
 }
 
 // validLookupName 回傳 name 是否能當作 PostgreSQL 的 text 參數（合法的 UTF-8、不含 NUL）。

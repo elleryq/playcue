@@ -19,25 +19,7 @@ func TestAuthenticateFirstDummyIsCancellable(t *testing.T) {
 	// 不查詢資料庫：含 NUL 的帳號一定不存在，直接走防時間差的路徑。
 	s := identity.New(nil, h, nil)
 
-	blocker := make(chan struct{})
-	go func() {
-		defer close(blocker)
-		_, _ = h.Hash(t.Context(), "x")
-	}()
-	// 等到名額被佔住：此時短逾時的計算會因為等不到名額而失敗。
-	for {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
-		_, err := h.Hash(ctx, "probe")
-		cancel()
-		if errors.Is(err, context.DeadlineExceeded) {
-			break
-		}
-		select {
-		case <-blocker:
-			t.Fatal("blocking hash finished before the probe saw it")
-		default:
-		}
-	}
+	blocker := occupy(t, h)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
@@ -51,4 +33,55 @@ func TestAuthenticateFirstDummyIsCancellable(t *testing.T) {
 	default:
 	}
 	<-blocker
+}
+
+// 存下的雜湊格式錯誤時，也以防時間差的雜湊做一次計算（#85）：名額被佔住時要等名額空出來，
+// 不會立即回傳。只檢查先後順序，不依賴計算花費的絕對時間。
+func TestAuthenticateMalformedHashSpendsTime(t *testing.T) {
+	pool := newDB(t)
+	ctx := t.Context()
+	slow := password.Params{Memory: 16 * 1024, Time: 16, Threads: 1, SaltLen: 16, KeyLen: 32}
+	h := password.New(slow, 1)
+	s := identity.New(pool, h, nil)
+	if _, err := identity.New(pool, password.New(fast, 0), nil).CreateUser(ctx, nil, identity.User{Username: "broken"}, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	queryString(t, pool, "UPDATE users SET password = 'garbage' WHERE username = 'broken' RETURNING username")
+
+	blocker := occupy(t, h)
+	_, err := s.Authenticate(ctx, "broken", "pw")
+	select {
+	case <-blocker:
+	default:
+		t.Fatal("Authenticate returned before the blocking hash finished: no hash was computed")
+	}
+	if !errors.Is(err, identity.ErrInvalidCredentials) {
+		t.Fatalf("Authenticate err = %v, want ErrInvalidCredentials", err)
+	}
+}
+
+// occupy 以一次計算佔住 h 的名額（h 的同時計算數要是 1），等到確實佔住後回傳；
+// 計算結束時關閉回傳的 channel。
+func occupy(t *testing.T, h *password.Hasher) <-chan struct{} {
+	t.Helper()
+	blocker := make(chan struct{})
+	go func() {
+		defer close(blocker)
+		_, _ = h.Hash(t.Context(), "x")
+	}()
+	// 短逾時的計算因為等不到名額而失敗時，名額已被佔住。probe 比 blocker 先取得名額時，
+	// 要等它做完一次完整的計算才進到下一輪（結果正確，只是比較慢）。
+	for {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		_, err := h.Hash(ctx, "probe")
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return blocker
+		}
+		select {
+		case <-blocker:
+			t.Fatal("blocking hash finished before the probe saw it")
+		default:
+		}
+	}
 }
