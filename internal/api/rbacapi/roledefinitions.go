@@ -133,17 +133,32 @@ func contentTypeSlug(ct *string) *string {
 }
 
 // roleDefinitionInput 從請求內容取出欄位，沒有出現的欄位保留 rd 原本的值。
-func roleDefinitionInput(p *resource.Payload, rd *rbac.RoleDefinition) error {
+//
+// 其他欄位有錯誤時不會交給 rbac，名稱是否重複由 rb 在這裡查詢，與其他欄位的錯誤一起回傳
+// （DRF 的 UniqueValidator 是欄位的驗證，#86）；沒有錯誤時由 rbac 在交易中檢查。
+func roleDefinitionInput(ctx context.Context, rb *rbac.Service, p *resource.Payload, rd *rbac.RoleDefinition) error {
 	if perms, ok := permissionsInput(p); ok {
 		rd.Permissions = perms
 	}
 	contentTypeInput(p, rd)
 	// DAB 的 name 與 description 是 TextField，不限長度。
-	if v, ok := p.String("name", resource.StringField{Required: true}); ok {
-		rd.Name = v
+	name, nameOK := p.String("name", resource.StringField{Required: true})
+	if nameOK {
+		rd.Name = name
 	}
 	if v, ok := p.String("description", resource.StringField{AllowBlank: true}); ok {
 		rd.Description = v
+	}
+	err := p.Err()
+	if err == nil || !nameOK {
+		return err
+	}
+	taken, terr := rb.RoleDefinitionNameTaken(ctx, name, rd.ID)
+	if terr != nil {
+		return terr
+	}
+	if taken {
+		p.AddError("name", rbac.MsgRoleNameTaken)
 	}
 	return p.Err()
 }
@@ -227,7 +242,7 @@ func (s *Server) createRoleDefinition(ctx context.Context, p *resource.Payload) 
 		return roleDefinition{}, err
 	}
 	var rd rbac.RoleDefinition
-	if err := roleDefinitionInput(p, &rd); err != nil {
+	if err := roleDefinitionInput(ctx, s.Ops.RBAC, p, &rd); err != nil {
 		return roleDefinition{}, err
 	}
 	err := s.writeRoleDefinition(ctx, func(rb *rbac.Service) (err error) {
@@ -245,13 +260,13 @@ func (s *Server) updateRoleDefinition(ctx context.Context, cur roleDefinition, p
 		return roleDefinition{}, err
 	}
 	// 先驗證格式，不必為了不合法的內容開始交易。
-	if err := roleDefinitionInput(p, &cur.RoleDefinition); err != nil {
+	if err := roleDefinitionInput(ctx, s.Ops.RBAC, p, &cur.RoleDefinition); err != nil {
 		return roleDefinition{}, err
 	}
 	err := s.writeRoleDefinition(ctx, func(rb *rbac.Service) error {
 		_, err := rb.ModifyRoleDefinition(ctx, identityapi.ActorID(ctx), cur.ID, func(rd *rbac.RoleDefinition) error {
 			// 以鎖住後的內容套用請求中的欄位，同時進行的 PATCH 不會蓋掉彼此沒有修改的欄位。
-			return roleDefinitionInput(p, rd)
+			return roleDefinitionInput(ctx, rb, p, rd)
 		})
 		return err
 	})

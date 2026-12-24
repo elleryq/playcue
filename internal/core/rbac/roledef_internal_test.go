@@ -28,11 +28,11 @@ func TestValidateRoleDefinitionFieldErrorsFirst(t *testing.T) {
 			map[string][]string{"name": {msgBlank}, "description": {"Null characters are not allowed."}},
 		},
 		// 名稱重複（DRF 的 UniqueValidator）也是欄位的錯誤。
-		{"taken name", RoleDefinition{Name: "x", ContentType: &team}, taken, map[string][]string{"name": {msgRoleNameTaken}}},
+		{"taken name", RoleDefinition{Name: "x", ContentType: &team}, taken, map[string][]string{"name": {MsgRoleNameTaken}}},
 		{
 			"taken name with other field errors",
 			RoleDefinition{Name: "x", Description: "\x00"}, taken,
-			map[string][]string{"name": {msgRoleNameTaken}, "description": {"Null characters are not allowed."}},
+			map[string][]string{"name": {MsgRoleNameTaken}, "description": {"Null characters are not allowed."}},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
