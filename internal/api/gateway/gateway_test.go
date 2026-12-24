@@ -787,3 +787,17 @@ func TestMutualUserUpdateNoDeadlock(t *testing.T) {
 	want(t, e.Await(a), http.StatusOK)
 	want(t, e.Await(b), http.StatusOK)
 }
+
+// 資料庫中已存的值不符合目前的規則時，PATCH 其他欄位與密碼仍然成功；送出的欄位仍然驗證（#68）。
+func TestUserPatchWithStoredInvalidValue(t *testing.T) {
+	e := apitest.New(t)
+	if _, err := e.Pool.Exec(t.Context(), "UPDATE users SET email = 'not-an-email' WHERE id = $1", e.MemberA.ID); err != nil {
+		t.Fatal(err)
+	}
+	path := v1 + "users/" + id(e.MemberA.ID) + "/"
+	want(t, e.Do(&e.Super, http.MethodPatch, path, map[string]any{"first_name": "M", "password": "new password"}), http.StatusOK)
+	m := want(t, e.Do(&e.Super, http.MethodPatch, path, map[string]any{"email": "still-not-an-email"}), http.StatusBadRequest)
+	if _, ok := m["email"]; !ok {
+		t.Errorf("PATCH email = %v", m)
+	}
+}

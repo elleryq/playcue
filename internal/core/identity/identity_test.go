@@ -191,7 +191,7 @@ func TestListUsers(t *testing.T) {
 
 func TestUserValidation(t *testing.T) {
 	ctx := t.Context()
-	s, _ := newService(t)
+	s, pool := newService(t)
 	tests := []struct {
 		user       identity.User
 		field, msg string
@@ -211,6 +211,38 @@ func TestUserValidation(t *testing.T) {
 		_, err := s.CreateUser(ctx, nil, tt.user, "pw")
 		wantFieldError(t, err, tt.field, tt.msg)
 	}
+
+	// 修改時只驗證有改變的欄位：資料庫中已存的值不合法時，修改其他欄位與密碼仍然成功（#68）。
+	u, err := s.CreateUser(ctx, nil, identity.User{Username: "legacy"}, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queryString(t, pool, "UPDATE users SET email = 'legacy@nodomain' || chr(32) || 'x', username = 'legacy user' WHERE id = $1 RETURNING username", u.ID)
+	cur, err := s.GetUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.FirstName = "Legacy"
+	if _, err := s.UpdateUser(ctx, nil, cur); err != nil {
+		t.Errorf("UpdateUser with a stored invalid value: %v", err)
+	}
+	h, err := s.HashPassword(ctx, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateUserWithHash(ctx, nil, cur, h); err != nil {
+		t.Errorf("UpdateUserWithHash with a stored invalid value: %v", err)
+	}
+	// 修改的欄位仍然驗證，沒有修改的不合法欄位不一起回報。
+	bad := cur
+	bad.Email = "still-not-an-email"
+	_, err = s.UpdateUser(ctx, nil, bad)
+	wantFieldError(t, err, "email", "Enter a valid email address.")
+	if ve, ok := errors.AsType[*core.ValidationError](err); ok && len(ve.Fields["username"]) > 0 {
+		t.Errorf("unchanged username reported: %v", ve.Fields)
+	}
+	_, err = s.UpdateUserWithHash(ctx, nil, bad, h)
+	wantFieldError(t, err, "email", "Enter a valid email address.")
 
 	// Unicode 字母與數字、@.+-_ 都可以使用；150 個字元（非位元組）不超過上限。
 	for _, name := range []string{"王小明", "user.name@example.com", "a+b-c_d", "١٢٣", strings.Repeat("名", 150)} {
