@@ -104,7 +104,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - `organizations/<id>/users/`、`admins/` 與 `teams/<id>/users/`（`members.go` 的 `memberList`，ADR 0029）可以 associate、disassociate，以及建立使用者並指派；`users/<id>/organizations/`、`admin_of_organizations/`、`teams/` 唯讀，同 AWX。
     - 表示依 AWX 的 serializer：`id`、`type`、`url`、`related`、`summary_fields`、`created`、`modified` 在前；`related` 是有順序的 `links`，`named_url` 只在詳細頁與建立、修改的回應中（`resource.Context.Detail`）。
     - 能不能做由 gateway 使用的 `rbac` 判斷，AWX 比較嚴格的限制另外加上（例如 POST `users/` 只有 superuser、非 superuser 不能把團隊移到其他組織、`max_hosts` 只有 superuser 能改）。
-    - 檢查順序依 AWX：先以請求的原始內容檢查權限（DRF 的 `check_permissions`），使用者再經過 `updateFilter`（AWX 的 `update_filter`，`Cannot change ...`），最後才是欄位驗證。
+    - 檢查順序依 AWX：先以請求的原始內容檢查權限（DRF 的 `check_permissions`），使用者再經過 `updateFilter`（AWX 的 `update_filter`，`Cannot change ...`），最後才是欄位驗證。帳號的唯一性在欄位驗證中以 `UsernameTaken` 查詢，與其他欄位錯誤一起回傳；建立成員時只對能建立的 actor 查詢（ADR 0038，#87）。
     - 欄位依 AWX 的 `CharNullField`／`BooleanNullField` 接受 null（`StringField.NullAsEmpty`、`BoolField.NullAsFalse`；`is_system_auditor` 除外）；建立與 PUT 時有預設值的欄位（`description`、`max_hosts`）設為預設值，`is_superuser`、`is_system_auditor` 在 PUT 時保留原本的值。
   - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。有 `Actions` 時必須設定 `OnError`（以呼叫端的 logger 處理錯誤），否則 `Register` 會 panic。
     - 預設需要驗證：沒有憑證回 401，驗證先於方法的檢查（沒有憑證時不支援的方法也是 401）。只有 `Anonymous: true` 的 endpoint（API 根路徑、ping）允許匿名；憑證錯誤或 CSRF 失敗時，匿名的 endpoint 也回 401／403。
