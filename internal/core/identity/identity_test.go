@@ -575,19 +575,15 @@ func TestConcurrentCreate(t *testing.T) {
 	run := func(name string, create func() error) {
 		t.Helper()
 		var (
-			wg   sync.WaitGroup
 			mu   sync.Mutex
 			errs []error
 		)
-		for range n {
-			wg.Go(func() {
-				err := create()
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			})
-		}
-		wg.Wait()
+		together(n, func() {
+			err := create()
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+		})
 		ok := 0
 		for _, err := range errs {
 			if err == nil {
@@ -623,15 +619,11 @@ func TestConcurrentAuthenticateRehash(t *testing.T) {
 	var buf syncBuffer
 	s := identity.New(pool, password.New(stronger, 0), slog.New(slog.NewTextHandler(&buf, nil)))
 
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
-				t.Errorf("Authenticate: %v", err)
-			}
-		})
-	}
-	wg.Wait()
+	together(8, func() {
+		if _, err := s.Authenticate(ctx, "alice", "pw"); err != nil {
+			t.Errorf("Authenticate: %v", err)
+		}
+	})
 
 	after := queryString(t, pool, "SELECT password FROM users WHERE id = $1", u.ID)
 	if !strings.Contains(after, "$m=64,t=2,p=1$") {
@@ -644,6 +636,24 @@ func TestConcurrentAuthenticateRehash(t *testing.T) {
 	if n := strings.Count(buf.String(), "rehashed password"); n != 1 {
 		t.Errorf("rehashed %d times, want 1", n)
 	}
+}
+
+// together 以 n 個 goroutine 執行 fn，等所有 goroutine 都啟動後才一起放行，全部結束後回傳。
+// 只用 wg.Go 啟動的話，goroutine 啟動得慢時請求等於依序執行，測不到競爭的情況（#30）。
+func together(n int, fn func()) {
+	var ready, done sync.WaitGroup
+	start := make(chan struct{})
+	ready.Add(n)
+	for range n {
+		done.Go(func() {
+			ready.Done()
+			<-start
+			fn()
+		})
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
 }
 
 // syncBuffer 是可以同時寫入的 bytes.Buffer，給並行測試的 log 使用。
