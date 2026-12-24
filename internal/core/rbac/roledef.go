@@ -52,11 +52,13 @@ const roleDefinitionColumns = "{t}.id, {t}.name, {t}.description, {t}.managed, {
 // msgBlank 是 DRF 必填欄位為空字串時的訊息。DAB 的 name 是 TextField，不限長度。
 const msgBlank = "This field may not be blank."
 
+// msgRoleNameTaken 是 DRF 的 UniqueValidator 的訊息（model 的 verbose_name 為 role definition）。
+const msgRoleNameTaken = "Role definition with this name already exists."
+
 func roleDefinitionConstraints() map[string]func() *core.ValidationError {
 	return map[string]func() *core.ValidationError{
 		"role_definitions_name_key": func() *core.ValidationError {
-			// DRF 的 UniqueValidator（model 的 verbose_name 為 role definition）。
-			return core.FieldError("name", "Role definition with this name already exists.")
+			return core.FieldError("name", msgRoleNameTaken)
 		},
 	}
 }
@@ -92,12 +94,12 @@ func (s *Service) GetRoleDefinitionByName(ctx context.Context, name string) (Rol
 
 // CreateRoleDefinition 建立自訂角色。rd 的 ID、Managed 與時間欄位會被忽略。
 func (s *Service) CreateRoleDefinition(ctx context.Context, actor *int64, rd RoleDefinition) (RoleDefinition, error) {
-	perms, err := validateRoleDefinition(&rd)
-	if err != nil {
-		return RoleDefinition{}, err
-	}
 	var out RoleDefinition
-	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		perms, err := validateRoleDefinition(&rd, nameTaken(ctx, q, 0))
+		if err != nil {
+			return err
+		}
 		row, err := q.CreateRoleDefinition(ctx, db.CreateRoleDefinitionParams{
 			Name: rd.Name, Description: rd.Description, ContentType: rd.ContentType, Permissions: perms, ActorID: actor,
 		})
@@ -143,7 +145,7 @@ func (s *Service) ModifyRoleDefinition(ctx context.Context, actor *int64, id int
 			return err
 		}
 		rd.ID, rd.ContentType = cur.ID, cur.ContentType
-		perms, err := validateRoleDefinition(&rd)
+		perms, err := validateRoleDefinition(&rd, nameTaken(ctx, q, rd.ID))
 		if err != nil {
 			return err
 		}
@@ -208,11 +210,25 @@ func (s *Service) DeleteRoleDefinition(ctx context.Context, actor *int64, id int
 }
 
 // validateRoleDefinition 依 AWX 的設定檢查自訂角色（ADR 0025），回傳排序、去除重複的 permission。
-// 訊息沿用 DAB。
-func validateRoleDefinition(rd *RoleDefinition) ([]string, error) {
+// 訊息沿用 DAB。taken 查詢名稱是否已被其他角色使用，只在名稱本身合法時呼叫。
+func validateRoleDefinition(rd *RoleDefinition, taken func(name string) (bool, error)) ([]string, error) {
 	ve := &core.ValidationError{}
 	checkText(ve, "name", rd.Name, true)
 	checkText(ve, "description", rd.Description, false)
+	if len(ve.Fields["name"]) == 0 {
+		// DRF 的 UniqueValidator 是欄位的驗證，在欄位本身合法時執行。
+		dup, err := taken(rd.Name)
+		if err != nil {
+			return nil, err
+		}
+		if dup {
+			ve.AddField("name", msgRoleNameTaken)
+		}
+	}
+	// 同 DRF：欄位的驗證失敗時不執行跨欄位的驗證（serializer 的 validate），只回傳欄位錯誤（#39）。
+	if err := ve.Err(); err != nil {
+		return nil, err
+	}
 	perms := slices.Clone(rd.Permissions)
 	slices.Sort(perms)
 	perms = slices.Compact(perms)
@@ -275,6 +291,13 @@ func validateRoleDefinition(rd *RoleDefinition) ([]string, error) {
 		}
 	}
 	return perms, ve.Err()
+}
+
+// nameTaken 回傳查詢名稱是否已被 id 以外的角色使用的函式，給 validateRoleDefinition。
+func nameTaken(ctx context.Context, q *db.Queries, id int64) func(string) (bool, error) {
+	return func(name string) (bool, error) {
+		return q.RoleDefinitionNameTaken(ctx, db.RoleDefinitionNameTakenParams{Name: name, ID: id})
+	}
 }
 
 // checkText 檢查必填與 NUL 字元（PostgreSQL 的 text 不能存 NUL）。

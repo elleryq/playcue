@@ -165,6 +165,24 @@ func (q *Queries) RoleDefinitionHasTeamAssignments(ctx context.Context, id int64
 	return exists, err
 }
 
+const roleDefinitionNameTaken = `-- name: RoleDefinitionNameTaken :one
+SELECT EXISTS (SELECT 1 FROM role_definitions WHERE name = $1 AND id <> $2)::bool
+`
+
+type RoleDefinitionNameTakenParams struct {
+	Name string
+	ID   int64
+}
+
+// 名稱是否已被 id 以外的角色使用。DRF 的 UniqueValidator 在欄位驗證中檢查，名稱重複時不執行
+// 跨欄位的驗證（#39）；寫入時仍以 constraint 檢查，同時進行的寫入以它為準。
+func (q *Queries) RoleDefinitionNameTaken(ctx context.Context, arg RoleDefinitionNameTakenParams) (bool, error) {
+	row := q.db.QueryRow(ctx, roleDefinitionNameTaken, arg.Name, arg.ID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const shareRoleDefinition = `-- name: ShareRoleDefinition :one
 SELECT id FROM role_definitions WHERE id = $1 FOR SHARE
 `

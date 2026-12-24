@@ -172,9 +172,25 @@ func TestRoleDefinitionErrors(t *testing.T) {
 		{valid(obj{"content_type": "shared.team"}), `{"__all__":["Creating custom roles for teams is disabled"]}`},
 		{valid(obj{"name": "Organization Admin"}), `{"name":["Role definition with this name already exists."]}`},
 		{valid(obj{"permissions": []string{"shared.change_organization"}}), `{"permissions":["Permissions for model organization needs to include view, got: change_organization"]}`},
+		// 欄位本身的驗證失敗時不執行跨欄位的驗證（同 DRF，#39）。
+		{valid(obj{"name": "", "content_type": nil}), `{"name":["This field may not be blank."]}`},
+		{valid(obj{"name": "", "content_type": "shared.team"}), `{"name":["This field may not be blank."]}`},
+		{valid(obj{"name": "", "permissions": []string{"shared.change_organization"}}), `{"name":["This field may not be blank."]}`},
+		{valid(obj{"name": "Organization Admin", "content_type": nil}), `{"name":["Role definition with this name already exists."]}`},
+		{valid(obj{"name": "Organization Admin", "content_type": "shared.team"}), `{"name":["Role definition with this name already exists."]}`},
+		{
+			valid(obj{"name": "Organization Admin", "permissions": []string{"shared.change_organization"}}),
+			`{"name":["Role definition with this name already exists."]}`,
+		},
 	} {
 		body(t, e.Do(&e.Super, http.MethodPost, path, c.body), http.StatusBadRequest, c.want)
 	}
+
+	// 修改時名稱重複也只回傳名稱的錯誤；維持自己的名稱不算重複。
+	viewer := path + id(e.custom("Viewer", "view_organization")) + "/"
+	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Organization Admin", "permissions": []string{"shared.change_organization"}}),
+		http.StatusBadRequest, `{"name":["Role definition with this name already exists."]}`)
+	e.do(e.Super, http.MethodPatch, viewer, obj{"name": "Viewer", "description": "x"}, http.StatusOK)
 
 	// 內建角色不能修改或刪除。
 	self := path + id(e.role(rbac.OrganizationAdmin)) + "/"
