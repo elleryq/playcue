@@ -172,8 +172,8 @@ func TestRoleDefinitionErrors(t *testing.T) {
 		{valid(obj{"content_type": "shared.team"}), `{"__all__":["Creating custom roles for teams is disabled"]}`},
 		{valid(obj{"name": "Organization Admin"}), `{"name":["Role definition with this name already exists."]}`},
 		{valid(obj{"permissions": []string{"shared.change_organization"}}), `{"permissions":["Permissions for model organization needs to include view, got: change_organization"]}`},
-		// 欄位的驗證失敗時不執行跨欄位的驗證（同 DRF，#39）。名稱空白由 roleDefinitionInput 擋下
-		// （修改前就是這樣，留作回歸測試）；名稱重複由 rbac 在欄位驗證中查詢。
+		// 欄位的驗證失敗（包含名稱重複）時不執行跨欄位的驗證，跨欄位的錯誤不和欄位錯誤一起回傳
+		// （同 DRF，#39）。名稱空白由 roleDefinitionInput 擋下（修改前就是這樣，留作回歸測試）。
 		{valid(obj{"name": "", "content_type": nil}), `{"name":["This field may not be blank."]}`},
 		{valid(obj{"name": "", "content_type": "shared.team"}), `{"name":["This field may not be blank."]}`},
 		{valid(obj{"name": "", "permissions": []string{"shared.change_organization"}}), `{"name":["This field may not be blank."]}`},
@@ -183,7 +183,15 @@ func TestRoleDefinitionErrors(t *testing.T) {
 			valid(obj{"name": "Organization Admin", "permissions": []string{"shared.change_organization"}}),
 			`{"name":["Role definition with this name already exists."]}`,
 		},
-		// 其他欄位有錯誤時也一併回報名稱重複（#86）。
+		// 其他欄位的錯誤與名稱重複一起回傳（#86）；以去掉前後空白的名稱查詢，名稱本身不合法時不查詢。
+		{
+			valid(obj{"name": " Organization Admin ", "permissions": []string{"bogus"}}),
+			`{"name":["Role definition with this name already exists."],"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`,
+		},
+		{
+			valid(obj{"name": "", "permissions": []string{"bogus"}}),
+			`{"name":["This field may not be blank."],"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`,
+		},
 		{
 			valid(obj{"name": "Organization Admin", "permissions": []string{"bogus"}}),
 			`{"name":["Role definition with this name already exists."],"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`,
@@ -196,12 +204,14 @@ func TestRoleDefinitionErrors(t *testing.T) {
 		body(t, e.Do(&e.Super, http.MethodPost, path, c.body), http.StatusBadRequest, c.want)
 	}
 
-	// 修改時名稱重複也只回傳名稱的錯誤；維持自己的名稱不算重複。
+	// 修改時也相同：名稱重複不和跨欄位的錯誤一起回傳，與欄位錯誤（包含不能修改的 content_type）一起回傳。
 	viewer := path + id(e.custom("Viewer", "view_organization")) + "/"
 	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Organization Admin", "permissions": []string{"shared.change_organization"}}),
 		http.StatusBadRequest, `{"name":["Role definition with this name already exists."]}`)
 	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Organization Admin", "permissions": []string{"bogus"}}),
 		http.StatusBadRequest, `{"name":["Role definition with this name already exists."],"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`)
+	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Organization Admin", "content_type": "shared.team"}),
+		http.StatusBadRequest, `{"content_type":["The content type of a role definition can not be changed."],"name":["Role definition with this name already exists."]}`)
 	// 名稱沒有出現在 PATCH 中時不檢查；維持自己的名稱不算重複。
 	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"permissions": []string{"bogus"}}),
 		http.StatusBadRequest, `{"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`)
