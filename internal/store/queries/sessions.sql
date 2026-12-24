@@ -52,11 +52,17 @@ DELETE FROM sessions WHERE key_hash IN (
 
 -- name: DeleteSessionsOverLimit :execrows
 -- 保留使用者最新的 keep 個沒有過期的 session，刪除其他沒有過期的 session（SESSIONS_PER_USER，同 AWX：
--- 依建立時間由新到舊，過期的 session 不計算，由清理刪除）。
+-- 依建立時間由新到舊，過期的 session 不計算，由清理刪除）。current（剛建立的 session）一律當作最新的：
+-- created 是交易開始的時間，先開始、後 commit 的交易可能比別人的 session 舊。
 DELETE FROM sessions
 WHERE key_hash IN (
     SELECT s.key_hash FROM sessions s
     WHERE s.user_id = @user_id AND s.expires > now()
-    ORDER BY s.created DESC, s.key_hash
+    ORDER BY (s.key_hash = @current) DESC, s.created DESC, s.key_hash
     OFFSET @keep::bigint
 );
+
+-- name: LockUserForLogin :one
+-- 登入時鎖住使用者（有 session 數上限時）：FOR NO KEY UPDATE 讓同一個使用者的登入依序執行，刪除超過上限的
+-- session 時看得到之前的登入建立的 session；不與外鍵檢查的 FOR KEY SHARE 衝突。
+SELECT id FROM users WHERE id = @id FOR NO KEY UPDATE;

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -140,9 +141,9 @@ func checkTrustedOrigins(v any) error {
 				"(usually http:// or https://) but found %s. See the release notes for details.", origin)
 		}
 		// Django 支援 *.example.com 的子網域萬用字元，CrossOriginProtection 只比對完全相同的來源，萬用字元
-		// 永遠不會符合。
-		if err := p.AddTrustedOrigin(origin); err != nil || strings.Contains(origin, "*") {
-			return fmt.Errorf("%s is not a valid origin: use scheme://host[:port] without a path or wildcard", origin)
+		// 永遠不會符合；瀏覽器送出的 Origin 是小寫、省略預設的 port，大寫或寫出預設 port 的值也不會符合。
+		if err := p.AddTrustedOrigin(origin); err != nil || strings.Contains(origin, "*") || !canonicalOrigin(origin) {
+			return fmt.Errorf("%s is not a valid origin: use lowercase scheme://host[:port] without a path, wildcard or default port", origin)
 		}
 	}
 	return nil
@@ -175,4 +176,19 @@ func checkOAuth2ProviderKeys(v any) error {
 		}
 	}
 	return nil
+}
+
+// canonicalOrigin 回報 origin 是否與瀏覽器送出的 Origin 寫法相同：小寫、沒有預設的 port。
+func canonicalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || origin != strings.ToLower(origin) {
+		return false
+	}
+	switch u.Port() {
+	case "443":
+		return u.Scheme != "https"
+	case "80":
+		return u.Scheme != "http"
+	}
+	return true
 }

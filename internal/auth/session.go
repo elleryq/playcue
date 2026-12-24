@@ -123,7 +123,7 @@ func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 	var sess *Session
 	err := pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
 		txs := s.WithTx(tx)
-		if err := txs.checkPassword(ctx, p.UserID, p.PasswordVersion); err != nil {
+		if err := txs.checkPassword(ctx, p.UserID, p.PasswordVersion, p.Limit != nil); err != nil {
 			return err
 		}
 		var err error
@@ -140,7 +140,7 @@ func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 			return nil
 		}
 		// 同 AWX：新的 session 建立之後刪除超過上限的舊 session，不記錄（與修改密碼時刪除 session 相同）。
-		_, err = txs.q.DeleteSessionsOverLimit(ctx, db.DeleteSessionsOverLimitParams{UserID: p.UserID, Keep: *p.Limit})
+		_, err = txs.q.DeleteSessionsOverLimit(ctx, db.DeleteSessionsOverLimitParams{UserID: p.UserID, Current: keyHash(sess.Token), Keep: *p.Limit})
 		return err
 	})
 	if err != nil {
@@ -150,9 +150,15 @@ func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 }
 
 // checkPassword 在交易中鎖住使用者，確認密碼的版本仍是 version；不是或使用者不存在時回傳
-// identity.ErrInvalidCredentials。
-func (s *Sessions) checkPassword(ctx context.Context, userID, version int64) error {
-	_, err := s.q.ShareLockUser(ctx, userID)
+// identity.ErrInvalidCredentials。serialize 為 true 時（有 session 數上限）以 FOR NO KEY UPDATE 鎖住，
+// 同一個使用者的登入依序執行（ADR 0040），否則以 FOR SHARE。
+func (s *Sessions) checkPassword(ctx context.Context, userID, version int64, serialize bool) error {
+	var err error
+	if serialize {
+		_, err = s.q.LockUserForLogin(ctx, userID)
+	} else {
+		_, err = s.q.ShareLockUser(ctx, userID)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return identity.ErrInvalidCredentials
 	}
