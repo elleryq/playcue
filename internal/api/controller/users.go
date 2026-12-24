@@ -338,8 +338,13 @@ func updateFilter(ctx context.Context, rb *rbac.Service, actor identity.User, cu
 // checkUserChange 在交易中以鎖住後的 actor 與 target 重新檢查：CanChangeUser，以及非 superuser 修改
 // is_superuser、is_system_auditor，與不是管理者時修改 username、email。
 func checkUserChange(ctx context.Context, rb *rbac.Service, actor, target identity.User, c identityapi.UserChanges) error {
-	if err := canChange(ctx, rb, actor, target); err != nil {
+	// CanChangeUser 與 CanAdministerUser 以一次查詢算出（#48）。
+	acc, err := rb.UserAccess(ctx, actor, target)
+	if err != nil {
 		return err
+	}
+	if !acc.Change {
+		return resource.ErrPermissionDenied
 	}
 	if actor.IsSuperuser {
 		return nil
@@ -358,17 +363,11 @@ func checkUserChange(ctx context.Context, rb *rbac.Service, actor, target identi
 			bad = append(bad, "is_system_auditor")
 		}
 	}
-	if u.Username != target.Username || u.Email != target.Email {
-		admin, err := rb.CanAdministerUser(ctx, actor, target)
-		if err != nil {
-			return err
-		}
-		if !admin && u.Username != target.Username {
-			bad = append(bad, "username")
-		}
-		if !admin && u.Email != target.Email {
-			bad = append(bad, "email")
-		}
+	if !acc.Administer && u.Username != target.Username {
+		bad = append(bad, "username")
+	}
+	if !acc.Administer && u.Email != target.Email {
+		bad = append(bad, "email")
 	}
 	if len(bad) > 0 {
 		return cannotChange(bad)

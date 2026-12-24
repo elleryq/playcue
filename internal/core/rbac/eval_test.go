@@ -597,3 +597,35 @@ func TestSlugs(t *testing.T) {
 		}
 	}
 }
+
+// UserAccess 與分別呼叫 CanChangeUser、CanAdministerUser 的結果相同（#48）。設定關閉時也一樣。
+func TestUserAccessMatches(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	users := []identity.User{w.super, w.auditor, w.adminA, w.memberA, w.inA1, w.adminA2, w.inB1, w.adminB, w.outsider}
+	check := func(rb *rbac.Service) {
+		t.Helper()
+		for _, actor := range users {
+			for _, target := range users {
+				change, err := rb.CanChangeUser(ctx, actor, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				admin, err := rb.CanAdministerUser(ctx, actor, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := rb.UserAccess(ctx, actor, target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != (rbac.UserAccess{Change: change, Administer: admin}) {
+					t.Errorf("UserAccess(%s, %s) = %+v, want change=%t administer=%t", actor.Username, target.Username, got, change, admin)
+				}
+			}
+		}
+	}
+	check(w.rbac)
+	w.setting("MANAGE_ORGANIZATION_AUTH", false)
+	check(w.rbac)
+}
