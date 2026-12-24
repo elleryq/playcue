@@ -73,6 +73,31 @@ func validateUser(u *User) error {
 	return ve.Err()
 }
 
+// validateUserChanges 驗證 u 與目前的值 cur 不同的欄位（同 DRF 只驗證請求中有的欄位，#68）：
+// 資料庫中已存的值不符合目前的規則（例如規則變嚴之前存入）時，沒有修改這個欄位的寫入不會失敗。
+func validateUserChanges(cur, u *User) error {
+	ve, ok := errors.AsType[*core.ValidationError](validateUser(u))
+	if !ok {
+		return nil
+	}
+	unchanged := map[string]bool{
+		"username":   u.Username == cur.Username,
+		"email":      u.Email == cur.Email,
+		"first_name": u.FirstName == cur.FirstName,
+		"last_name":  u.LastName == cur.LastName,
+	}
+	out := &core.ValidationError{}
+	for field, msgs := range ve.Fields {
+		if unchanged[field] {
+			continue
+		}
+		for _, msg := range msgs {
+			out.AddField(field, msg)
+		}
+	}
+	return out.Err()
+}
+
 // validEmail 接受單純的 addr-spec（local@domain），不接受顯示名稱或角括號。
 func validEmail(s string) bool {
 	a, err := mail.ParseAddress(s)

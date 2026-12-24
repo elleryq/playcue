@@ -711,3 +711,33 @@ func TestOptions(t *testing.T) {
 		t.Errorf("type = %v", typ)
 	}
 }
+
+// 資料庫中已存的值不符合目前的規則時，PATCH 其他欄位與密碼仍然成功；送出的欄位仍然驗證（#68）。
+func TestUserPatchWithStoredInvalidValue(t *testing.T) {
+	e := apitest.New(t)
+	if _, err := e.Pool.Exec(t.Context(), "UPDATE users SET email = 'not-an-email' WHERE id = $1", e.MemberA.ID); err != nil {
+		t.Fatal(err)
+	}
+	path := v2 + "users/" + id(e.MemberA.ID) + "/"
+	version := func() (v int64) {
+		if err := e.Pool.QueryRow(t.Context(), "SELECT password_version FROM users WHERE id = $1", e.MemberA.ID).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	before := version()
+	m := want(t, e.Do(&e.Super, http.MethodPatch, path, map[string]any{"first_name": "M", "password": "new password"}), http.StatusOK)
+	if m["first_name"] != "M" {
+		t.Errorf("PATCH first_name = %v", m)
+	}
+	if after := version(); after != before+1 {
+		t.Errorf("password_version = %d, want %d (password changed)", after, before+1)
+	}
+	// 送出的欄位一律驗證，包括送出與已存相同的不合法值（core 不檢查，由 API 層擋下）。
+	for _, email := range []string{"still-not-an-email", "not-an-email"} {
+		m := want(t, e.Do(&e.Super, http.MethodPatch, path, map[string]any{"email": email}), http.StatusBadRequest)
+		if _, ok := m["email"]; !ok {
+			t.Errorf("PATCH email %q = %v", email, m)
+		}
+	}
+}
