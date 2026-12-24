@@ -177,3 +177,63 @@ func TestAccessNotFound(t *testing.T) {
 		t.Errorf("OPTIONS = %v", m)
 	}
 }
+
+// TestAccessRoleNameFilter：以角色名稱篩選存取列表時，只比對授予這個物件權限的指派，使用者與團隊在其他
+// 物件上的角色不會符合（ADR 0039）。
+func TestAccessRoleNameFilter(t *testing.T) {
+	for _, prefix := range []string{v2, gateway} {
+		t.Run(prefix, func(t *testing.T) {
+			e := newEnv(t)
+			// both 是 A 的成員、C 的管理者（C 沒有團隊，不會經由團隊取得 A 的權限）；TB 在 A 上是 Viewer、在 B
+			// 上是 Other。
+			both, orgC := e.User("both", false), e.Org("C")
+			e.Assign(rbac.OrganizationMember, both, &e.OrgA.ID)
+			e.Assign(rbac.OrganizationAdmin, both, &orgC.ID)
+			tb := e.Team("TB", e.OrgB)
+			for _, a := range []struct {
+				name string
+				org  int64
+			}{{"Viewer", e.OrgA.ID}, {"Other", e.OrgB.ID}} {
+				if _, err := e.RBAC.AssignTeam(t.Context(), nil, e.custom(a.name, rbac.ViewOrganization), tb.ID, &a.org); err != nil {
+					t.Fatal(err)
+				}
+			}
+			users := prefix + "role_user_access/shared.organization/" + id(e.OrgA.ID) + "/?"
+			teams := prefix + "role_team_access/shared.organization/" + id(e.OrgA.ID) + "/?"
+			names := func(path, key string) []string {
+				t.Helper()
+				m := e.do(e.MemberA, http.MethodGet, path+"&order_by="+key, nil, http.StatusOK)
+				out := []string{}
+				for _, r := range m["results"].([]any) {
+					out = append(out, r.(obj)[key].(string))
+				}
+				return out
+			}
+			for _, c := range []struct {
+				path, key string
+				want      []string
+			}{
+				{users + "role_assignments__role_definition__name__icontains=admin", "username", []string{"adminA"}},
+				{users + "role_assignments__role_definition__name=Organization+Member", "username", []string{"both", "memberA"}},
+				{users + "role_assignments__role_definition__name__icontains=member&username=both", "username", []string{"both"}},
+				{users + "not__role_assignments__role_definition__name__icontains=admin&is_superuser=false", "username", []string{"auditor", "both", "memberA"}},
+				{users + "role_assignments__role_definition=" + id(e.role(rbac.OrganizationAdmin)), "username", []string{"adminA"}},
+				{teams + "role_assignments__role_definition__name=Viewer", "name", []string{"TB"}},
+				{teams + "role_assignments__role_definition__name=Other", "name", []string{}},
+			} {
+				if got := names(c.path, c.key); !reflect.DeepEqual(got, c.want) {
+					t.Errorf("%s = %v, want %v", c.path, got, c.want)
+				}
+			}
+			// 指派的其他欄位與角色的其他欄位不能篩選。
+			for _, q := range []string{
+				"role_assignments__user__email=a", "role_assignments__content_type=shared.team", "role_assignments__object_id=1",
+				"role_assignments__role_definition__description=a", "role_assignments__role_definition__created_by__email=a",
+				"order_by=role_assignments__role_definition__name",
+			} {
+				e.do(e.MemberA, http.MethodGet, users+q, nil, http.StatusBadRequest)
+			}
+			e.do(e.MemberA, http.MethodGet, teams+"role_assignments__team__name=x", nil, http.StatusBadRequest)
+		})
+	}
+}

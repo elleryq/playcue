@@ -113,15 +113,20 @@ func (o Object) String() string { return o.Type + ":" + strconv.FormatInt(o.ID, 
 
 // list 執行列表查詢。
 func list[T any](ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query, columns string, limit, offset int) ([]T, error) {
-	if q.Schema() != schema {
+	if !sameSchema(q.Schema(), schema) {
 		return nil, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
 	}
 	return store.List[T](ctx, conn, q, columns, limit, offset)
 }
 
+// sameSchema 回報查詢的 Schema 是否為 schema，或由它加上欄位而來（例如 Access.UserSchema）。
+func sameSchema(got, want *query.Schema) bool {
+	return got == want || got.Model == want.Model && got.Table == want.Table
+}
+
 // count 回傳符合查詢的筆數。
 func count(ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query) (int64, error) {
-	if q.Schema() != schema {
+	if !sameSchema(q.Schema(), schema) {
 		return 0, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
 	}
 	return store.Count(ctx, conn, q)

@@ -95,7 +95,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `rbacapi/`：RBAC 的端點（ADR 0030），兩套 API 共用：`role_definitions/`（含 `user_assignments/`、`team_assignments/`）、`role_user_assignments/`、`role_team_assignments/`。表示依 DAB 的 serializer（controller API 也沒有 `type`），只有 `ObjectDescription` 等少數差異。
     - 指派的列表拒絕 `*_ansible_id` 與 `assignment` 篩選（400，`Resource.CheckQuery`）：忽略它們會讓 collection 刪除別人的指派。撤銷團隊的指派另外允許對團隊有 `change_team` 的人（`rbac.CanUnassignTeam`）。
     - 資源類型與 permission 以 slug 表示（`shared.team`、`shared.view_team`），由 `rbac` 的 `ContentTypeSlug`／`PermissionSlugs`／`Parse*Slug` 轉換。
-    - `role_user_access/`、`role_team_access/`（ADR 0031，`access.go`）：能存取物件的使用者與團隊，以及授予權限的指派。查詢在 `rbac.Access`，規則與 `Has` 相同，修改權限計算時兩邊要一起改（`TestAccessMatchesHas` 比對）。列出看不到的使用者，所以只能以輸出的欄位篩選。
+    - `role_user_access/`、`role_team_access/`（ADR 0031，`access.go`）：能存取物件的使用者與團隊，以及授予權限的指派。查詢在 `rbac.Access`，規則與 `Has` 相同，修改權限計算時兩邊要一起改（`TestAccessMatchesHas` 比對）。列出看不到的使用者，所以只能以輸出的欄位篩選；`role_assignments__role_definition__name` 等只走到授予這個物件權限的指派（`Access.UserSchema`／`TeamSchema`，每個請求產生，ADR 0039）。
   - `tokenapi/`：personal access token 的端點（ADR 0032），兩套 API 共用：`tokens/` 與 `users/<id>/tokens/`、`personal_tokens/`（gateway 的子端點唯讀）。可見範圍、權限與寫入在這裡，表示與欄位在各 API 的 `tokens.go`。只能替自己建立；token 的值只在建立的回應中（`Token.Value`），不可記錄。
   - `activityapi/`：稽核紀錄的端點（ADR 0033），兩套 API 共用查詢、可見範圍與遮蔽（`MaskedChanges`）；表示與篩選的欄位在各 API 的 `activity.go`。controller 為 `activity_stream/` 與使用者、組織、團隊的 `activity_stream/` 子端點，gateway 為 `activitystream/`，都只有 GET。操作者只能以 id 與帳號篩選（不可加入 email）。
     - `coverage_test.go` 的 `TestEveryWriteIsRecorded` 以 `endpoint.Observe` 列出所有寫入的端點，逐一確認產生紀錄。新增寫入的端點時要在這裡加上案例；不需要記錄的要明確列為例外。`TestWriteFailsWithoutActivity` 以相同的案例確認紀錄寫不進去時變更也失敗。直接掛在 mux 上的寫入路徑（登入、登出）不會被列出，要另外測試。
