@@ -69,7 +69,13 @@ func (s *Server) createMember(ctx context.Context, role string, objectID int64, 
 	if err != nil {
 		return user{}, err
 	}
-	c, err := userInput(p, nil)
+	// 與 AWX 相同先驗證欄位，但帳號是否已被使用只對能建立成員的 actor 查詢（ADR 0038）。
+	c, err := userInput(p, nil, func(name string) (bool, error) {
+		if ok, err := canCreateMember(ctx, rb, currentUser(ctx), g); err != nil || !ok {
+			return false, err
+		}
+		return s.Users.UsernameTaken(ctx, name, 0)
+	})
 	if err != nil {
 		return user{}, err
 	}

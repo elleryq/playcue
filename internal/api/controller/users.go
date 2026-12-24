@@ -157,7 +157,10 @@ func renderUser(c *resource.Context, u user) any {
 // 沒有出現的欄位保留原本的值。is_superuser、is_system_auditor 在 PUT 時也保留原本的值（AWX 會設為
 // 預設值 false，ADR 0028）。password 的空字串與 $encrypted$ 表示不修改；建立時必填。帳號與 email
 // 的格式以 identity 寫入時的規則檢查，與其他欄位錯誤一起回傳。
-func userInput(p *resource.Payload, target *identity.User) (identityapi.UserChanges, error) {
+//
+// 帳號格式正確時以 taken 查詢是否已被使用（AWX 的 UniqueValidator），錯誤與其他欄位錯誤一起回傳（#87）。
+// taken 只對能設定這個帳號的 actor 查詢，否則回傳 false，不透露帳號是否存在（ADR 0038）。
+func userInput(p *resource.Payload, target *identity.User, taken func(name string) (bool, error)) (identityapi.UserChanges, error) {
 	var c identityapi.UserChanges
 	str := func(name string, f resource.StringField) *string {
 		f.NullAsEmpty = true
@@ -197,6 +200,15 @@ func userInput(p *resource.Payload, target *identity.User) (identityapi.UserChan
 		}
 		for _, msg := range msgs {
 			p.AddError(name, msg)
+		}
+	}
+	if c.Username != nil && !p.HasError("username") && (target == nil || *c.Username != target.Username) {
+		used, err := taken(*c.Username)
+		if err != nil {
+			return c, err
+		}
+		if used {
+			p.AddError("username", identity.MsgUsernameTaken)
 		}
 	}
 	return c, p.Err()
@@ -251,7 +263,8 @@ func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, err
 			return user{}, resource.ErrPermissionDenied
 		}
 	}
-	c, err := userInput(p, nil)
+	// 到這裡的 actor 是 superuser，或沒有送出內容（沒有帳號，不會查詢）。
+	c, err := userInput(p, nil, func(name string) (bool, error) { return s.Users.UsernameTaken(ctx, name, 0) })
 	if err != nil {
 		return user{}, err
 	}
@@ -297,7 +310,8 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 	if err := updateFilter(ctx, rb, actor, cur, p); err != nil {
 		return user{}, err
 	}
-	c, err := userInput(p, &cur.User)
+	// updateFilter 已擋下不是管理者時修改帳號（Cannot change username），帳號有修改時 actor 能設定它。
+	c, err := userInput(p, &cur.User, func(name string) (bool, error) { return s.Users.UsernameTaken(ctx, name, cur.ID) })
 	if err != nil {
 		return user{}, err
 	}

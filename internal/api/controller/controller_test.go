@@ -766,3 +766,37 @@ func TestUsernameNormalization(t *testing.T) {
 		t.Errorf("PATCH self ｍｅｍｂｅｒＡ = %v", m)
 	}
 }
+
+// TestUsernameTakenWithOtherErrors：帳號已被使用時，與其他欄位錯誤一起回傳（AWX 的 UniqueValidator，#87）；
+// 不能建立成員的 actor 不查詢，帳號存在與否的回應相同（ADR 0038）。
+func TestUsernameTakenWithOtherErrors(t *testing.T) {
+	e := apitest.New(t)
+	taken := []any{"A user with that username already exists."}
+	check := func(name string, m map[string]any, fields ...string) {
+		t.Helper()
+		if !reflect.DeepEqual(m["username"], taken) {
+			t.Errorf("%s: username = %v", name, m["username"])
+		}
+		for _, f := range fields {
+			if _, ok := m[f]; !ok {
+				t.Errorf("%s: no %s error in %v", name, f, m)
+			}
+		}
+	}
+	check("POST users/", want(t, e.Do(&e.Super, http.MethodPost, v2+"users/", map[string]any{"username": "adminA", "email": "bad"}), http.StatusBadRequest), "email", "password")
+	user := v2 + "users/" + id(e.MemberA.ID) + "/"
+	check("PATCH", want(t, e.Do(&e.Super, http.MethodPatch, user, map[string]any{"username": "adminA", "email": "bad"}), http.StatusBadRequest), "email")
+	// 送出自己原本的帳號不算重複。
+	want(t, e.Do(&e.Super, http.MethodPatch, user, map[string]any{"username": "memberA"}), http.StatusOK)
+	members := v2 + "organizations/" + id(e.OrgA.ID) + "/users/"
+	check("POST members", want(t, e.Do(&e.AdminA, http.MethodPost, members, map[string]any{"username": "memberA", "email": "bad", "password": "pw"}), http.StatusBadRequest), "email")
+
+	// memberA 不能建立成員：帳號存在與否都是 403，欄位錯誤時都只有欄位本身的錯誤。
+	for _, name := range []string{"adminA", "brand-new"} {
+		want(t, e.Do(&e.MemberA, http.MethodPost, members, map[string]any{"username": name, "password": "pw"}), http.StatusForbidden)
+		m := want(t, e.Do(&e.MemberA, http.MethodPost, members, map[string]any{"username": name, "email": "bad", "password": "pw"}), http.StatusBadRequest)
+		if _, ok := m["username"]; ok {
+			t.Errorf("memberA POST %s: username error %v", name, m)
+		}
+	}
+}
