@@ -43,7 +43,12 @@ func TestValidEmail(t *testing.T) {
 		{"a b@example.com", false},
 		{`"a"b"@example.com`, false},
 		{`"a b"@example.com`, false}, // 引號中的空白也要跳脫
-		{"ü@example.com", false},     // local part 只有 ASCII
+		{"ü@example.com", false},     // local part 只有 ASCII 的字元類別
+		{"ſ@example.com", true},      // 不分大小寫的比對，ſ 視為 s（與 Python 相同）
+		{"a@ex\u00a0ü.com", false},   // nameprep 禁止的 NBSP
+		{"a@example。com", true},      // U+3002 視為點
+		{"a@ｅｘａｍｐｌｅ.com", true},
+		{"a@" + strings.Repeat(strings.Repeat("中", 15)+".", 8) + "com", true}, // 133 個字元、超過 320 位元組：上限以字元計算
 		{"a@b@example.com", false},
 		{"Alice <a@example.com>", false},
 		{"a@example.com\n", false},

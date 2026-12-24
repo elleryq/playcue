@@ -817,3 +817,28 @@ func TestUserPatchWithStoredInvalidValue(t *testing.T) {
 		}
 	}
 }
+
+// TestUsernameNormalization：帳號以 NFKC 正規化後驗證與寫入（#31）。
+func TestUsernameNormalization(t *testing.T) {
+	e := apitest.New(t)
+	users := v1 + "users/"
+	m := want(t, e.Do(&e.Super, http.MethodPost, users, map[string]any{"username": "ｎｅｗ１", "password": "pw"}), http.StatusCreated)
+	if m["username"] != "new1" {
+		t.Errorf("POST ｎｅｗ１ = %v", m["username"])
+	}
+	// 正規化之後才超過長度上限（ﬃ 展開成 3 個字元）。
+	m = want(t, e.Do(&e.Super, http.MethodPost, users, map[string]any{"username": strings.Repeat("ﬃ", 60), "password": "pw"}), http.StatusBadRequest)
+	if !reflect.DeepEqual(m["username"], []any{"Ensure this field has no more than 150 characters."}) {
+		t.Errorf("POST ﬃ×60 = %v", m)
+	}
+	// 正規化之後與既有的帳號相同。
+	m = want(t, e.Do(&e.Super, http.MethodPatch, users+id(e.MemberA.ID)+"/", map[string]any{"username": "ａｄｍｉｎＡ"}), http.StatusBadRequest)
+	if !reflect.DeepEqual(m["username"], []any{"A user with that username already exists."}) {
+		t.Errorf("PATCH ａｄｍｉｎＡ = %v", m)
+	}
+	// 非管理者送出全形、正規化後等於自己的帳號：checkFields 比較正規化後的值，沒有修改，放行。
+	m = want(t, e.Do(&e.MemberA, http.MethodPatch, users+id(e.MemberA.ID)+"/", map[string]any{"username": "ｍｅｍｂｅｒＡ"}), http.StatusOK)
+	if m["username"] != "memberA" {
+		t.Errorf("PATCH self ｍｅｍｂｅｒＡ = %v", m["username"])
+	}
+}
