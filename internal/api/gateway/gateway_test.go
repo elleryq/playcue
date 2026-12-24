@@ -328,11 +328,17 @@ func TestUsers(t *testing.T) {
 	if got := names(t, m, "username"); m["count"].(float64) != 1 || !reflect.DeepEqual(got, []string{"auditor"}) {
 		t.Errorf("me = %v", m)
 	}
-	want(t, e.Do(nil, http.MethodGet, v1+"me/", nil), http.StatusUnauthorized)
+	if rec := e.Do(nil, http.MethodGet, v1+"me/", nil); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Session" {
+		t.Errorf("me without credentials = %d %q", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
 	// 與 users/ 的列表相同：查詢參數有作用、不合法的參數回 400；OPTIONS 沒有 actions（#71）。
+	if m := want(t, e.Do(&e.Auditor, http.MethodGet, v1+"me/?username=auditor", nil), http.StatusOK); m["count"].(float64) != 1 {
+		t.Errorf("me?username=auditor = %v", m)
+	}
 	if m := want(t, e.Do(&e.Auditor, http.MethodGet, v1+"me/?username=memberA", nil), http.StatusOK); m["count"].(float64) != 0 {
 		t.Errorf("me?username=memberA = %v", m)
 	}
+	want(t, e.Do(&e.Auditor, http.MethodGet, v1+"me/?page=2", nil), http.StatusNotFound)
 	want(t, e.Do(&e.Auditor, http.MethodGet, v1+"me/?order_by=nope", nil), http.StatusBadRequest)
 	m = want(t, e.Do(&e.Auditor, http.MethodOptions, v1+"me/", nil), http.StatusOK)
 	if _, ok := m["actions"]; ok || m["name"] != "Me" {

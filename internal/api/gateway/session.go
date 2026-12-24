@@ -60,8 +60,8 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, http.StatusOK, sessionJSON{ExpiresInSeconds: max(secs, 0)})
 }
 
-// registerMe 掛上 me/：分頁的列表，只有目前的使用者（AWX 的 /api/v2/me/）。篩選、排序、分頁
-// 與 users/ 的列表相同，只是沒有 POST（#71）。
+// registerMe 掛上 me/：分頁的列表，只有目前的使用者，與 controller API 的 me/ 相同。篩選、排序、
+// 分頁與 users/ 的列表相同，只是沒有 POST（#71）。
 func (s *Server) registerMe(mux *http.ServeMux, users *resource.Resource[user]) {
 	me := *users
 	me.Visible = func(ctx context.Context) (query.Cond, error) {
