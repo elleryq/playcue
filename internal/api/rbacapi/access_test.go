@@ -2,7 +2,9 @@ package rbacapi_test
 
 import (
 	"net/http"
+	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -175,5 +177,118 @@ func TestAccessNotFound(t *testing.T) {
 	m := e.do(e.Super, http.MethodOptions, p, nil, http.StatusOK)
 	if g, _ := m["actions"].(obj)["GET"].(obj); g["object_role_assignments"] == nil {
 		t.Errorf("OPTIONS = %v", m)
+	}
+}
+
+// TestAccessRoleNameFilter：以角色名稱篩選存取列表時，只比對授予這個物件權限的指派，使用者與團隊在其他
+// 物件上的角色不會符合（ADR 0039）。
+func TestAccessRoleNameFilter(t *testing.T) {
+	for _, prefix := range []string{v2, gateway} {
+		t.Run(prefix, func(t *testing.T) {
+			e := newEnv(t)
+			// both 是 A 的成員、C 的管理者（C 沒有團隊，不會經由團隊取得 A 的權限）；TB 在 A 上是 Viewer、在 B
+			// 上是 Other。
+			both, orgC := e.User("both", false), e.Org("C")
+			e.Assign(rbac.OrganizationMember, both, &e.OrgA.ID)
+			e.Assign(rbac.OrganizationAdmin, both, &orgC.ID)
+			tb := e.Team("TB", e.OrgB)
+			for _, a := range []struct {
+				name string
+				org  int64
+			}{{"Viewer", e.OrgA.ID}, {"Other", e.OrgB.ID}} {
+				if _, err := e.RBAC.AssignTeam(t.Context(), nil, e.custom(a.name, rbac.ViewOrganization), tb.ID, &a.org); err != nil {
+					t.Fatal(err)
+				}
+			}
+			users := prefix + "role_user_access/shared.organization/" + id(e.OrgA.ID) + "/?"
+			teams := prefix + "role_team_access/shared.organization/" + id(e.OrgA.ID) + "/?"
+			names := func(path, key string) []string {
+				t.Helper()
+				m := e.do(e.MemberA, http.MethodGet, path+"&order_by="+key, nil, http.StatusOK)
+				out := []string{}
+				for _, r := range m["results"].([]any) {
+					out = append(out, r.(obj)[key].(string))
+				}
+				return out
+			}
+			for _, c := range []struct {
+				path, key string
+				want      []string
+			}{
+				{users + "role_assignments__role_definition__name__icontains=admin", "username", []string{"adminA"}},
+				{users + "role_assignments__role_definition__name=Organization+Member", "username", []string{"both", "memberA"}},
+				{users + "role_assignments__role_definition__name__icontains=member&username=both", "username", []string{"both"}},
+				{users + "not__role_assignments__role_definition__name__icontains=admin&is_superuser=false", "username", []string{"auditor", "both", "memberA"}},
+				{users + "role_assignments__role_definition=" + id(e.role(rbac.OrganizationAdmin)), "username", []string{"adminA"}},
+				{teams + "role_assignments__role_definition__name=Viewer", "name", []string{"TB"}},
+				{teams + "role_assignments__role_definition__name=Other", "name", []string{}},
+			} {
+				if got := names(c.path, c.key); !reflect.DeepEqual(got, c.want) {
+					t.Errorf("%s = %v, want %v", c.path, got, c.want)
+				}
+			}
+			// 指派的其他欄位與角色的其他欄位不能篩選。
+			for _, q := range []string{
+				"role_assignments__user__email=a", "role_assignments__content_type=shared.team", "role_assignments__object_id=1",
+				"role_assignments__role_definition__description=a", "role_assignments__role_definition__created_by__email=a",
+				"order_by=role_assignments__role_definition__name",
+			} {
+				e.do(e.MemberA, http.MethodGet, users+q, nil, http.StatusBadRequest)
+			}
+			e.do(e.MemberA, http.MethodGet, teams+"role_assignments__team__name=x", nil, http.StatusBadRequest)
+		})
+	}
+}
+
+// TestAccessRoleFilterMatchesOutput：在各種存取列表上，以每個角色名稱篩選的結果，等於輸出中
+// object_role_assignments 有這個角色的對象（直接、全域、父物件、經由團隊的指派，ADR 0039）。團隊不能
+// 有團隊的權限，所以沒有團隊對團隊的存取列表。
+func TestAccessRoleFilterMatchesOutput(t *testing.T) {
+	e := newEnv(t)
+	adminB, inTB := e.User("adminB", false), e.User("inTB", false)
+	tb, ta := e.Team("TB", e.OrgB), e.Team("TA", e.OrgA)
+	if _, err := e.RBAC.AssignTeam(t.Context(), nil, e.custom("Viewer", rbac.ViewOrganization), tb.ID, &e.OrgA.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.Assign(rbac.OrganizationAdmin, adminB, &e.OrgB.ID)
+	e.Assign(rbac.TeamMember, inTB, &tb.ID)
+	e.Assign(rbac.TeamAdmin, inTB, &ta.ID)
+	e.Assign(rbac.TeamMember, e.MemberA, &ta.ID)
+	org, team := id(e.OrgA.ID), id(ta.ID)
+	for _, c := range []struct{ path, key string }{
+		{"role_user_access/shared.organization/" + org + "/", "username"},
+		{"role_user_access/shared.view_organization/" + org + "/", "username"},
+		{"role_user_access/shared.change_organization/" + org + "/", "username"},
+		{"role_user_access/shared.team/" + team + "/", "username"},
+		{"role_user_access/shared.change_team/" + team + "/", "username"},
+		{"role_team_access/shared.organization/" + org + "/", "name"},
+	} {
+		for _, prefix := range []string{v2, gateway} {
+			path := prefix + c.path + "?page_size=200"
+			byRole := map[string][]string{}
+			for _, r := range e.do(e.AdminA, http.MethodGet, path, nil, http.StatusOK)["results"].([]any) {
+				for _, a := range r.(obj)["object_role_assignments"].([]any) {
+					name := a.(obj)["role_definition"].(obj)["name"].(string)
+					if who := r.(obj)[c.key].(string); !slices.Contains(byRole[name], who) {
+						byRole[name] = append(byRole[name], who)
+					}
+				}
+			}
+			if len(byRole) == 0 {
+				t.Errorf("%s: no roles", path)
+			}
+			for name, want := range byRole {
+				var got []string
+				m := e.do(e.AdminA, http.MethodGet, path+"&role_assignments__role_definition__name="+url.QueryEscape(name), nil, http.StatusOK)
+				for _, r := range m["results"].([]any) {
+					got = append(got, r.(obj)[c.key].(string))
+				}
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("%s role %q = %v, want %v", path, name, got, want)
+				}
+			}
+		}
 	}
 }

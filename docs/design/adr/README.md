@@ -52,3 +52,4 @@
 | [0036](0036-related-user-filter-fields.md) | 經過關聯篩選使用者時只能使用摘要中的欄位 | 已採用 |
 | [0037](0037-related-team-organization-filter-fields.md) | 經過關聯篩選團隊與組織時只能使用摘要中的欄位，組織不能以團隊篩選 | 已採用 |
 | [0038](0038-username-uniqueness-check-authorized-only.md) | gateway 的帳號唯一性只對能設定帳號的 actor 在欄位驗證中檢查 | 已採用 |
+| [0039](0039-access-list-role-assignments-filter.md) | 存取列表的 role_assignments 只走到授予這個物件權限的指派 | 已採用 |

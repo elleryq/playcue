@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -113,15 +114,29 @@ func (o Object) String() string { return o.Type + ":" + strconv.FormatInt(o.ID, 
 
 // list 執行列表查詢。
 func list[T any](ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query, columns string, limit, offset int) ([]T, error) {
-	if q.Schema() != schema {
+	if !sameSchema(q.Schema(), schema) {
 		return nil, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
 	}
 	return store.List[T](ctx, conn, q, columns, limit, offset)
 }
 
+// sameSchema 回報查詢的 Schema 是否為 schema，或是 withRoleAssignments 由它加上 role_assignments 而來
+// （Access.UserSchema 等）。其他 Model 與 Table 相同的 Schema（例如 identity.UserSchema，有 email）不算。
+func sameSchema(got, want *query.Schema) bool {
+	if got == want {
+		return true
+	}
+	n := len(want.Fields)
+	return got.Model == want.Model && got.Table == want.Table && len(got.Fields) == n+1 &&
+		slices.EqualFunc(got.Fields[:n], want.Fields, func(a, b query.Field) bool {
+			return a.Name == b.Name && a.Column == b.Column && a.Type == b.Type && a.Relation == b.Relation && a.Private == b.Private
+		}) &&
+		got.Fields[n].Name == roleAssignments
+}
+
 // count 回傳符合查詢的筆數。
 func count(ctx context.Context, conn db.DBTX, schema *query.Schema, q *query.Query) (int64, error) {
-	if q.Schema() != schema {
+	if !sameSchema(q.Schema(), schema) {
 		return 0, fmt.Errorf("query is for %s, not %s", q.Schema().Model, schema.Model)
 	}
 	return store.Count(ctx, conn, q)

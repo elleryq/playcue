@@ -110,11 +110,14 @@ type kind struct {
 	render func(c *resource.Context, a assignment, j assignmentJSON) any
 
 	// 以下給 role_user_access、role_team_access 使用（access.go）。
+	// accessSchema 不含 role_assignments，給 OPTIONS 與存在的檢查；列表用 accessSchemaOf。
 	accessSchema *query.Schema
-	grantSchema  *query.Schema // 個別對象的指派可以篩選的欄位
-	accessFields []render.Field
-	listAccess   func(ctx context.Context, q *query.Query, limit, offset int) ([]accessActor, error)
-	countAccess  func(ctx context.Context, q *query.Query) (int64, error)
+	// accessSchemaOf 是一個物件的存取列表的 Schema（多了只走到授予權限的指派的 role_assignments）。
+	accessSchemaOf func(rbac.Access) *query.Schema
+	grantSchema    *query.Schema // 個別對象的指派可以篩選的欄位
+	accessFields   []render.Field
+	listAccess     func(ctx context.Context, q *query.Query, limit, offset int) ([]accessActor, error)
+	countAccess    func(ctx context.Context, q *query.Query) (int64, error)
 	// actors 與 grants 是有權限的對象與授予權限的指派的條件。
 	actors func(a rbac.Access) query.Cond
 	grants func(a rbac.Access) query.Cond
@@ -153,7 +156,7 @@ func (s *Server) userKind() *kind {
 			j.Related.User, j.SummaryFields.User = c.URL("users", a.targetID), a.target
 			return userAssignmentJSON{assignmentJSON: j, User: a.targetID}
 		},
-		accessSchema: rbac.AccessUserSchema, grantSchema: rbac.AccessUserAssignmentSchema, accessFields: userAccessFields(),
+		accessSchema: rbac.AccessUserSchema, accessSchemaOf: rbac.Access.UserSchema, grantSchema: rbac.AccessUserAssignmentSchema, accessFields: userAccessFields(),
 		listAccess: s.listUserAccess, countAccess: s.Ops.RBAC.CountAccessUsers,
 		actors: rbac.Access.Users, grants: rbac.Access.UserAssignments,
 	}
@@ -196,7 +199,7 @@ func (s *Server) teamKind() *kind {
 			j.Related.Team, j.SummaryFields.Team = c.URL("teams", a.targetID), a.target
 			return teamAssignmentJSON{assignmentJSON: j, Team: a.targetID}
 		},
-		accessSchema: rbac.AccessTeamSchema, grantSchema: rbac.AccessTeamAssignmentSchema, accessFields: teamAccessFields(),
+		accessSchema: rbac.AccessTeamSchema, accessSchemaOf: rbac.Access.TeamSchema, grantSchema: rbac.AccessTeamAssignmentSchema, accessFields: teamAccessFields(),
 		listAccess: s.listTeamAccess, countAccess: s.Ops.RBAC.CountAccessTeams,
 		actors: rbac.Access.Teams, grants: rbac.Access.TeamAssignments,
 	}

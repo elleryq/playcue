@@ -2,7 +2,9 @@ package rbac
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/elleryq/playcue/internal/query"
@@ -58,6 +60,85 @@ func accessAssignmentSchema(model, table, actor string) *query.Schema {
 	}
 }
 
+// accessRoleSchema 是存取列表經過 role_assignments 走到的角色：只有 id 與 name，兩者都在輸出的
+// object_role_assignments 中。
+var accessRoleSchema = &query.Schema{
+	Model: "RoleDefinition", Type: "roledefinition", Table: "role_definitions {t}",
+	Fields: []query.Field{
+		{Name: "id", Column: "{t}.id", Type: query.Int},
+		{Name: "name", Column: "{t}.name", Type: query.String},
+	},
+}
+
+// accessRoleAssignmentSchema 是存取列表經過 role_assignments 走到的指派，只能再走到角色。
+func accessRoleAssignmentSchema(model, table string) *query.Schema {
+	return &query.Schema{
+		Model: model, Type: strings.ToLower(model), Table: table + " {t}",
+		Fields: []query.Field{
+			{Name: "id", Column: "{t}.id", Type: query.Int},
+			{
+				Name: "role_definition", Column: "{t}.role_definition_id", Type: query.Ref,
+				Relation: &query.Relation{Schema: accessRoleSchema, From: "role_definitions {r}", Where: "{r}.id = {t}.role_definition_id"},
+			},
+		},
+	}
+}
+
+var (
+	accessUserRoleAssignmentSchema = accessRoleAssignmentSchema("RoleUserAssignment", "role_user_assignments")
+	accessTeamRoleAssignmentSchema = accessRoleAssignmentSchema("RoleTeamAssignment", "role_team_assignments")
+)
+
+// UserSchema 是 a 的使用者存取列表的 Schema：AccessUserSchema 加上 role_assignments（例如
+// role_assignments__role_definition__name__icontains，ansible-ui 的存取列表使用）。DAB 走到使用者所有的
+// 指派；列表包含請求者看不到的使用者，這裡只走到授予 a 權限的指派，它們的角色本來就在輸出中（ADR 0039）。
+func (a Access) UserSchema() *query.Schema {
+	return withRoleAssignments(AccessUserSchema, accessUserRoleAssignmentSchema, "role_user_assignments", "user", a.userGrants(literal, "{r}"))
+}
+
+// TeamSchema 是 a 的團隊存取列表的 Schema，規則同 UserSchema。
+func (a Access) TeamSchema() *query.Schema {
+	return withRoleAssignments(AccessTeamSchema, accessTeamRoleAssignmentSchema, "role_team_assignments", "team", a.grants(literal, "{r}"))
+}
+
+// roleAssignments 是存取列表走到指派的欄位名稱（DAB 的 related_name）。
+const roleAssignments = "role_assignments"
+
+// withRoleAssignments 回傳 base 加上 role_assignments 的 Schema，只走到符合 grants 之一的指派。grants 以
+// literal 產生，a 要來自 ParseAccessSlug 與存在的物件 id（permission 是 registry 中的名稱）。
+func withRoleAssignments(base, rel *query.Schema, table, actor string, grants []string) *query.Schema {
+	s := *base
+	s.Fields = append(slices.Clip(base.Fields), query.Field{
+		Name: roleAssignments,
+		Relation: &query.Relation{
+			Schema: rel,
+			From:   table + " {r}",
+			Where:  "{r}." + actor + "_id = {t}.id AND " + anyOf(grants),
+		},
+	})
+	return &s
+}
+
+// literal 把值直接寫進 SQL，給沒有參數的 Relation.Where 使用。值只有物件的 id 與 registry 中的 permission
+// 名稱，不是請求中的字串。
+func literal(v any) string {
+	switch v := v.(type) {
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case []string:
+		quoted := make([]string, len(v))
+		for i, s := range v {
+			if strings.ContainsAny(s, `'\`) {
+				panic(fmt.Sprintf("rbac: cannot write %q as a literal", s))
+			}
+			quoted[i] = quote(s)
+		}
+		return "ARRAY[" + strings.Join(quoted, ", ") + "]"
+	default:
+		panic(fmt.Sprintf("rbac: cannot write %T as a literal", v))
+	}
+}
+
 // AccessUser 是能存取物件的使用者。
 type AccessUser struct {
 	ID          int64  `db:"id"`
@@ -74,7 +155,7 @@ type AccessTeam struct {
 	OrganizationID int64  `db:"organization_id"`
 }
 
-// ListAccessUsers 回傳符合查詢（以 AccessUserSchema 組成）的一頁使用者。
+// ListAccessUsers 回傳符合查詢（以 AccessUserSchema 或 Access.UserSchema 組成）的一頁使用者。
 func (s *Service) ListAccessUsers(ctx context.Context, q *query.Query, limit, offset int) ([]AccessUser, error) {
 	return list[AccessUser](ctx, s.conn, AccessUserSchema, q, "{t}.id, {t}.username, {t}.is_superuser, {t}.first_name, {t}.last_name", limit, offset)
 }
@@ -84,7 +165,7 @@ func (s *Service) CountAccessUsers(ctx context.Context, q *query.Query) (int64, 
 	return count(ctx, s.conn, AccessUserSchema, q)
 }
 
-// ListAccessTeams 回傳符合查詢（以 AccessTeamSchema 組成）的一頁團隊。
+// ListAccessTeams 回傳符合查詢（以 AccessTeamSchema 或 Access.TeamSchema 組成）的一頁團隊。
 func (s *Service) ListAccessTeams(ctx context.Context, q *query.Query, limit, offset int) ([]AccessTeam, error) {
 	return list[AccessTeam](ctx, s.conn, AccessTeamSchema, q, "{t}.id, {t}.name, {t}.organization_id", limit, offset)
 }

@@ -160,7 +160,7 @@ func (s *Server) accessList(r *http.Request, k *kind) (*resource.Resource[access
 	}
 	details := []string{rbac.ContentTypeSlug(a.Object.Type), strconv.FormatInt(a.Object.ID, 10)}
 	return &resource.Resource[accessActor]{
-		Schema: k.accessSchema, Fields: k.accessFields,
+		Schema: k.accessSchemaOf(a), Fields: k.accessFields,
 		List: func(ctx context.Context, q *query.Query, limit, offset int) ([]accessActor, error) {
 			items, err := k.listAccess(ctx, q, limit, offset)
 			if err != nil {
