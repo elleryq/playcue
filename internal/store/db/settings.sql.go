@@ -30,6 +30,31 @@ func (q *Queries) GetSetting(ctx context.Context, key string) (Setting, error) {
 	return i, err
 }
 
+const getSettings = `-- name: GetSettings :many
+SELECT key, value, modified FROM settings WHERE key = ANY($1::text[])
+`
+
+// 一次讀取多個設定（沒有修改過的設定不在結果中）。
+func (q *Queries) GetSettings(ctx context.Context, keys []string) ([]Setting, error) {
+	rows, err := q.db.Query(ctx, getSettings, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Setting
+	for rows.Next() {
+		var i Setting
+		if err := rows.Scan(&i.Key, &i.Value, &i.Modified); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSettings = `-- name: ListSettings :many
 SELECT key, value, modified FROM settings ORDER BY key
 `

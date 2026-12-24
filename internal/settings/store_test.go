@@ -271,3 +271,52 @@ func TestStoreReadOnlyReadsStoredValue(t *testing.T) {
 		t.Errorf("Reset err = %v, want ErrReadOnly", err)
 	}
 }
+
+// Bools 以一次查詢讀取多個布林設定，規則與 Bool 相同（#49）。
+func TestStoreBools(t *testing.T) {
+	ctx := t.Context()
+	r := NewRegistry()
+	if err := r.RegisterCategory(Category{Slug: "system", Name: "System"}); err != nil {
+		t.Fatal(err)
+	}
+	r.MustRegister(
+		Definition{Key: "A", Category: "system", Type: Bool, Default: true},
+		Definition{Key: "B", Category: "system", Type: Bool, Default: false},
+		Definition{Key: "C", Category: "system", Type: Bool, Default: true},
+		Definition{Key: "D", Category: "system", Type: Bool, Default: false, NoFallback: true},
+		Definition{Key: "N", Category: "system", Type: Int, Default: 0},
+	)
+	pool := migrated.NewPool(t)
+	s := NewStore(r, pool, slog.New(slog.DiscardHandler))
+
+	got, err := s.Bools(ctx, "A", "B", "C")
+	if err != nil || !reflect.DeepEqual(got, []bool{true, false, true}) {
+		t.Errorf("defaults = %v, %v", got, err)
+	}
+	// 修改過的值；不合格的值改用預設值（同 Bool）。
+	if _, err := pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('B', 'true'), ('C', '"nope"')`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Bools(ctx, "C", "B", "A")
+	if err != nil || !reflect.DeepEqual(got, []bool{true, true, true}) {
+		t.Errorf("stored = %v, %v", got, err)
+	}
+	for _, key := range []string{"A", "B", "C"} {
+		if b, err := s.Bool(ctx, key); err != nil || b != got[map[string]int{"C": 0, "B": 1, "A": 2}[key]] {
+			t.Errorf("Bool(%s) = %v, %v; differs from Bools", key, b, err)
+		}
+	}
+	// NoFallback 的設定不合格時回傳錯誤；未知的設定與型別不符也是錯誤。
+	if _, err := pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('D', '1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Bools(ctx, "A", "D"); err == nil {
+		t.Error("invalid NoFallback value accepted")
+	}
+	if _, err := s.Bools(ctx, "A", "NOPE"); !errors.Is(err, ErrUnknownSetting) {
+		t.Errorf("unknown key: err = %v", err)
+	}
+	if _, err := s.Bools(ctx, "N"); err == nil {
+		t.Error("type mismatch accepted")
+	}
+}

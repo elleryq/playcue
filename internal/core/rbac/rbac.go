@@ -58,14 +58,13 @@ func New(conn store.Conn, s *settings.Store) *Service {
 // PinSettings 回傳先讀好權限計算所需設定的 Service，之後不再讀取設定，給 WithTx 使用。
 // 只給單一請求使用，不要保存：之後修改的設定不會反映在回傳的 Service 中。
 func (s *Service) PinSettings(ctx context.Context) (*Service, error) {
-	var pinned [numPolicySettings]bool
-	for i, key := range policySettingKeys {
-		v, err := s.settings.Bool(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		pinned[i] = v
+	// 一次查詢讀取全部（每個寫入請求都會呼叫，#49）。
+	vals, err := s.settings.Bools(ctx, policySettingKeys[:]...)
+	if err != nil {
+		return nil, err
 	}
+	var pinned [numPolicySettings]bool
+	copy(pinned[:], vals)
 	c := *s
 	c.pinned = &pinned
 	return &c, nil
