@@ -3,6 +3,8 @@ package settings
 import (
 	"fmt"
 	"math"
+	"net/http"
+	"strings"
 )
 
 // 內建的分類。
@@ -97,8 +99,53 @@ func NewDefaultRegistry() *Registry {
 			Label:    "Organization Admins Can Manage Users and Teams",
 			Help:     "Controls whether any Organization Admin has the privileges to create and manage users and teams.",
 		},
+		// session 數上限與 CSRF 的信任來源（ADR 0040）。名稱、分類、範圍與說明沿用 AWX。
+		Definition{
+			Key:      SessionsPerUser,
+			Category: CategoryAuthentication,
+			Type:     Int,
+			Default:  int64(-1),
+			Min:      new(int64(-1)),
+			Label:    "Maximum number of simultaneous logged in sessions",
+			Help:     "Maximum number of simultaneous logged in sessions a user may have. To disable enter -1.",
+		},
+		Definition{
+			Key:      CSRFTrustedOrigins,
+			Category: CategorySystem,
+			Type:     StringList,
+			Default:  []string{},
+			Label:    "CSRF Trusted Origins List",
+			Help: "If the service is behind a reverse proxy/load balancer, use this setting to configure the " +
+				"schema://addresses from which the service should trust Origin header values.",
+			CheckSet: checkTrustedOrigins,
+		},
 	)
 	return r
+}
+
+// SessionsPerUser 是每個使用者同時有效的 session 數上限；-1 表示不限制。
+const SessionsPerUser = "SESSIONS_PER_USER"
+
+// CSRFTrustedOrigins 是 session 的寫入請求另外信任的來源（scheme://host[:port]）。
+const CSRFTrustedOrigins = "CSRF_TRUSTED_ORIGINS"
+
+// checkTrustedOrigins 檢查每個來源：沒有 scheme 時的訊息同 AWX（Django 4.0 的檢查）；其他
+// http.CrossOriginProtection 不接受的格式（路徑、萬用字元等）也拒絕，不在執行時才被略過。
+func checkTrustedOrigins(v any) error {
+	p := http.NewCrossOriginProtection()
+	for _, origin := range v.([]string) {
+		if !strings.Contains(origin, "://") {
+			//nolint:staticcheck // ST1005：訊息沿用 AWX（Django），會顯示給使用者。
+			return fmt.Errorf("As of Django 4.0, the values in the CSRF_TRUSTED_ORIGINS setting must start with a scheme "+
+				"(usually http:// or https://) but found %s. See the release notes for details.", origin)
+		}
+		// Django 支援 *.example.com 的子網域萬用字元，CrossOriginProtection 只比對完全相同的來源，萬用字元
+		// 永遠不會符合。
+		if err := p.AddTrustedOrigin(origin); err != nil || strings.Contains(origin, "*") {
+			return fmt.Errorf("%s is not a valid origin: use scheme://host[:port] without a path or wildcard", origin)
+		}
+	}
+	return nil
 }
 
 // ActivityRetentionDays 是稽核紀錄的保留天數；0 表示永久保留。

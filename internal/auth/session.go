@@ -107,9 +107,13 @@ type LoginParams struct {
 	Age             time.Duration // 閒置逾時
 	Old             string        // 請求原本帶的 cookie，它的 session 會刪除；沒有時為空字串
 	RemoteAddr      string        // 稽核紀錄中的來源位址
+	// Limit 是使用者同時有效的 session 數上限（SESSIONS_PER_USER）；超過時刪除最舊的，nil 表示不限制
+	// （設定為 -1 時）。同 AWX，0 會連新的 session 一起刪除。
+	Limit *int64
 }
 
-// Login 為使用者建立新的 session，並刪除 p.Old 的 session。兩者與稽核紀錄在同一個交易中。
+// Login 為使用者建立新的 session，並刪除 p.Old 的 session 與超過 p.Limit 的舊 session。這些與稽核紀錄在
+// 同一個交易中。
 //
 // 先以 FOR SHARE 鎖住使用者，再確認密碼的版本：驗證之後密碼被重設時，重設已經刪除現有的 session，不能再以
 // 舊密碼建立新的。密碼已經被修改或使用者已經被刪除時回傳 identity.ErrInvalidCredentials，不留下 session 與紀錄。
@@ -129,7 +133,15 @@ func (s *Sessions) Login(ctx context.Context, p LoginParams) (*Session, error) {
 		if err := recordSession(ctx, tx, audit.Create, p.UserID, audit.Changes{"remote_addr": p.RemoteAddr}); err != nil {
 			return err
 		}
-		return txs.Logout(ctx, p.Old)
+		if err := txs.Logout(ctx, p.Old); err != nil {
+			return err
+		}
+		if p.Limit == nil {
+			return nil
+		}
+		// 同 AWX：新的 session 建立之後刪除超過上限的舊 session，不記錄（與修改密碼時刪除 session 相同）。
+		_, err = txs.q.DeleteSessionsOverLimit(ctx, db.DeleteSessionsOverLimitParams{UserID: p.UserID, Keep: *p.Limit})
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -386,7 +398,7 @@ type SessionAuth struct {
 	Sessions *Sessions
 	Users    *identity.Service
 	Settings *settings.Store
-	CSRF     *http.CrossOriginProtection
+	CSRF     *CSRF
 	// NoRefresh 回傳 true 的請求不延長 session，例如查詢剩餘時間的 GET session/
 	// （客戶端定期輪詢，若延長就永遠不會閒置逾時，ADR 0026）。nil 表示一律延長。
 	// 逾時被調短而到期時間超過新的逾時時仍然縮短，回報的剩餘時間不會大於逾時。
@@ -420,7 +432,7 @@ func (a *SessionAuth) Authenticate(r *http.Request) (*Identity, error) {
 	}
 	// CSRF 在延長之前檢查：被拒絕的請求不延長 session。
 	if err := a.CSRF.Check(r); err != nil {
-		return nil, ErrCSRF
+		return nil, err
 	}
 	if a.NoRefresh != nil && a.NoRefresh(r) {
 		sess.stale, sess.shortenOnly = sess.overAge, true

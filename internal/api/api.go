@@ -36,7 +36,7 @@ func NewHandler(o Options) http.Handler { return newHandler(o) }
 
 // newHandler 建立 API 的 http.Handler；register 讓測試加上自己的 endpoint。
 func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
-	csrf := http.NewCrossOriginProtection()
+	csrf := &auth.CSRF{Settings: o.Settings, Logger: o.Logger}
 	chain := auth.Chain{
 		// 先看 Authorization header，再看 session cookie（ADR 0024）。
 		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger},

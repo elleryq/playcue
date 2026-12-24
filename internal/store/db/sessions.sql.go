@@ -83,6 +83,31 @@ func (q *Queries) DeleteSession(ctx context.Context, keyHash []byte) (DeleteSess
 	return i, err
 }
 
+const deleteSessionsOverLimit = `-- name: DeleteSessionsOverLimit :execrows
+DELETE FROM sessions
+WHERE key_hash IN (
+    SELECT s.key_hash FROM sessions s
+    WHERE s.user_id = $1 AND s.expires > now()
+    ORDER BY s.created DESC, s.key_hash
+    OFFSET $2::bigint
+)
+`
+
+type DeleteSessionsOverLimitParams struct {
+	UserID int64
+	Keep   int64
+}
+
+// 保留使用者最新的 keep 個沒有過期的 session，刪除其他沒有過期的 session（SESSIONS_PER_USER，同 AWX：
+// 依建立時間由新到舊，過期的 session 不計算，由清理刪除）。
+func (q *Queries) DeleteSessionsOverLimit(ctx context.Context, arg DeleteSessionsOverLimitParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteSessionsOverLimit, arg.UserID, arg.Keep)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteUserSessions = `-- name: DeleteUserSessions :execrows
 DELETE FROM sessions WHERE user_id = $1
 `
