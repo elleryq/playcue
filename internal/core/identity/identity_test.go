@@ -204,6 +204,7 @@ func TestUserValidation(t *testing.T) {
 		{identity.User{Username: "nul\x00"}, "username", "Null characters are not allowed."},
 		{identity.User{Username: "u", Email: "not-an-email"}, "email", "Enter a valid email address."},
 		{identity.User{Username: "u", Email: "Alice <a@example.com>"}, "email", "Enter a valid email address."},
+		{identity.User{Username: "u", Email: "a@foo"}, "email", "Enter a valid email address."},
 		{identity.User{Username: "u", FirstName: strings.Repeat("名", 151)}, "first_name", "Ensure this field has no more than 150 characters."},
 		{identity.User{Username: "u", LastName: strings.Repeat("x", 151)}, "last_name", "Ensure this field has no more than 150 characters."},
 	}
@@ -245,6 +246,37 @@ func TestUserValidation(t *testing.T) {
 	}
 	_, err = s.UpdateUserWithHash(ctx, nil, bad, h)
 	wantFieldError(t, err, "email", "Enter a valid email address.")
+
+	// 帳號以 NFKC 正規化後寫入，全形與半形是同一個帳號（#31）。
+	full, err := s.CreateUser(ctx, nil, identity.User{Username: "ｆｕｌｌ"}, "pw")
+	if err != nil || full.Username != "full" {
+		t.Fatalf("CreateUser(ｆｕｌｌ) = %q, %v; want full", full.Username, err)
+	}
+	_, err = s.CreateUser(ctx, nil, identity.User{Username: "full"}, "pw")
+	wantFieldError(t, err, "username", "A user with that username already exists.")
+	full.Username = "ｆｕｌｌ２"
+	if full, err = s.UpdateUser(ctx, nil, full); err != nil || full.Username != "full2" {
+		t.Errorf("UpdateUser(ｆｕｌｌ２) = %q, %v; want full2", full.Username, err)
+	}
+	// 資料庫中沒有正規化的帳號（舊版寫入）：修改其他欄位時保持原樣，不因正規化後相撞而失敗。
+	if _, err := pool.Exec(ctx, "UPDATE users SET username = 'ｌｅｇａｃｙ２' WHERE id = $1", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateUser(ctx, nil, identity.User{Username: "legacy2"}, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.GetUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.FirstName = "Kept"
+	if got, err := s.UpdateUser(ctx, nil, stored); err != nil || got.Username != "ｌｅｇａｃｙ２" {
+		t.Errorf("UpdateUser(first_name) of an unnormalized username = %q, %v; want unchanged", got.Username, err)
+	}
+	// 正規化之後才超過長度上限（ﬃ 展開成 3 個字元）。
+	stored.Username = strings.Repeat("ﬃ", 60)
+	_, err = s.UpdateUser(ctx, nil, stored)
+	wantFieldError(t, err, "username", "Ensure this field has no more than 150 characters.")
 
 	// Unicode 字母與數字、@.+-_ 都可以使用；150 個字元（非位元組）不超過上限。
 	for _, name := range []string{"王小明", "user.name@example.com", "a+b-c_d", "١٢٣", strings.Repeat("名", 150)} {

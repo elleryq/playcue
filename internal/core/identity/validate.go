@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/mail"
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/elleryq/playcue/internal/core"
 )
@@ -34,6 +35,13 @@ const (
 // usernamePattern 同 Django 的 UnicodeUsernameValidator（^[\w.@+-]+\Z）：
 // Python 的 \w 在 str 中是 Unicode 字母、數字與底線。
 var usernamePattern = regexp.MustCompile(`^[\p{L}\p{N}_.@+-]+$`)
+
+// NormalizeUsername 以 NFKC 正規化帳號，同 Django 的 AbstractBaseUser.normalize_username（AWX 經由
+// serializer 的 full_clean 呼叫，#31），例如全形的「ａｄｍｉｎ」與「admin」是同一個帳號。identity 寫入前
+// 一律正規化；API 在驗證、檢查唯一性與權限之前也先正規化，讓比較的是實際寫入的值。
+//
+// Django 先以原本的值驗證欄位再正規化；這裡先正規化再驗證，確保寫入的值符合規則。
+func NormalizeUsername(name string) string { return norm.NFKC.String(name) }
 
 // checkString 檢查必填、長度與 NUL 字元（PostgreSQL 的 text 不能存 NUL）。
 func checkString(ve *core.ValidationError, field, value string, required bool, maxLen int) bool {
@@ -96,16 +104,6 @@ func validateUserChanges(cur, u *User) error {
 		}
 	}
 	return out.Err()
-}
-
-// validEmail 接受單純的 addr-spec（local@domain），不接受顯示名稱或角括號。
-func validEmail(s string) bool {
-	a, err := mail.ParseAddress(s)
-	if err != nil || a.Name != "" || a.Address != s {
-		return false
-	}
-	_, domain, ok := strings.Cut(s, "@")
-	return ok && domain != "" && !strings.HasPrefix(domain, "[")
 }
 
 func validateOrganization(o *Organization) error {

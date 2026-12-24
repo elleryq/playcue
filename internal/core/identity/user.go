@@ -59,6 +59,7 @@ func (s *Service) GetUser(ctx context.Context, id int64) (User, error) {
 // CreateUser 建立使用者。pw 為空字串時，使用者沒有可以使用的本地密碼
 // （例如由外部驗證建立的使用者）。u 的 ID、LastLogin 與時間欄位會被忽略。
 func (s *Service) CreateUser(ctx context.Context, actor *int64, u User, pw string) (User, error) {
+	u.Username = NormalizeUsername(u.Username)
 	if err := validateUser(&u); err != nil {
 		return User{}, err
 	}
@@ -73,6 +74,7 @@ func (s *Service) CreateUser(ctx context.Context, actor *int64, u User, pw strin
 // 使用（雜湊在交易外計算）。h 是零值時回傳 ErrNoPasswordHash。orgs 是呼叫端接著在同一個交易中讓他加入的
 // 組織，只寫入稽核紀錄，決定誰看得到。
 func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, h PasswordHash, orgs ...int64) (User, error) {
+	u.Username = NormalizeUsername(u.Username)
 	if err := validateUser(&u); err != nil {
 		return User{}, err
 	}
@@ -130,6 +132,10 @@ func (s *Service) writeUser(ctx context.Context, actor *int64, id int64, u *User
 		}
 		out = cur
 		if u != nil {
+			// 只在帳號有修改時正規化：資料庫中沒有正規化的帳號（舊版或升級期間寫入）在修改其他欄位時保持原樣。
+			if u.Username != cur.Username {
+				u.Username = NormalizeUsername(u.Username)
+			}
 			if err := validateUserChanges(&cur, u); err != nil {
 				return err
 			}

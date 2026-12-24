@@ -158,6 +158,10 @@ func userInput(ctx context.Context, rb *rbac.Service, actor identity.User, targe
 		return nil
 	}
 	c.Username = str("username", resource.StringField{Required: true, MaxLength: maxUsername})
+	if c.Username != nil {
+		// 驗證、唯一性與權限都以實際寫入的值比較（#31）。
+		*c.Username = identity.NormalizeUsername(*c.Username)
+	}
 	c.Email = str("email", resource.StringField{AllowBlank: true, MaxLength: maxEmail})
 	c.FirstName = str("first_name", resource.StringField{AllowBlank: true, MaxLength: maxName})
 	c.LastName = str("last_name", resource.StringField{AllowBlank: true, MaxLength: maxName})

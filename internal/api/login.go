@@ -61,7 +61,9 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	u, version, err := h.users.AuthenticateVersion(ctx, in.Username, in.Password)
+	// Django 的 AuthenticationForm（UsernameField）以 NFKC 正規化帳號，與寫入時相同（#31）。Basic 驗證
+	// 不正規化，同 DRF 的 BasicAuthentication。
+	u, version, err := h.users.AuthenticateVersion(ctx, identity.NormalizeUsername(in.Username), in.Password)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
 		h.invalidCredentials(w, r, in.Username)
 		return
