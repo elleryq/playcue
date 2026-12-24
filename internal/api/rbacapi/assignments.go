@@ -110,6 +110,7 @@ type kind struct {
 	render func(c *resource.Context, a assignment, j assignmentJSON) any
 
 	// 以下給 role_user_access、role_team_access 使用（access.go）。
+	// accessSchema 不含 role_assignments，給 OPTIONS 與存在的檢查；列表用 accessSchemaOf。
 	accessSchema *query.Schema
 	// accessSchemaOf 是一個物件的存取列表的 Schema（多了只走到授予權限的指派的 role_assignments）。
 	accessSchemaOf func(rbac.Access) *query.Schema

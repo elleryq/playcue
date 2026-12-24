@@ -31,5 +31,6 @@
 
 - ansible-ui 的存取列表可以以角色名稱篩選，結果與畫面上每一列的角色一致。
 - 與 DAB 不同：使用者在其他物件上的角色不會符合。依賴 DAB 行為的客戶端會得到較少的結果。
-- superuser 沒有指派，不會符合任何 `role_assignments` 條件，與 DAB 相同。
+- superuser 經由 `is_superuser` 取得權限；沒有授予權限的指派時不會符合 `role_assignments` 的條件，與 DAB 相同。
+- 物件的 id 與 permission 名稱寫進 SQL，每個物件的 SQL 文字不同，pgx 的 statement cache 會各存一份；只在使用這個篩選時發生。
 - 新增經過 `role_assignments` 可以使用的欄位時，要確認它已經出現在輸出中。

@@ -2,7 +2,9 @@ package rbacapi_test
 
 import (
 	"net/http"
+	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -235,5 +237,58 @@ func TestAccessRoleNameFilter(t *testing.T) {
 			}
 			e.do(e.MemberA, http.MethodGet, teams+"role_assignments__team__name=x", nil, http.StatusBadRequest)
 		})
+	}
+}
+
+// TestAccessRoleFilterMatchesOutput：在各種存取列表上，以每個角色名稱篩選的結果，等於輸出中
+// object_role_assignments 有這個角色的對象（直接、全域、父物件、經由團隊的指派，ADR 0039）。團隊不能
+// 有團隊的權限，所以沒有團隊對團隊的存取列表。
+func TestAccessRoleFilterMatchesOutput(t *testing.T) {
+	e := newEnv(t)
+	adminB, inTB := e.User("adminB", false), e.User("inTB", false)
+	tb, ta := e.Team("TB", e.OrgB), e.Team("TA", e.OrgA)
+	if _, err := e.RBAC.AssignTeam(t.Context(), nil, e.custom("Viewer", rbac.ViewOrganization), tb.ID, &e.OrgA.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.Assign(rbac.OrganizationAdmin, adminB, &e.OrgB.ID)
+	e.Assign(rbac.TeamMember, inTB, &tb.ID)
+	e.Assign(rbac.TeamAdmin, inTB, &ta.ID)
+	e.Assign(rbac.TeamMember, e.MemberA, &ta.ID)
+	org, team := id(e.OrgA.ID), id(ta.ID)
+	for _, c := range []struct{ path, key string }{
+		{"role_user_access/shared.organization/" + org + "/", "username"},
+		{"role_user_access/shared.view_organization/" + org + "/", "username"},
+		{"role_user_access/shared.change_organization/" + org + "/", "username"},
+		{"role_user_access/shared.team/" + team + "/", "username"},
+		{"role_user_access/shared.change_team/" + team + "/", "username"},
+		{"role_team_access/shared.organization/" + org + "/", "name"},
+	} {
+		for _, prefix := range []string{v2, gateway} {
+			path := prefix + c.path + "?page_size=200"
+			byRole := map[string][]string{}
+			for _, r := range e.do(e.AdminA, http.MethodGet, path, nil, http.StatusOK)["results"].([]any) {
+				for _, a := range r.(obj)["object_role_assignments"].([]any) {
+					name := a.(obj)["role_definition"].(obj)["name"].(string)
+					if who := r.(obj)[c.key].(string); !slices.Contains(byRole[name], who) {
+						byRole[name] = append(byRole[name], who)
+					}
+				}
+			}
+			if len(byRole) == 0 {
+				t.Errorf("%s: no roles", path)
+			}
+			for name, want := range byRole {
+				var got []string
+				m := e.do(e.AdminA, http.MethodGet, path+"&role_assignments__role_definition__name="+url.QueryEscape(name), nil, http.StatusOK)
+				for _, r := range m["results"].([]any) {
+					got = append(got, r.(obj)[c.key].(string))
+				}
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("%s role %q = %v, want %v", path, name, got, want)
+				}
+			}
+		}
 	}
 }

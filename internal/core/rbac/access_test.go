@@ -125,3 +125,26 @@ func TestParseAccessSlug(t *testing.T) {
 		}
 	}
 }
+
+// ListAccessUsers 等只接受存取列表的 Schema 與 Access.UserSchema 等加上 role_assignments 的版本，不接受
+// Model 與 Table 相同的其他 Schema（identity.UserSchema 有 email，ADR 0031）。
+func TestAccessSchemaCheck(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	a := rbac.Access{Object: rbac.Object{Type: rbac.TypeOrganization, ID: w.a.ID}}
+	if _, err := w.rbac.ListAccessUsers(ctx, query.New(a.UserSchema()), -1, 0); err != nil {
+		t.Errorf("UserSchema: %v", err)
+	}
+	if _, err := w.rbac.CountAccessTeams(ctx, query.New(a.TeamSchema())); err != nil {
+		t.Errorf("TeamSchema: %v", err)
+	}
+	if _, err := w.rbac.ListAccessUsers(ctx, query.New(identity.UserSchema), -1, 0); err == nil {
+		t.Error("ListAccessUsers accepted identity.UserSchema")
+	}
+	if _, err := w.rbac.CountAccessUsers(ctx, query.New(identity.UserSchema)); err == nil {
+		t.Error("CountAccessUsers accepted identity.UserSchema")
+	}
+	if _, err := w.rbac.CountAccessTeams(ctx, query.New(identity.TeamSchema)); err == nil {
+		t.Error("CountAccessTeams accepted identity.TeamSchema")
+	}
+}

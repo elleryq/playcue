@@ -101,10 +101,15 @@ func (a Access) TeamSchema() *query.Schema {
 	return withRoleAssignments(AccessTeamSchema, accessTeamRoleAssignmentSchema, "role_team_assignments", "team", a.grants(literal, "{r}"))
 }
 
+// roleAssignments 是存取列表走到指派的欄位名稱（DAB 的 related_name）。
+const roleAssignments = "role_assignments"
+
+// withRoleAssignments 回傳 base 加上 role_assignments 的 Schema，只走到符合 grants 之一的指派。grants 以
+// literal 產生，a 要來自 ParseAccessSlug 與存在的物件 id（permission 是 registry 中的名稱）。
 func withRoleAssignments(base, rel *query.Schema, table, actor string, grants []string) *query.Schema {
 	s := *base
 	s.Fields = append(slices.Clip(base.Fields), query.Field{
-		Name: "role_assignments",
+		Name: roleAssignments,
 		Relation: &query.Relation{
 			Schema: rel,
 			From:   table + " {r}",
