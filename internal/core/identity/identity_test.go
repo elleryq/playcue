@@ -217,7 +217,9 @@ func TestUserValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	queryString(t, pool, "UPDATE users SET email = 'legacy@nodomain' || chr(32) || 'x', username = 'legacy user' WHERE id = $1 RETURNING username", u.ID)
+	if _, err := pool.Exec(ctx, "UPDATE users SET email = 'legacy@nodomain x', username = 'legacy user' WHERE id = $1", u.ID); err != nil {
+		t.Fatal(err)
+	}
 	cur, err := s.GetUser(ctx, u.ID)
 	if err != nil {
 		t.Fatal(err)

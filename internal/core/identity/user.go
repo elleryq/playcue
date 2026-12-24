@@ -100,7 +100,8 @@ func (s *Service) CreateUserWithHash(ctx context.Context, actor *int64, u User, 
 
 // UpdateUser 以 u 的內容更新 id 為 u.ID 的使用者（username、email、first_name、
 // last_name、is_superuser），回傳更新後的使用者。不存在時回傳 core.ErrNotFound。
-// 只驗證與目前的值不同的欄位（#68）。
+// 只驗證與目前的值不同的欄位（#68）：與現值相同的欄位即使不合法也不檢查。照 DRF 驗證送出的
+// 欄位（包括送出與現值相同的不合法值）由呼叫端負責，API 層以 ValidateUser 檢查。
 func (s *Service) UpdateUser(ctx context.Context, actor *int64, u User) (User, error) {
 	return s.writeUser(ctx, actor, u.ID, &u, nil)
 }
