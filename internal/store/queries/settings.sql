@@ -11,3 +11,7 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, modified = EXCLUDED.modi
 
 -- name: DeleteSetting :exec
 DELETE FROM settings WHERE key = $1;
+
+-- name: GetSettings :many
+-- 一次讀取多個設定（沒有修改過的設定不在結果中）。
+SELECT key, value, modified FROM settings WHERE key = ANY(@keys::text[]);

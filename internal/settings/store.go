@@ -83,18 +83,60 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 	}
 	row, err := db.New(s.pool).GetSetting(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Value{Key: key, Value: cloneValue(d.Default)}, nil
+		return s.resolve(d, nil)
 	}
 	if err != nil {
 		return Value{}, fmt.Errorf("get setting %s: %w", key, err)
 	}
+	return s.resolve(d, &row)
+}
+
+// Bools 以一次查詢回傳多個布林設定的值，順序與 keys 相同；規則與 Bool 相同。
+func (s *Store) Bools(ctx context.Context, keys ...string) ([]bool, error) {
+	defs := make([]*Definition, len(keys))
+	for i, key := range keys {
+		d, ok := s.reg.byKey[key]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownSetting, key)
+		}
+		if d.Type != Bool {
+			return nil, fmt.Errorf("setting %s is %v, not %v", key, d.Type, Bool)
+		}
+		defs[i] = d
+	}
+	rows, err := db.New(s.pool).GetSettings(ctx, keys)
+	if err != nil {
+		return nil, fmt.Errorf("get settings: %w", err)
+	}
+	stored := make(map[string]*db.Setting, len(rows))
+	for i := range rows {
+		stored[rows[i].Key] = &rows[i]
+	}
+	out := make([]bool, len(keys))
+	for i, d := range defs {
+		v, err := s.resolve(d, stored[d.Key])
+		if err != nil {
+			return nil, err
+		}
+		if v.Value != nil { // AllowNull
+			out[i] = v.Value.(bool)
+		}
+	}
+	return out, nil
+}
+
+// resolve 回傳設定的值：row 為 nil（沒有修改過）時是預設值。
+func (s *Store) resolve(d *Definition, row *db.Setting) (Value, error) {
+	if row == nil {
+		return Value{Key: d.Key, Value: cloneValue(d.Default)}, nil
+	}
 	if d.NoFallback {
 		if _, err := d.decode(row.Value); err != nil {
 			s.warnInvalid(d, row.Value, err)
-			return Value{}, fmt.Errorf("stored setting %s is invalid: %w", key, err)
+			return Value{}, fmt.Errorf("stored setting %s is invalid: %w", d.Key, err)
 		}
 	}
-	return s.value(d, row), nil
+	return s.value(d, *row), nil
 }
 
 // List 依註冊順序回傳設定目前的值；category 為空字串時回傳全部。
