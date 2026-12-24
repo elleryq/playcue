@@ -183,6 +183,15 @@ func TestRoleDefinitionErrors(t *testing.T) {
 			valid(obj{"name": "Organization Admin", "permissions": []string{"shared.change_organization"}}),
 			`{"name":["Role definition with this name already exists."]}`,
 		},
+		// 其他欄位有錯誤時也一併回報名稱重複（#86）。
+		{
+			valid(obj{"name": "Organization Admin", "permissions": []string{"bogus"}}),
+			`{"name":["Role definition with this name already exists."],"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`,
+		},
+		{
+			valid(obj{"name": "Organization Admin", "content_type": "bogus", "description": nil}),
+			`{"content_type":["Cannot use type with api_slug 'bogus', object does not exist"],"description":["This field may not be null."],"name":["Role definition with this name already exists."]}`,
+		},
 	} {
 		body(t, e.Do(&e.Super, http.MethodPost, path, c.body), http.StatusBadRequest, c.want)
 	}
@@ -191,6 +200,13 @@ func TestRoleDefinitionErrors(t *testing.T) {
 	viewer := path + id(e.custom("Viewer", "view_organization")) + "/"
 	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Organization Admin", "permissions": []string{"shared.change_organization"}}),
 		http.StatusBadRequest, `{"name":["Role definition with this name already exists."]}`)
+	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Organization Admin", "permissions": []string{"bogus"}}),
+		http.StatusBadRequest, `{"name":["Role definition with this name already exists."],"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`)
+	// 名稱沒有出現在 PATCH 中時不檢查；維持自己的名稱不算重複。
+	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"permissions": []string{"bogus"}}),
+		http.StatusBadRequest, `{"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`)
+	body(t, e.Do(&e.Super, http.MethodPatch, viewer, obj{"name": "Viewer", "permissions": []string{"bogus"}}),
+		http.StatusBadRequest, `{"permissions":["Cannot use permission with api_slug 'bogus', object does not exist"]}`)
 	e.do(e.Super, http.MethodPatch, viewer, obj{"name": "Viewer", "description": "x"}, http.StatusOK)
 
 	// 內建角色不能修改或刪除。

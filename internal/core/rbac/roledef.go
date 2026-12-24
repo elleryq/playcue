@@ -52,13 +52,13 @@ const roleDefinitionColumns = "{t}.id, {t}.name, {t}.description, {t}.managed, {
 // msgBlank 是 DRF 必填欄位為空字串時的訊息。DAB 的 name 是 TextField，不限長度。
 const msgBlank = "This field may not be blank."
 
-// msgRoleNameTaken 是 DRF 的 UniqueValidator 的訊息（model 的 verbose_name 為 role definition）。
-const msgRoleNameTaken = "Role definition with this name already exists."
+// MsgRoleNameTaken 是 DRF 的 UniqueValidator 的訊息（model 的 verbose_name 為 role definition）。
+const MsgRoleNameTaken = "Role definition with this name already exists."
 
 func roleDefinitionConstraints() map[string]func() *core.ValidationError {
 	return map[string]func() *core.ValidationError{
 		"role_definitions_name_key": func() *core.ValidationError {
-			return core.FieldError("name", msgRoleNameTaken)
+			return core.FieldError("name", MsgRoleNameTaken)
 		},
 	}
 }
@@ -223,7 +223,7 @@ func validateRoleDefinition(rd *RoleDefinition, taken func(name string) (bool, e
 			return nil, err
 		}
 		if dup {
-			ve.AddField("name", msgRoleNameTaken)
+			ve.AddField("name", MsgRoleNameTaken)
 		}
 	}
 	// 同 DRF：欄位的驗證失敗時不執行跨欄位的驗證（serializer 的 validate），只回傳欄位錯誤（#39）。
@@ -292,6 +292,12 @@ func validateRoleDefinition(rd *RoleDefinition, taken func(name string) (bool, e
 		}
 	}
 	return perms, ve.Err()
+}
+
+// RoleDefinitionNameTaken 回傳名稱是否已被 id 以外的角色使用（建立時 id 為 0）。只用來回報錯誤：
+// 其他欄位有錯誤而不會寫入時，API 仍要一併回報名稱重複（同 DRF，#86）。
+func (s *Service) RoleDefinitionNameTaken(ctx context.Context, name string, id int64) (bool, error) {
+	return nameTaken(ctx, s.q, id)(name)
 }
 
 // nameTaken 回傳查詢名稱是否已被 id 以外的角色使用的函式，給 validateRoleDefinition。
