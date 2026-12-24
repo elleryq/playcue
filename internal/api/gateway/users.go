@@ -148,8 +148,8 @@ type userChanges = identityapi.UserChanges
 // PermissionDenied 時立即回 403，不論其他欄位是否有錯；欄位本身不合法時不會呼叫
 // validate_<field>，也就不會因為這個欄位回 403。帳號與 email 的格式在這裡以 identity 寫入時
 // 的規則先檢查，與其他欄位錯誤一起回傳。帳號的唯一性（DRF 的 UniqueValidator，屬於欄位驗證）
-// 也在這裡以 ids 查詢：帳號已存在時與其他欄位錯誤一起回 400，不檢查帳號的權限（#67）；寫入時
-// 仍以 constraint 檢查。
+// 也在這裡以 ids 查詢（只對能設定帳號的 actor，見 usernameTaken）：帳號已存在時與其他欄位錯誤
+// 一起回 400，不檢查帳號的權限（#67）；寫入時仍以 constraint 檢查。
 func userInput(ctx context.Context, ids *identity.Service, rb *rbac.Service, actor identity.User, target *identity.User, p *resource.Payload) (userChanges, error) {
 	var c userChanges
 	str := func(name string, f resource.StringField) *string {
@@ -189,11 +189,7 @@ func userInput(ctx context.Context, ids *identity.Service, rb *rbac.Service, act
 		*f.value = nil
 	}
 	if valid.Username != nil && (target == nil || *valid.Username != target.Username) {
-		var id int64
-		if target != nil {
-			id = target.ID
-		}
-		taken, err := ids.UsernameTaken(ctx, *valid.Username, id)
+		taken, err := usernameTaken(ctx, ids, rb, actor, target, *valid.Username)
 		if err != nil {
 			return c, err
 		}
@@ -206,6 +202,22 @@ func userInput(ctx context.Context, ids *identity.Service, rb *rbac.Service, act
 		return c, err
 	}
 	return c, p.Err()
+}
+
+// usernameTaken 回傳 name 是否已被其他使用者使用。只對能設定這個帳號的 actor 查詢：修改別人或自己的
+// 帳號要能管理 target（CanAdministerUser）；建立時呼叫端已確認 actor 能建立使用者。不能設定的 actor
+// 一律回 false，由 checkFields 回 403，帳號存不存在的回應相同，不能藉此列舉帳號（包括看不到的使用者）。
+// DRF 的 UniqueValidator 對所有人都檢查，這裡刻意不同（#67、ADR 0038）。
+func usernameTaken(ctx context.Context, ids *identity.Service, rb *rbac.Service, actor identity.User, target *identity.User, name string) (bool, error) {
+	var id int64
+	if target != nil {
+		admin, err := rb.CanAdministerUser(ctx, actor, *target)
+		if err != nil || !admin {
+			return false, err
+		}
+		id = target.ID
+	}
+	return ids.UsernameTaken(ctx, name, id)
 }
 
 // createUser 建立使用者：先以驗證當下的 actor 檢查（沒有權限時不必計算密碼雜湊），再由

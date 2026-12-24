@@ -46,8 +46,10 @@ var userConstraints = constraintErrors{
 
 // UsernameTaken 回傳帳號是否已被 id 以外的使用者使用（建立時 id 為 0）。給 API 在欄位驗證中檢查唯一性
 // （DRF 的 UniqueValidator）；寫入時仍以 constraint 檢查，同時進行的寫入以它為準。不套用可見範圍，
-// 與 DRF 相同。
+// 與 DRF 相同：呼叫端要先確認 actor 能設定帳號，否則可以藉此列舉帳號。
 func (s *Service) UsernameTaken(ctx context.Context, username string, id int64) (bool, error) {
+	// 格式由 ValidateUser 檢查；這裡只避免 PostgreSQL 的 text 不接受的字串變成查詢錯誤，
+	// 回傳 false 不代表帳號可以使用。
 	if !validLookupName(username) {
 		return false, nil
 	}

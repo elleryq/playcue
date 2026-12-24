@@ -663,3 +663,32 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// UsernameTaken 依 id 排除自己，大小寫不同視為不同的帳號（同 Django 的 unique），PostgreSQL 的 text
+// 不接受的字串回 false（#67）。
+func TestUsernameTaken(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newService(t)
+	alice, err := s.CreateUser(ctx, nil, identity.User{Username: "alice"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		id   int64
+		want bool
+	}{
+		{"alice", 0, true},
+		{"alice", alice.ID, false},
+		{"alice", alice.ID + 1, true},
+		{"Alice", 0, false},
+		{"bob", 0, false},
+		{"al\x00ice", 0, false},
+		{"\xff", 0, false},
+	} {
+		got, err := s.UsernameTaken(ctx, c.name, c.id)
+		if err != nil || got != c.want {
+			t.Errorf("UsernameTaken(%q, %d) = %v, %v; want %v", c.name, c.id, got, err, c.want)
+		}
+	}
+}

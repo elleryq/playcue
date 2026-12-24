@@ -368,9 +368,12 @@ func TestUserFieldErrorOrder(t *testing.T) {
 		{"格式錯誤與其他欄位錯誤一起回傳", &e.AdminA, http.MethodPatch, self,
 			map[string]any{"email": "nope", "first_name": long}, http.StatusBadRequest, "", []string{"email", "first_name"}},
 		// 帳號的唯一性是欄位驗證（DRF 的 UniqueValidator，#67）。
-		{"帳號重複時不檢查 username 的權限", &e.MemberA, http.MethodPatch, self,
-			map[string]any{"username": "adminA"}, http.StatusBadRequest, "", []string{"username"}},
-		{"帳號重複時仍檢查其他欄位的權限", &e.MemberA, http.MethodPatch, self,
+		// 不能設定帳號的 actor 不查詢唯一性，帳號存不存在都回 403，不能藉此列舉帳號（與 DRF 不同）。
+		{"非管理者：帳號已存在也回 403", &e.MemberA, http.MethodPatch, self,
+			map[string]any{"username": "adminA"}, http.StatusForbidden, "Username updates are restricted to administrators.", nil},
+		{"非管理者：帳號不存在也回 403", &e.MemberA, http.MethodPatch, self,
+			map[string]any{"username": "nobody"}, http.StatusForbidden, "Username updates are restricted to administrators.", nil},
+		{"帳號重複時不檢查 username 的權限、仍檢查其他欄位的權限", &e.AdminA, http.MethodPatch, self,
 			map[string]any{"username": "adminA", "is_superuser": true}, http.StatusForbidden, denied, nil},
 		{"帳號重複與其他欄位錯誤一起回傳", &e.AdminA, http.MethodPatch, self,
 			map[string]any{"username": "adminA", "email": "nope"}, http.StatusBadRequest, "", []string{"email", "username"}},
