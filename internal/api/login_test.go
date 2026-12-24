@@ -148,3 +148,16 @@ func TestLoginRehash(t *testing.T) {
 		t.Error("the password was not rehashed")
 	}
 }
+
+// session 登入以 NFKC 正規化帳號，同 Django 的 AuthenticationForm；Basic 驗證不正規化，同 DRF（#31）。
+func TestLoginNormalizesUsername(t *testing.T) {
+	e := apitest.New(t)
+	rec := e.Do(nil, http.MethodPost, "/api/login/", map[string]any{"username": "ｍｅｍｂｅｒＡ", "password": apitest.Password})
+	if rec.Code != http.StatusFound {
+		t.Errorf("login with a full-width username: status = %d, body = %s", rec.Code, rec.Body)
+	}
+	full := identity.User{Username: "ｍｅｍｂｅｒＡ"}
+	if rec := e.Do(&full, http.MethodGet, "/api/v2/me/", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("Basic with a full-width username: status = %d", rec.Code)
+	}
+}

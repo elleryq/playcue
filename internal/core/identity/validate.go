@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/mail"
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/elleryq/playcue/internal/core"
 )
@@ -35,6 +36,13 @@ const (
 // Python 的 \w 在 str 中是 Unicode 字母、數字與底線。
 var usernamePattern = regexp.MustCompile(`^[\p{L}\p{N}_.@+-]+$`)
 
+// NormalizeUsername 以 NFKC 正規化帳號，同 Django 的 AbstractBaseUser.normalize_username（AWX 經由
+// serializer 的 full_clean 呼叫，#31），例如全形的「ａｄｍｉｎ」與「admin」是同一個帳號。identity 寫入前
+// 一律正規化；API 在驗證、檢查唯一性與權限之前也先正規化，讓比較的是實際寫入的值。
+//
+// Django 先以原本的值驗證欄位再正規化；這裡先正規化再驗證，確保寫入的值符合規則。
+func NormalizeUsername(name string) string { return norm.NFKC.String(name) }
+
 // checkString 檢查必填、長度與 NUL 字元（PostgreSQL 的 text 不能存 NUL）。
 func checkString(ve *core.ValidationError, field, value string, required bool, maxLen int) bool {
 	switch {
@@ -52,6 +60,7 @@ func checkString(ve *core.ValidationError, field, value string, required bool, m
 
 // ValidateUser 以 CreateUser／UpdateUser 的規則檢查 u 的欄位（不含唯一性），回傳每個欄位的錯誤；
 // 沒有錯誤時為 nil。API 層用來在寫入前得知哪些欄位本身就不合法（DRF 的欄位驗證）。
+// u.Username 要先以 NormalizeUsername 正規化（寫入時也會正規化，長度等以正規化後的值計算）。
 // 只回傳欄位錯誤：使用者的檢查目前沒有非欄位錯誤，之後加入時要一併調整這裡與呼叫端。
 func ValidateUser(u User) map[string][]string {
 	if ve, ok := errors.AsType[*core.ValidationError](validateUser(&u)); ok {
@@ -96,16 +105,6 @@ func validateUserChanges(cur, u *User) error {
 		}
 	}
 	return out.Err()
-}
-
-// validEmail 接受單純的 addr-spec（local@domain），不接受顯示名稱或角括號。
-func validEmail(s string) bool {
-	a, err := mail.ParseAddress(s)
-	if err != nil || a.Name != "" || a.Address != s {
-		return false
-	}
-	_, domain, ok := strings.Cut(s, "@")
-	return ok && domain != "" && !strings.HasPrefix(domain, "[")
 }
 
 func validateOrganization(o *Organization) error {
