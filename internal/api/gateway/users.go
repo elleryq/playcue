@@ -147,9 +147,10 @@ type userChanges = identityapi.UserChanges
 // DRF 依欄位順序驗證：欄位本身的錯誤（必填、長度、格式）先累積，欄位的 validate_<field> 丟出
 // PermissionDenied 時立即回 403，不論其他欄位是否有錯；欄位本身不合法時不會呼叫
 // validate_<field>，也就不會因為這個欄位回 403。帳號與 email 的格式在這裡以 identity 寫入時
-// 的規則先檢查，與其他欄位錯誤一起回傳。帳號的唯一性仍在寫入時才檢查：非管理者把帳號改成
-// 已存在的帳號時回 403，DRF 則是 400（UniqueValidator 屬於欄位驗證）。
-func userInput(ctx context.Context, rb *rbac.Service, actor identity.User, target *identity.User, p *resource.Payload) (userChanges, error) {
+// 的規則先檢查，與其他欄位錯誤一起回傳。帳號的唯一性（DRF 的 UniqueValidator，屬於欄位驗證）
+// 也在這裡以 ids 查詢：帳號已存在時與其他欄位錯誤一起回 400，不檢查帳號的權限（#67）；寫入時
+// 仍以 constraint 檢查。
+func userInput(ctx context.Context, ids *identity.Service, rb *rbac.Service, actor identity.User, target *identity.User, p *resource.Payload) (userChanges, error) {
 	var c userChanges
 	str := func(name string, f resource.StringField) *string {
 		if v, ok := p.String(name, f); ok {
@@ -187,6 +188,20 @@ func userInput(ctx context.Context, rb *rbac.Service, actor identity.User, targe
 		}
 		*f.value = nil
 	}
+	if valid.Username != nil && (target == nil || *valid.Username != target.Username) {
+		var id int64
+		if target != nil {
+			id = target.ID
+		}
+		taken, err := ids.UsernameTaken(ctx, *valid.Username, id)
+		if err != nil {
+			return c, err
+		}
+		if taken {
+			p.AddError("username", identity.MsgUsernameTaken)
+			valid.Username = nil
+		}
+	}
 	if err := checkFields(ctx, rb, actor, target, valid); err != nil {
 		return c, err
 	}
@@ -204,7 +219,7 @@ func (s *Server) createUser(ctx context.Context, p *resource.Payload) (user, err
 	if err := canAdd(ctx, rb, actor, userChanges{}); err != nil {
 		return user{}, err
 	}
-	c, err := userInput(ctx, rb, actor, nil, p)
+	c, err := userInput(ctx, s.Users, rb, actor, nil, p)
 	if err != nil {
 		return user{}, err
 	}
@@ -289,7 +304,7 @@ func (s *Server) updateUser(ctx context.Context, cur user, p *resource.Payload) 
 	if err := canChange(ctx, rb, actor, cur.User); err != nil {
 		return user{}, err
 	}
-	c, err := userInput(ctx, rb, actor, &cur.User, p)
+	c, err := userInput(ctx, s.Users, rb, actor, &cur.User, p)
 	if err != nil {
 		return user{}, err
 	}

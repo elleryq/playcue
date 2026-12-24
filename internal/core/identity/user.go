@@ -35,10 +35,26 @@ type User struct {
 const userColumns = "{t}.id, {t}.username, {t}.email, {t}.first_name, {t}.last_name, {t}.is_superuser, " +
 	"{t}.last_login, {t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
 
+// MsgUsernameTaken 是 Django 的 AbstractUser.username 的 unique 錯誤訊息。
+const MsgUsernameTaken = "A user with that username already exists."
+
 var userConstraints = constraintErrors{
 	"users_username_key": func() *core.ValidationError {
-		return core.FieldError("username", "A user with that username already exists.")
+		return core.FieldError("username", MsgUsernameTaken)
 	},
+}
+
+// UsernameTaken 回傳帳號是否已被 id 以外的使用者使用（建立時 id 為 0）。給 API 在欄位驗證中檢查唯一性
+// （DRF 的 UniqueValidator）；寫入時仍以 constraint 檢查，同時進行的寫入以它為準。不套用可見範圍，
+// 與 DRF 相同。
+func (s *Service) UsernameTaken(ctx context.Context, username string, id int64) (bool, error) {
+	if !validLookupName(username) {
+		return false, nil
+	}
+	q := query.New(UserSchema)
+	q.And(query.And(UserSchema.Eq("username", username), query.Not(UserSchema.Eq("id", id))))
+	n, err := s.CountUsers(ctx, q)
+	return n > 0, err
 }
 
 // ListUsers 回傳符合查詢（以 UserSchema 組成）的一頁使用者；limit 小於 0 表示不限制。
