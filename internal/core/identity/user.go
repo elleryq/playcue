@@ -275,11 +275,7 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 		return User{}, 0, err
 	}
 	if err != nil || row.Password == nil {
-		// 消耗與驗證密碼相同的時間。
-		if _, verr := s.hasher.Verify(ctx, pw, s.dummy); verr != nil {
-			return User{}, 0, verr
-		}
-		return User{}, 0, ErrInvalidCredentials
+		return User{}, 0, s.reject(ctx, pw)
 	}
 
 	ok, err := s.hasher.Verify(ctx, pw, *row.Password)
@@ -288,7 +284,8 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 		if prev, loaded := s.malformed.Swap(row.ID, *row.Password); !loaded || prev != *row.Password {
 			s.logger.ErrorContext(ctx, "stored password hash is malformed", "user_id", row.ID)
 		}
-		return User{}, 0, ErrInvalidCredentials
+		// 格式錯誤時 Verify 不做計算，回應會明顯比較快（#85）。
+		return User{}, 0, s.reject(ctx, pw)
 	}
 	if err != nil {
 		return User{}, 0, err
@@ -305,6 +302,18 @@ func (s *Service) AuthenticateVersion(ctx context.Context, username, pw string) 
 		return User{}, 0, ErrInvalidCredentials
 	}
 	return u, row.PasswordVersion, err
+}
+
+// reject 在沒有可驗證的密碼時，以防時間差的雜湊做一次 Verify，消耗與驗證密碼相同的時間
+// （ADR 0023），再回傳 ErrInvalidCredentials；ctx 取消時回傳 ctx 的錯誤。
+//
+// 存下的雜湊參數比目前的舊時，驗證的時間仍與這裡不同；只在調整參數之後、使用者再次
+// 登入（重新雜湊）之前存在，不另外處理（#85）。
+func (s *Service) reject(ctx context.Context, pw string) error {
+	if _, err := s.hasher.Verify(ctx, pw, s.dummy); err != nil {
+		return err
+	}
+	return ErrInvalidCredentials
 }
 
 // validLookupName 回傳 name 是否能當作 PostgreSQL 的 text 參數（合法的 UTF-8、不含 NUL）。
