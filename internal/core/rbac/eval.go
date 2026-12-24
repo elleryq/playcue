@@ -327,11 +327,12 @@ type UserAccess struct {
 }
 
 // UserAccess 以最多一次查詢回傳 CanChangeUser 與 CanAdministerUser，給兩者都需要的檢查使用（例如
-// 修改使用者的 username、email），避免在鎖住使用者的交易中重複相同的查詢（#48）。
-func (s *Service) UserAccess(ctx context.Context, actor, target identity.User) (UserAccess, error) {
+// 修改使用者的 username、email），避免在鎖住使用者的交易中重複相同的查詢（#48）。needAdminister 為
+// false 時，修改自己不查詢（Administer 為 false），與只呼叫 CanChangeUser 相同。
+func (s *Service) UserAccess(ctx context.Context, actor, target identity.User, needAdminister bool) (UserAccess, error) {
 	switch {
 	case actor.IsSuperuser:
-		return UserAccess{true, true}, nil
+		return UserAccess{Change: true, Administer: true}, nil
 	case target.IsSuperuser:
 		return UserAccess{}, nil
 	}
@@ -339,11 +340,15 @@ func (s *Service) UserAccess(ctx context.Context, actor, target identity.User) (
 	if err != nil || !manage {
 		return UserAccess{}, err
 	}
+	self := actor.ID == target.ID
+	if self && !needAdminister {
+		return UserAccess{Change: true}, nil
+	}
 	admin, err := s.administers(ctx, actor, target)
 	if err != nil {
 		return UserAccess{}, err
 	}
-	return UserAccess{Change: admin || actor.ID == target.ID, Administer: admin}, nil
+	return UserAccess{Change: admin || self, Administer: admin}, nil
 }
 
 // administers 是 canChangeUser 不看 superuser、設定與修改自己時的條件：target 至少屬於一個組織，且

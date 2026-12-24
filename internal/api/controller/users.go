@@ -339,7 +339,8 @@ func updateFilter(ctx context.Context, rb *rbac.Service, actor identity.User, cu
 // is_superuser、is_system_auditor，與不是管理者時修改 username、email。
 func checkUserChange(ctx context.Context, rb *rbac.Service, actor, target identity.User, c identityapi.UserChanges) error {
 	// CanChangeUser 與 CanAdministerUser 以一次查詢算出（#48）。
-	acc, err := rb.UserAccess(ctx, actor, target)
+	u := c.Apply(target)
+	acc, err := rb.UserAccess(ctx, actor, target, u.Username != target.Username || u.Email != target.Email)
 	if err != nil {
 		return err
 	}
@@ -350,7 +351,6 @@ func checkUserChange(ctx context.Context, rb *rbac.Service, actor, target identi
 		return nil
 	}
 	var bad []string
-	u := c.Apply(target)
 	if u.IsSuperuser != target.IsSuperuser {
 		bad = append(bad, "is_superuser")
 	}

@@ -337,6 +337,22 @@ func TestCanChangeUser(t *testing.T) {
 		t.Error("auditor cannot change self")
 	}
 
+	// actor 的權限來自團隊：viaTeam 是 A 的成員，change_organization 來自 TC（組織 C，在 A 上有
+	// Org Changer）。團隊不能有 member_organization，所以成員資格是直接指派的。
+	viaTeam, tc := w.user("viaTeamAdmin", false), w.team("TC", w.org("C"))
+	w.assignUser("Organization Member", viaTeam, &w.a.ID)
+	if can(viaTeam, w.memberA) {
+		t.Fatal("a plain member of A can change memberA")
+	}
+	w.assignTeam(w.customRole("Org Changer", rbac.ViewOrganization, rbac.ChangeOrganization).ID, tc, &w.a.ID)
+	w.assignUser("Team Member", viaTeam, &tc.ID)
+	if !can(viaTeam, w.memberA) {
+		t.Error("a team-granted admin of A cannot change memberA")
+	}
+	if can(viaTeam, w.inB1) {
+		t.Error("a team-granted admin of A can change inB1")
+	}
+
 	// 自訂角色：只能修改權限不超過自己的使用者。Org Editor 有 change_organization，但沒有
 	// delete_organization 與團隊的權限：不能修改 Organization Admin，也不能修改有 view_team 的
 	// Organization Member，只能修改權限在 Org Editor 之內的使用者。
@@ -602,7 +618,12 @@ func TestSlugs(t *testing.T) {
 func TestUserAccessMatches(t *testing.T) {
 	w := newWorld(t)
 	ctx := t.Context()
-	users := []identity.User{w.super, w.auditor, w.adminA, w.memberA, w.inA1, w.adminA2, w.inB1, w.adminB, w.outsider}
+	// 權限來自團隊的 actor（actorPermissionsSQL 經過 memberTeamsSQL 的路徑）。
+	viaTeam, tc := w.user("viaTeamAdmin", false), w.team("TC", w.org("C"))
+	w.assignUser("Organization Member", viaTeam, &w.a.ID)
+	w.assignTeam(w.customRole("Org Changer", rbac.ViewOrganization, rbac.ChangeOrganization).ID, tc, &w.a.ID)
+	w.assignUser("Team Member", viaTeam, &tc.ID)
+	users := []identity.User{w.super, w.auditor, w.adminA, w.memberA, w.inA1, w.adminA2, w.inB1, w.adminB, w.outsider, viaTeam}
 	check := func(rb *rbac.Service) {
 		t.Helper()
 		for _, actor := range users {
@@ -615,17 +636,45 @@ func TestUserAccessMatches(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := rb.UserAccess(ctx, actor, target)
+				got, err := rb.UserAccess(ctx, actor, target, true)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if got != (rbac.UserAccess{Change: change, Administer: admin}) {
 					t.Errorf("UserAccess(%s, %s) = %+v, want change=%t administer=%t", actor.Username, target.Username, got, change, admin)
 				}
+				// 不需要 Administer 時，Change 不變，修改自己時 Administer 為 false。
+				got, err = rb.UserAccess(ctx, actor, target, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Change != change || actor.ID == target.ID && !actor.IsSuperuser && got.Administer {
+					t.Errorf("UserAccess(%s, %s, false) = %+v, want change=%t", actor.Username, target.Username, got, change)
+				}
 			}
 		}
 	}
 	check(w.rbac)
+
+	// 不以被測的函式為基準的期望值。
+	for _, c := range []struct {
+		actor, target identity.User
+		want          rbac.UserAccess
+	}{
+		{w.super, w.memberA, rbac.UserAccess{Change: true, Administer: true}},
+		{w.adminA, w.memberA, rbac.UserAccess{Change: true, Administer: true}},
+		{viaTeam, w.memberA, rbac.UserAccess{Change: true, Administer: true}},
+		{viaTeam, w.inB1, rbac.UserAccess{}},
+		{w.adminA, w.adminA, rbac.UserAccess{Change: true, Administer: true}}, // 自己也在管理範圍內
+		{w.memberA, w.memberA, rbac.UserAccess{Change: true}},
+		{w.adminB, w.memberA, rbac.UserAccess{}},
+		{w.adminA, w.super, rbac.UserAccess{}},
+	} {
+		if got, err := w.rbac.UserAccess(ctx, c.actor, c.target, true); err != nil || got != c.want {
+			t.Errorf("UserAccess(%s, %s) = %+v, %v, want %+v", c.actor.Username, c.target.Username, got, err, c.want)
+		}
+	}
+
 	w.setting("MANAGE_ORGANIZATION_AUTH", false)
 	check(w.rbac)
 }

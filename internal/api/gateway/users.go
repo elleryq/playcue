@@ -246,7 +246,8 @@ func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.Use
 // 把自己或別人升為 superuser 等變更。
 func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
 	// CanChangeUser 與 checkFields 的 CanAdministerUser 以一次查詢算出（#48）。
-	acc, err := rb.UserAccess(ctx, actor, target)
+	u := c.Apply(target)
+	acc, err := rb.UserAccess(ctx, actor, target, u.Username != target.Username || u.Email != target.Email)
 	if err != nil {
 		return err
 	}
