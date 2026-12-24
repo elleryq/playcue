@@ -272,10 +272,16 @@ func canChange(ctx context.Context, rb *rbac.Service, actor, target identity.Use
 // 交易中以鎖住後的 actor 與 target 再檢查一次，擋住 actor 在這段期間被取消 superuser 後
 // 把自己或別人升為 superuser 等變更。
 func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User, c userChanges) error {
-	if err := canChange(ctx, rb, actor, target); err != nil {
+	// CanChangeUser 與 checkFields 的 CanAdministerUser 以一次查詢算出（#48）。
+	u := c.Apply(target)
+	acc, err := rb.UserAccess(ctx, actor, target, u.Username != target.Username || u.Email != target.Email)
+	if err != nil {
 		return err
 	}
-	return checkFields(ctx, rb, actor, &target, c)
+	if !acc.Change {
+		return resource.ErrPermissionDenied
+	}
+	return checkFieldsWith(actor, &target, c, func() (bool, error) { return acc.Administer, nil })
 }
 
 // checkFields 依 serializer 的欄位順序（username、email、is_superuser）檢查只有特定使用者能
@@ -284,10 +290,16 @@ func canApply(ctx context.Context, rb *rbac.Service, actor, target identity.User
 //     （不含修改自己）；建立（target 為 nil）時不檢查。
 //   - is_superuser：DAB 的 validate_is_superuser，只有 superuser 能設為 true。
 func checkFields(ctx context.Context, rb *rbac.Service, actor identity.User, target *identity.User, c userChanges) error {
+	return checkFieldsWith(actor, target, c, func() (bool, error) { return rb.CanAdministerUser(ctx, actor, *target) })
+}
+
+// checkFieldsWith 同 checkFields，administer 回傳 actor 能不能管理 target（CanAdministerUser），只在
+// username 或 email 有修改時呼叫。
+func checkFieldsWith(actor identity.User, target *identity.User, c userChanges, administer func() (bool, error)) error {
 	if target != nil {
 		u := c.Apply(*target)
 		if u.Username != target.Username || u.Email != target.Email {
-			admin, err := rb.CanAdministerUser(ctx, actor, *target)
+			admin, err := administer()
 			switch {
 			case err != nil:
 				return err

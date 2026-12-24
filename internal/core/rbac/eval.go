@@ -318,6 +318,42 @@ func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User
 	if actor.ID == target.ID && selfEdit {
 		return true, nil
 	}
+	return s.administers(ctx, actor, target)
+}
+
+// UserAccess 是 actor 對 target 的 CanChangeUser 與 CanAdministerUser。
+type UserAccess struct {
+	Change, Administer bool
+}
+
+// UserAccess 以最多一次查詢回傳 CanChangeUser 與 CanAdministerUser，給兩者都需要的檢查使用（例如
+// 修改使用者的 username、email），避免在鎖住使用者的交易中重複相同的查詢（#48）。needAdminister 為
+// false 時，修改自己不查詢（Administer 為 false），與只呼叫 CanChangeUser 相同。
+func (s *Service) UserAccess(ctx context.Context, actor, target identity.User, needAdminister bool) (UserAccess, error) {
+	switch {
+	case actor.IsSuperuser:
+		return UserAccess{Change: true, Administer: true}, nil
+	case target.IsSuperuser:
+		return UserAccess{}, nil
+	}
+	manage, err := s.setting(ctx, manageOrganizationAuth)
+	if err != nil || !manage {
+		return UserAccess{}, err
+	}
+	self := actor.ID == target.ID
+	if self && !needAdminister {
+		return UserAccess{Change: true}, nil
+	}
+	admin, err := s.administers(ctx, actor, target)
+	if err != nil {
+		return UserAccess{}, err
+	}
+	return UserAccess{Change: admin || self, Administer: admin}, nil
+}
+
+// administers 是 canChangeUser 不看 superuser、設定與修改自己時的條件：target 至少屬於一個組織，且
+// actor 的權限涵蓋 target 所有的權限。
+func (s *Service) administers(ctx context.Context, actor, target identity.User) (bool, error) {
 	return s.exists(ctx, func(arg argFunc) string {
 		return coversUserSQL(arg, actor.ID, target.ID) + " AND EXISTS (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")"
 	})
@@ -326,6 +362,17 @@ func (s *Service) canChangeUser(ctx context.Context, actor, target identity.User
 // holdsSQL 回傳 actor 在一個物件上擁有 need.permission 的條件：有一個有效指派的角色包含它，且指派是
 // 全域的、在物件本身，或在物件的父物件上。contentType 與 objectID 是物件的 SQL 運算式。
 func holdsSQL(arg argFunc, actorID int64, contentType, objectID string) string {
+	return heldSQL("("+actorPermissionsSQL(arg, actorID)+")", contentType, objectID)
+}
+
+// actorPermissionsSQL 是 actor 的有效指派與其中的 permission（content_type, object_id, permission）。
+func actorPermissionsSQL(arg argFunc, actorID int64) string {
+	return "SELECT a.content_type, a.object_id, ap.permission FROM (" + effectiveSQL(arg, actorID) + ") a" +
+		" JOIN role_definition_permissions ap ON ap.role_definition_id = a.role_definition_id"
+}
+
+// heldSQL 同 holdsSQL，actor 的 permission 來自 from（actorPermissionsSQL 的子查詢或 CTE 的名稱）。
+func heldSQL(from, contentType, objectID string) string {
 	var on strings.Builder
 	on.WriteString("a.content_type IS NULL OR (a.content_type = " + contentType + " AND a.object_id = " + objectID + ")")
 	for _, name := range typeOrder {
@@ -334,20 +381,21 @@ func holdsSQL(arg argFunc, actorID int64, contentType, objectID string) string {
 				" AND a.object_id = (SELECT x." + t.parentColumn + " FROM " + t.table + " x WHERE x.id = " + objectID + "))")
 		}
 	}
-	return "EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, actorID) + ") a" +
-		" JOIN role_definition_permissions ap ON ap.role_definition_id = a.role_definition_id" +
-		" AND ap.permission = need.permission WHERE " + on.String() + ")"
+	return "EXISTS (SELECT 1 FROM " + from + " a WHERE a.permission = need.permission AND (" + on.String() + "))"
 }
 
 // coversUserSQL 是「actor 的權限涵蓋 target 所有的權限」（ADR 0027 第 6 條）時有一列的查詢。
+// actor 的有效指派與 permission 先在 materialized CTE 中算好一次，不對 target 的每個 (指派, permission)
+// 重新計算（#48）。
 func coversUserSQL(arg argFunc, actorID, targetID int64) string {
 	// need 是 e 要求 actor 擁有的 permission：角色中的每個 permission，加上 change_<type>。
 	// 全域指派的 content_type 為 NULL，由外層的條件拒絕。
-	return "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, targetID) + ") e" +
+	return "WITH actor_perms AS MATERIALIZED (" + actorPermissionsSQL(arg, actorID) + ")" +
+		" SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, targetID) + ") e" +
 		" CROSS JOIN LATERAL (SELECT tp.permission FROM role_definition_permissions tp" +
 		" WHERE tp.role_definition_id = e.role_definition_id" +
 		" UNION SELECT 'change_' || e.content_type) need" +
-		" WHERE e.content_type IS NULL OR NOT " + holdsSQL(arg, actorID, "e.content_type", "e.object_id") + ")"
+		" WHERE e.content_type IS NULL OR NOT " + heldSQL("actor_perms", "e.content_type", "e.object_id") + ")"
 }
 
 // PlatformAuditors 回傳 userIDs 中有 Platform Auditor（內建的全域角色）指派的使用者，
