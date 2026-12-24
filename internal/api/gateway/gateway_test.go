@@ -382,6 +382,18 @@ func TestUserFieldErrorOrder(t *testing.T) {
 			map[string]any{"username": "bad name!", "is_superuser": true}, http.StatusForbidden, denied, nil},
 		{"格式錯誤與其他欄位錯誤一起回傳", &e.AdminA, http.MethodPatch, self,
 			map[string]any{"email": "nope", "first_name": long}, http.StatusBadRequest, "", []string{"email", "first_name"}},
+		// 帳號的唯一性是欄位驗證（DRF 的 UniqueValidator，#67）。
+		// 不能設定帳號的 actor 不查詢唯一性，帳號存不存在都回 403，不能藉此列舉帳號（與 DRF 不同）。
+		{"非管理者：帳號已存在也回 403", &e.MemberA, http.MethodPatch, self,
+			map[string]any{"username": "adminA"}, http.StatusForbidden, "Username updates are restricted to administrators.", nil},
+		{"非管理者：帳號不存在也回 403", &e.MemberA, http.MethodPatch, self,
+			map[string]any{"username": "nobody"}, http.StatusForbidden, "Username updates are restricted to administrators.", nil},
+		{"帳號重複時不檢查 username 的權限、仍檢查其他欄位的權限", &e.AdminA, http.MethodPatch, self,
+			map[string]any{"username": "adminA", "is_superuser": true}, http.StatusForbidden, denied, nil},
+		{"帳號重複與其他欄位錯誤一起回傳", &e.AdminA, http.MethodPatch, self,
+			map[string]any{"username": "adminA", "email": "nope"}, http.StatusBadRequest, "", []string{"email", "username"}},
+		{"建立：帳號重複與其他欄位錯誤一起回傳", &e.AdminA, http.MethodPost, v1 + "users/",
+			map[string]any{"username": "memberA", "first_name": long}, http.StatusBadRequest, "", []string{"first_name", "username"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,6 +409,13 @@ func TestUserFieldErrorOrder(t *testing.T) {
 			}
 		})
 	}
+	// 訊息與 Django 相同；維持自己的帳號不算重複。
+	m := want(t, e.Do(&e.AdminA, http.MethodPatch, self, map[string]any{"username": " adminA "}), http.StatusBadRequest)
+	if !reflect.DeepEqual(m, map[string]any{"username": []any{"A user with that username already exists."}}) {
+		t.Errorf("duplicate username = %v", m)
+	}
+	want(t, e.Do(&e.MemberA, http.MethodPatch, self, map[string]any{"username": "memberA"}), http.StatusOK)
+
 	got, err := e.IDs.GetUser(t.Context(), e.MemberA.ID)
 	if err != nil {
 		t.Fatal(err)

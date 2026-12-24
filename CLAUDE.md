@@ -80,7 +80,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 表示依 DAB 的 `CommonModelSerializer`（`id`、`url`、`related`、`summary_fields`、`created`、`created_by`、`modified`、`modified_by` 在前），`related` 只列已提供的端點。
     - 成員子端點 `organizations/<id>/users/`、`admins/`，`teams/<id>/users/`、`admins/`（`members.go`，ADR 0031）：GET 列出，`associate/`、`disassociate/` 以 POST `{"instances": [...]}` 在一個交易中指派或撤銷內建角色（`resource.Association`，一次最多 1000 個；移除時不看可見範圍）。
     - 權限依 DAB 的 `AnsibleBaseObjectPermissions`：看不到 404、看得到但沒權限 403；檢查寫在各資源的 `Create`／`Update`／`Delete`，OPTIONS 的 `actions` 由 `CanCreate`／`CanUpdate` 決定。
-    - 使用者欄位的權限（username、email 只有管理者能改、is_superuser 只有 superuser 能設）依 DRF `to_internal_value` 的順序：欄位本身的錯誤先累積，依欄位順序第一個沒有權限的欄位立即回 403（不論其他欄位是否有錯），欄位本身不合法時不檢查它的權限。格式先以 `identity.ValidateUser` 檢查，錯誤與其他欄位錯誤一起累積；權限由 `checkFields` 依欄位順序檢查。
+    - 使用者欄位的權限（username、email 只有管理者能改、is_superuser 只有 superuser 能設）依 DRF `to_internal_value` 的順序：欄位本身的錯誤先累積，依欄位順序第一個沒有權限的欄位立即回 403（不論其他欄位是否有錯），欄位本身不合法時不檢查它的權限。格式先以 `identity.ValidateUser` 檢查，帳號的唯一性以 `identity.Service.UsernameTaken` 查詢（DRF 的 `UniqueValidator`，重複時不檢查帳號的權限；只對能設定帳號的 actor 查詢，不能設定的一律 403，避免列舉帳號，ADR 0038），錯誤與其他欄位錯誤一起累積；權限由 `checkFields` 依欄位順序檢查。
     - GET `session/` 不延長 session（`auth.SessionAuth.NoRefresh`），POST 延長；`SESSION_COOKIE_AGE` 調短而到期時間超過新的逾時時，GET 也縮短（不會延長）並重送 cookie。`expires_in_seconds` 以資料庫的時間計算（`auth.Session.Remaining`）。
     - 使用者的建立、修改、刪除先以驗證當下的內容檢查權限，再交給 `identityapi` 在交易中重新檢查後寫入。
   - `identityapi/`：身分資源在兩套 API 共用的讀寫流程（ADR 0028）：`CurrentUser`、`ActorID`、created_by／modified_by 的使用者摘要（`WithCommon`），以及使用者的寫入（`CreateUser`／`UpdateUser`／`DeleteUser`）。各 API 只負責表示、欄位的取值、錯誤訊息與檢查順序，以檢查函式（`CreateCheck`／`UpdateCheck`）傳入交易中重新檢查。

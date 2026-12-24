@@ -51,3 +51,4 @@
 | [0035](0035-embedded-to-one-relation.md) | 同一列中只有一組欄位的關聯可以當作外鍵排序 | 已採用 |
 | [0036](0036-related-user-filter-fields.md) | 經過關聯篩選使用者時只能使用摘要中的欄位 | 已採用 |
 | [0037](0037-related-team-organization-filter-fields.md) | 經過關聯篩選團隊與組織時只能使用摘要中的欄位，組織不能以團隊篩選 | 已採用 |
+| [0038](0038-username-uniqueness-check-authorized-only.md) | gateway 的帳號唯一性只對能設定帳號的 actor 在欄位驗證中檢查 | 已採用 |
