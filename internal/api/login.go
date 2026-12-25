@@ -87,7 +87,7 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 			render.ServerError(w, r, h.logger, err)
 			return
 		}
-		h.invalidCredentials(w, r, in.Username)
+		h.invalidCredentials(w, r, username)
 		return
 	}
 	if err != nil {
@@ -122,7 +122,7 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, identity.ErrInvalidCredentials) {
 		// 驗證之後密碼被修改或使用者被刪除。
-		h.invalidCredentials(w, r, in.Username)
+		h.invalidCredentials(w, r, username)
 		return
 	}
 	if err != nil {
@@ -155,7 +155,7 @@ func (h *loginHandler) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// invalidCredentials 記錄登入失敗並回 401。
+// invalidCredentials 記錄登入失敗並回 401。帳號是正規化後的值，與失敗的計數相同（ADR 0041）。
 func (h *loginHandler) invalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
 	if username != "" {
 		h.failures.Record(r.Context(), h.logger, auth.MethodSession, username, r.RemoteAddr)

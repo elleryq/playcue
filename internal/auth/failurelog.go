@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +18,11 @@ const (
 	// failureLogMaxPerHost 是同一個來源位址不同帳號的項目上限；超過時該來源其他帳號的失敗合併成一個項目
 	// （不記帳號），避免單一來源以大量帳號用完 failureLogMaxEntries。
 	failureLogMaxPerHost = 20
-	// maxLoggedUsername 是 log 中帳號的長度上限（byte，同 Django 帳號欄位的 150 字元以 ASCII 計）；
-	// 更長的帳號不可能存在，截斷避免以超長的帳號灌爆 log。
+	// maxLoggedUsername 是 log 中帳號的長度上限（字元數，同帳號欄位的上限）；更長的帳號不可能存在，截斷
+	// 避免以超長的帳號灌爆 log。
 	maxLoggedUsername = 150
+	// failureLogFullSweep 是表滿時提前清除的最小間隔。
+	failureLogFullSweep = time.Second
 )
 
 // FailureLog 記錄驗證失敗的 warning，在這個副本的記憶體中節流（ADR 0041、#33）：同一個（驗證方式, 帳號,
@@ -36,7 +39,8 @@ type FailureLog struct {
 	entries   map[[sha256.Size]byte]*failureLogEntry
 	perHost   map[string]int // 每個來源位址的項目數
 	overflow  int            // 達到上限而沒有記錄的次數
-	lastSweep time.Time
+	lastSweep time.Time      // 上一次每段期間的清除
+	lastFull  time.Time      // 上一次因為表滿而提前的清除
 }
 
 type failureLogEntry struct {
@@ -68,7 +72,12 @@ func (f *FailureLog) Record(ctx context.Context, logger *slog.Logger, method Met
 	host := limitHost(remoteAddr)
 	log, other, suppressed, expired, overflow := f.allow(method, username, host)
 	for _, e := range expired {
-		attrs := failureAttrs(e.method, e.username, e.host)
+		// 彙總以正規化後的來源（source）記錄，與一般的 remote_addr（含 port）分開。
+		attrs := []any{"method", string(e.method)}
+		if e.username != "" {
+			attrs = append(attrs, "username", e.username)
+		}
+		attrs = append(attrs, "source", sourceLabel(e.host))
 		if e.otherUsers {
 			attrs = append(attrs, "other_usernames", true)
 		}
@@ -98,19 +107,24 @@ func failureAttrs(method Method, username, addr string) []any {
 	return append(attrs, "remote_addr", addr)
 }
 
-// truncateUsername 把帳號截斷到 maxLoggedUsername byte（不切開 UTF-8 的字元）。
+// truncateUsername 把帳號截斷到 maxLoggedUsername 個字元。
 func truncateUsername(s string) string {
-	if len(s) <= maxLoggedUsername {
-		return s
-	}
 	n := 0
 	for i := range s {
-		if i > maxLoggedUsername {
-			break
+		if n == maxLoggedUsername {
+			return s[:i] + "…"
 		}
-		n = i
+		n++
 	}
-	return s[:n] + "…"
+	return s
+}
+
+// sourceLabel 是彙總中顯示的來源：IPv6 加上計數的 prefix 長度（/64），不會被當成單一位址。
+func sourceLabel(host string) string {
+	if a, err := netip.ParseAddr(host); err == nil && a.Is6() {
+		return host + "/64"
+	}
+	return host
 }
 
 // allow 回傳這次是否要記錄、是否為來源的合併項目、要附上的略過次數，以及順便清除的過期項目中還有略過
@@ -124,8 +138,13 @@ func (f *FailureLog) allow(method Method, username, host string) (log, other boo
 	otherKey := sha256.Sum256([]byte(string(method) + "\x00\x00" + host + "\x00other"))
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if now.Sub(f.lastSweep) >= failureLogWindow {
-		f.lastSweep = now
+	window := now.Sub(f.lastSweep) >= failureLogWindow
+	// 表滿時不等這段期間結束，先清除已經過期的項目（最多每秒一次）。
+	full := len(f.entries) >= failureLogMaxEntries && now.Sub(f.lastFull) >= failureLogFullSweep
+	if window || full {
+		if full {
+			f.lastFull = now
+		}
 		for k, e := range f.entries {
 			if k != key && k != otherKey && now.Sub(e.start) >= failureLogWindow {
 				if e.suppressed > 0 {
@@ -134,7 +153,10 @@ func (f *FailureLog) allow(method Method, username, host string) (log, other boo
 				f.remove(k, e)
 			}
 		}
-		overflow, f.overflow = f.overflow, 0
+		if window {
+			f.lastSweep = now
+			overflow, f.overflow = f.overflow, 0
+		}
 	}
 	e := f.entries[key]
 	if e == nil && f.perHost[host] >= failureLogMaxPerHost {

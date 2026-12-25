@@ -88,7 +88,11 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 
 ## 驗證失敗的 log 與鎖定
 
-- 驗證失敗時，playcue 記一筆 warning，內容是帳號、驗證方式與來源位址，不記密碼（ADR 0041）。使用者偶爾把密碼打在帳號欄位，所以 log 中的帳號可能含有密碼，要限制 log 的存取權限。同一個帳號從同一個位址的失敗，每個副本每分鐘只記一筆，之後再記時附上略過的次數（`suppressed`）。
+- 驗證失敗時，playcue 記一筆 warning，內容是帳號、驗證方式與來源位址，不記密碼（ADR 0041）。使用者偶爾把密碼打在帳號欄位，所以 log 中的帳號可能含有密碼，要限制 log 的存取權限。同一個帳號從同一個位址的失敗，每個副本每分鐘只記一筆，之後再記時附上略過的次數（`suppressed`）。相關的 log：
+  - `authentication failed`：`method`、`username`（token 沒有；超過 150 個字元時截斷）、`remote_addr`（連線的位址，含 port），有略過的次數時加上 `suppressed`。
+  - `authentication failures suppressed`：一段期間結束後還沒記錄的略過次數，`source` 是計數用的來源（去掉 port，IPv6 是 `/64` 的網段）。
+  - 同一個來源超過 20 個帳號時，其他帳號的失敗合併計算，log 帶 `other_usernames=true`。
+  - 每個副本最多記住 10000 個組合，超過時新的組合不記錄，之後記一筆 `authentication failures suppressed`，帶 `reason="too many distinct sources"` 與次數。
 - 同一個帳號從同一個位址在 15 分鐘內失敗 5 次，就鎖定 1 分鐘，之後每次再失敗鎖定時間加倍，最多 1 小時。鎖定期間以帳密登入與 Basic 驗證都回 429，token 與已登入的 session 不受影響。playcue 在反向代理之後時，所有請求的來源位址都是代理的位址。要提前解除鎖定，刪除 `auth_failures` 表的資料列：表中只存雜湊，無法挑出特定帳號，只能用 `DELETE FROM auth_failures` 全部解除。
 
 ## 清除

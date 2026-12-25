@@ -223,7 +223,7 @@ func record(ctx context.Context, q *db.Queries, key []byte) (time.Duration, erro
 	return lock, q.LockAuthFailures(ctx, db.LockAuthFailuresParams{KeyHash: key, Seconds: int64(lock / time.Second)})
 }
 
-// logLock 在開始鎖定時記一筆 warning。不記帳號：可能含有誤輸入的密碼，失敗的紀錄（logFailure）已經有。
+// logLock 在開始鎖定時記一筆 warning。不記帳號：可能含有誤輸入的密碼，失敗的紀錄（FailureLog.Record）已經有。
 func (l *Limiter) logLock(ctx context.Context, method Method, remoteAddr string, lock time.Duration) {
 	if lock > 0 && l.Logger != nil {
 		l.Logger.WarnContext(ctx, "authentication locked after repeated failures",
