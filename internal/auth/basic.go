@@ -46,24 +46,21 @@ func (b *Basic) Authenticate(r *http.Request) (*Identity, error) {
 		if att, err = b.Limiter.Begin(ctx, MethodBasic, username, r.RemoteAddr); err != nil {
 			return nil, err
 		}
+		defer att.Done()
 	}
 	u, version, err := b.Users.AuthenticateVersion(ctx, username, pw)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
 		logFailure(r, b.Logger, MethodBasic, username)
-		if att != nil {
-			if err := att.Fail(ctx); err != nil {
-				return nil, err
-			}
+		if err := att.Fail(ctx); err != nil {
+			return nil, err
 		}
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
 		return nil, err
 	}
-	if att != nil {
-		if err := att.Succeed(ctx); err != nil {
-			return nil, err
-		}
+	if err := att.Succeed(ctx); err != nil {
+		return nil, err
 	}
 	return &Identity{User: u, Method: MethodBasic, PasswordVersion: version}, nil
 }

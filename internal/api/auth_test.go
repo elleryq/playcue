@@ -752,28 +752,58 @@ func TestAuthFailureLimit(t *testing.T) {
 	if err := e.pool.QueryRow(t.Context(), "SELECT count(*) FROM auth_failures").Scan(&rows); err != nil || rows != 0 {
 		t.Errorf("rows after success = %d, %v", rows, err)
 	}
+	// 不存在的帳號同樣計數，不能以 429 與 401 的差別判斷帳號是否存在。
+	for range 5 {
+		e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("nobody", "wrong"))
+	}
+	if rec := e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("nobody", "x")); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("unknown user: status = %d", rec.Code)
+	}
 }
 
-// 已有計數時，同時送出的嘗試依序保留：達到門檻之後的不再驗證（ADR 0041）。
+// 同時送出的嘗試在一個副本中最多驗證到達到門檻為止，之後的都看到鎖定；正確密碼的並行請求只是依序驗證，
+// 不會被鎖定（ADR 0041）。
 func TestAuthFailureLimitConcurrent(t *testing.T) {
-	e := newAuthEnv(t)
-	for range 4 {
-		e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("alice", "wrong"))
+	concurrent := func(t *testing.T, e *authEnv, n int, user, pw string) map[int]int {
+		t.Helper()
+		codes := make([]int, n)
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Go(func() {
+				codes[i] = e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic(user, pw)).Code
+			})
+		}
+		wg.Wait()
+		count := map[int]int{}
+		for _, c := range codes {
+			count[c]++
+		}
+		return count
 	}
-	const n = 10
-	codes := make([]int, n)
-	var wg sync.WaitGroup
-	for i := range n {
-		wg.Go(func() {
-			codes[i] = e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("alice", "wrong")).Code
+	for _, c := range []struct {
+		name  string
+		user  string
+		prior int
+	}{{"from zero", "alice", 0}, {"with failures", "alice", 4}, {"unknown user", "nobody", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuthEnv(t)
+			for range c.prior {
+				e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic(c.user, "wrong"))
+			}
+			const n = 20
+			want := 5 - c.prior
+			if got := concurrent(t, e, n, c.user, "wrong"); got[http.StatusUnauthorized] != want || got[http.StatusTooManyRequests] != n-want {
+				t.Errorf("status codes = %v, want %d 401 and %d 429", got, want, n-want)
+			}
 		})
 	}
-	wg.Wait()
-	count := map[int]int{}
-	for _, c := range codes {
-		count[c]++
-	}
-	if count[http.StatusUnauthorized] != 1 || count[http.StatusTooManyRequests] != n-1 {
-		t.Errorf("status codes = %v, want one 401 and %d 429", count, n-1)
-	}
+	t.Run("correct password", func(t *testing.T) {
+		e := newAuthEnv(t)
+		for range 4 {
+			e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("alice", "wrong"))
+		}
+		if got := concurrent(t, e, 8, "alice", "s3cret"); got[http.StatusOK] != 8 {
+			t.Errorf("status codes = %v, want all 200", got)
+		}
+	})
 }

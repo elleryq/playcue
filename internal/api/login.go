@@ -78,14 +78,13 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 			render.ServerError(w, r, h.logger, err)
 			return
 		}
+		defer att.Done()
 	}
 	u, version, err := h.users.AuthenticateVersion(ctx, username, in.Password)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
-		if att != nil {
-			if err := att.Fail(ctx); err != nil {
-				render.ServerError(w, r, h.logger, err)
-				return
-			}
+		if err := att.Fail(ctx); err != nil {
+			render.ServerError(w, r, h.logger, err)
+			return
 		}
 		h.invalidCredentials(w, r, in.Username)
 		return
@@ -94,11 +93,9 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 		render.ServerError(w, r, h.logger, err)
 		return
 	}
-	if att != nil {
-		if err := att.Succeed(ctx); err != nil {
-			render.ServerError(w, r, h.logger, err)
-			return
-		}
+	if err := att.Succeed(ctx); err != nil {
+		render.ServerError(w, r, h.logger, err)
+		return
 	}
 	age, err := auth.Age(ctx, h.settings)
 	if err != nil {
@@ -161,7 +158,7 @@ func (h *loginHandler) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 func (h *loginHandler) invalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
 	if username != "" {
 		h.logger.WarnContext(r.Context(), "authentication failed",
-			"method", "login", "username", username, "remote_addr", r.RemoteAddr)
+			"method", string(auth.MethodSession), "username", username, "remote_addr", r.RemoteAddr)
 	}
 	// 401 要帶 WWW-Authenticate（RFC 9110）；login 不是 endpoint，自行設定。
 	w.Header().Set("WWW-Authenticate", challengeFor(r.URL.Path).Header)

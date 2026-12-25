@@ -36,13 +36,14 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 			"tokens", "", tokenCleanupLockID, NewTokens(pool, nil).DeleteExpired,
 		},
 		{
-			// 最後一次失敗超過 15 分鐘、沒有鎖定（或鎖定也已超過 15 分鐘）的計數（ADR 0041）。
+			// 最後一次失敗超過 15 分鐘、沒有鎖定（或鎖定也已超過 15 分鐘）的計數（ADR 0041）。保留的是鎖定 5 分鐘前
+			// 才結束的計數（還在重新計算的期間內）。表中沒有使用者，以 WHERE 用掉 $1。
 			"auth_failures",
 			`INSERT INTO auth_failures (key_hash, failures, last_failure, locked_until)
 			 SELECT sha256(i::text::bytea), 1, now() - interval '16 minutes' - make_interval(secs => i),
 			        CASE WHEN i % 2 = 0 THEN now() - interval '16 minutes' END
 			 FROM generate_series(1, $2::int) i WHERE $1::bigint IS NOT NULL
-			 UNION ALL SELECT 'valid', 5, now() - interval '20 minutes', now() + interval '1 hour'`,
+			 UNION ALL SELECT 'valid', 5, now() - interval '20 minutes', now() - interval '5 minutes'`,
 			"auth_failures", "SELECT 1 FROM auth_failures WHERE key_hash <> 'valid' ORDER BY last_failure LIMIT 1 FOR UPDATE",
 			authFailureCleanupLockID, NewLimiter(pool, nil).DeleteExpired,
 		},

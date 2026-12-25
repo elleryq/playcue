@@ -1,6 +1,10 @@
--- name: AuthFailureWait :one
--- 回傳 key 還要鎖定的秒數（無條件進位；沒有鎖定時為 0）。沒有計數時沒有資料列。
-SELECT GREATEST(0, ceil(extract(epoch FROM locked_until - now())))::bigint AS wait
+-- name: AuthFailureState :one
+-- 回傳 key 目前的失敗次數（最後一次失敗或鎖定結束超過 window_seconds 秒時為 0，同 RecordAuthFailure）與還要
+-- 鎖定的秒數（無條件進位；沒有鎖定時為 0）。沒有計數時沒有資料列。
+SELECT
+    CASE WHEN GREATEST(last_failure, COALESCE(locked_until, last_failure)) < now() - make_interval(0, 0, 0, 0, 0, 0, sqlc.arg(window_seconds)::bigint)
+        THEN 0 ELSE failures END::integer AS failures,
+    GREATEST(0, ceil(extract(epoch FROM locked_until - now())))::bigint AS wait
 FROM auth_failures WHERE key_hash = @key_hash;
 
 -- name: RecordAuthFailure :one
@@ -32,8 +36,3 @@ DELETE FROM auth_failures WHERE key_hash IN (
     FOR UPDATE SKIP LOCKED
 );
 
--- name: LockAuthFailureWait :one
--- 同 AuthFailureWait，但以 FOR UPDATE 鎖住計數，讓同一個 key 的嘗試依序保留（ADR 0041）。
-SELECT GREATEST(0, ceil(extract(epoch FROM locked_until - now())))::bigint AS wait
-FROM auth_failures WHERE key_hash = @key_hash
-FOR UPDATE;

@@ -9,17 +9,31 @@ import (
 	"context"
 )
 
-const authFailureWait = `-- name: AuthFailureWait :one
-SELECT GREATEST(0, ceil(extract(epoch FROM locked_until - now())))::bigint AS wait
-FROM auth_failures WHERE key_hash = $1
+const authFailureState = `-- name: AuthFailureState :one
+SELECT
+    CASE WHEN GREATEST(last_failure, COALESCE(locked_until, last_failure)) < now() - make_interval(0, 0, 0, 0, 0, 0, $1::bigint)
+        THEN 0 ELSE failures END::integer AS failures,
+    GREATEST(0, ceil(extract(epoch FROM locked_until - now())))::bigint AS wait
+FROM auth_failures WHERE key_hash = $2
 `
 
-// 回傳 key 還要鎖定的秒數（無條件進位；沒有鎖定時為 0）。沒有計數時沒有資料列。
-func (q *Queries) AuthFailureWait(ctx context.Context, keyHash []byte) (int64, error) {
-	row := q.db.QueryRow(ctx, authFailureWait, keyHash)
-	var wait int64
-	err := row.Scan(&wait)
-	return wait, err
+type AuthFailureStateParams struct {
+	WindowSeconds int64
+	KeyHash       []byte
+}
+
+type AuthFailureStateRow struct {
+	Failures int32
+	Wait     int64
+}
+
+// 回傳 key 目前的失敗次數（最後一次失敗或鎖定結束超過 window_seconds 秒時為 0，同 RecordAuthFailure）與還要
+// 鎖定的秒數（無條件進位；沒有鎖定時為 0）。沒有計數時沒有資料列。
+func (q *Queries) AuthFailureState(ctx context.Context, arg AuthFailureStateParams) (AuthFailureStateRow, error) {
+	row := q.db.QueryRow(ctx, authFailureState, arg.WindowSeconds, arg.KeyHash)
+	var i AuthFailureStateRow
+	err := row.Scan(&i.Failures, &i.Wait)
+	return i, err
 }
 
 const deleteExpiredAuthFailures = `-- name: DeleteExpiredAuthFailures :execrows
@@ -44,20 +58,6 @@ func (q *Queries) DeleteExpiredAuthFailures(ctx context.Context, arg DeleteExpir
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const lockAuthFailureWait = `-- name: LockAuthFailureWait :one
-SELECT GREATEST(0, ceil(extract(epoch FROM locked_until - now())))::bigint AS wait
-FROM auth_failures WHERE key_hash = $1
-FOR UPDATE
-`
-
-// 同 AuthFailureWait，但以 FOR UPDATE 鎖住計數，讓同一個 key 的嘗試依序保留（ADR 0041）。
-func (q *Queries) LockAuthFailureWait(ctx context.Context, keyHash []byte) (int64, error) {
-	row := q.db.QueryRow(ctx, lockAuthFailureWait, keyHash)
-	var wait int64
-	err := row.Scan(&wait)
-	return wait, err
 }
 
 const lockAuthFailures = `-- name: LockAuthFailures :exec
