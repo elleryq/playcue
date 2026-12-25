@@ -85,18 +85,36 @@ func TestFailureLog(t *testing.T) {
 	record(MethodBasic, long, "192.0.2.9:1")
 	expect("long username", `msg="authentication failed" method=basic username=`+strings.Repeat("a", 149)+`… remote_addr=192.0.2.9:1`)
 
-	// 項目達到上限時新的組合不記錄，下一次清除時記一筆彙總。
+	// 同一個來源的帳號超過上限時，其他帳號合併成一個項目。
+	now = now.Add(failureLogWindow)
+	for i := range failureLogMaxPerHost + 3 {
+		f.Record(t.Context(), logger, MethodBasic, fmt.Sprint("x", i), "198.51.100.1:1")
+	}
+	if n := strings.Count(buf.String(), "authentication failed"); n != failureLogMaxPerHost+1 {
+		t.Errorf("logged %d failures, want %d", n, failureLogMaxPerHost+1)
+	}
+	if !strings.Contains(buf.String(), fmt.Sprintf(`msg="authentication failed" method=basic username=x%d remote_addr=198.51.100.1:1 other_usernames=true`, failureLogMaxPerHost)) {
+		t.Errorf("no merged entry:\n%s", buf.String())
+	}
+	buf.Reset()
+
+	// 項目達到上限時新的組合不記錄，下一次清除時記一筆彙總。來源不同才會用完上限。
 	now = now.Add(failureLogWindow)
 	for i := range failureLogMaxEntries + 3 {
-		f.Record(t.Context(), logger, MethodBasic, fmt.Sprint("u", i), "192.0.2.1:1")
+		f.Record(t.Context(), logger, MethodBasic, "u0", fmt.Sprintf("10.%d.%d.%d:1", i>>16&255, i>>8&255, i&255))
 	}
 	if n := strings.Count(buf.String(), "authentication failed"); n != failureLogMaxEntries {
 		t.Errorf("logged %d failures, want %d", n, failureLogMaxEntries)
 	}
 	buf.Reset()
 	now = now.Add(failureLogWindow)
-	record(MethodBasic, "u0", "192.0.2.1:1")
+	record(MethodBasic, "u0", "10.0.0.0:1")
 	expect("overflow",
 		`msg="authentication failures suppressed" suppressed=3 reason="too many distinct sources"`,
-		`msg="authentication failed" method=basic username=u0 remote_addr=192.0.2.1:1`)
+		`msg="authentication failed" method=basic username=u0 remote_addr=10.0.0.0:1`)
+	f.mu.Lock()
+	if len(f.entries) != 1 || len(f.perHost) != 1 {
+		t.Errorf("after sweep: %d entries, %d hosts", len(f.entries), len(f.perHost))
+	}
+	f.mu.Unlock()
 }
