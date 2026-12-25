@@ -20,6 +20,8 @@ type Basic struct {
 	Logger   *slog.Logger
 	// Limiter 限制驗證失敗的次數（ADR 0041）；nil 表示不限制。
 	Limiter *Limiter
+	// Failures 節流驗證失敗的 log（#33）；nil 表示不節流。
+	Failures *FailureLog
 }
 
 // Authenticate 實作 Authenticator。
@@ -50,7 +52,7 @@ func (b *Basic) Authenticate(r *http.Request) (*Identity, error) {
 	}
 	u, version, err := b.Users.AuthenticateVersion(ctx, username, pw)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
-		logFailure(r, b.Logger, MethodBasic, username)
+		b.Failures.Record(ctx, b.Logger, MethodBasic, username, r.RemoteAddr)
 		if err := att.Fail(ctx); err != nil {
 			return nil, err
 		}
@@ -82,13 +84,4 @@ func parseBasic(fields []string) (username, pw string, _ *Error) {
 		return "", "", failed(msgBasicNotBase64)
 	}
 	return username, pw, nil
-}
-
-// logFailure 記錄驗證失敗：帳號、方式與來源位址，不記密碼。
-func logFailure(r *http.Request, logger *slog.Logger, method Method, username string) {
-	if logger == nil {
-		return
-	}
-	logger.WarnContext(r.Context(), "authentication failed",
-		"method", string(method), "username", username, "remote_addr", r.RemoteAddr)
 }

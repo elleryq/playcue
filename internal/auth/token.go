@@ -286,6 +286,8 @@ type TokenAuth struct {
 	Tokens *Tokens
 	Users  *identity.Service
 	Logger *slog.Logger
+	// Failures 節流驗證失敗的 log（#33）；nil 表示不節流。
+	Failures *FailureLog
 }
 
 // Authenticate 實作 Authenticator。
@@ -302,9 +304,7 @@ func (a *TokenAuth) Authenticate(r *http.Request) (*Identity, error) {
 	}
 	id, err := a.lookup(r.Context(), fields[1])
 	if errors.Is(err, core.ErrNotFound) {
-		if a.Logger != nil {
-			a.Logger.WarnContext(r.Context(), "authentication failed", "method", string(MethodToken), "remote_addr", r.RemoteAddr)
-		}
+		a.Failures.Record(r.Context(), a.Logger, MethodToken, "", r.RemoteAddr)
 		return nil, ErrInvalidToken
 	}
 	return id, err
