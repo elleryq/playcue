@@ -18,6 +18,8 @@ type Basic struct {
 	Users    *identity.Service
 	Settings *settings.Store
 	Logger   *slog.Logger
+	// Limiter 限制驗證失敗的次數（ADR 0041）；nil 表示不限制。
+	Limiter *Limiter
 }
 
 // Authenticate 實作 Authenticator。
@@ -38,12 +40,26 @@ func (b *Basic) Authenticate(r *http.Request) (*Identity, error) {
 	if perr != nil {
 		return nil, perr
 	}
+	var att *Attempt
+	if b.Limiter != nil {
+		// 鎖定中時回 429，不驗證密碼（ADR 0041）。
+		if att, err = b.Limiter.Begin(ctx, MethodBasic, username, r.RemoteAddr); err != nil {
+			return nil, err
+		}
+		defer att.Done()
+	}
 	u, version, err := b.Users.AuthenticateVersion(ctx, username, pw)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
 		logFailure(r, b.Logger, MethodBasic, username)
+		if err := att.Fail(ctx); err != nil {
+			return nil, err
+		}
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := att.Succeed(ctx); err != nil {
 		return nil, err
 	}
 	return &Identity{User: u, Method: MethodBasic, PasswordVersion: version}, nil

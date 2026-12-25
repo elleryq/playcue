@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/elleryq/playcue/internal/api/gateway"
@@ -34,6 +35,7 @@ type loginHandler struct {
 	sessions *auth.Sessions
 	settings *settings.Store
 	csrf     *auth.CSRF
+	limiter  *auth.Limiter
 	logger   *slog.Logger
 }
 
@@ -62,12 +64,36 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// Django 的 AuthenticationForm（UsernameField）以 NFKC 正規化帳號，與寫入時相同（#31）。Basic 驗證
 	// 不正規化，同 DRF 的 BasicAuthentication。
-	u, version, err := h.users.AuthenticateVersion(ctx, identity.NormalizeUsername(in.Username), in.Password)
+	username := identity.NormalizeUsername(in.Username)
+	var att *auth.Attempt
+	if h.limiter != nil {
+		// 鎖定中時回 429，不驗證密碼（ADR 0041）。
+		att, err = h.limiter.Begin(ctx, auth.MethodSession, username, r.RemoteAddr)
+		if ae, ok := errors.AsType[*auth.Error](err); ok {
+			w.Header().Set("Retry-After", strconv.FormatInt(ae.RetryAfter, 10))
+			render.JSON(w, ae.Status, render.Detail{Detail: ae.Detail})
+			return
+		}
+		if err != nil {
+			render.ServerError(w, r, h.logger, err)
+			return
+		}
+		defer att.Done()
+	}
+	u, version, err := h.users.AuthenticateVersion(ctx, username, in.Password)
 	if errors.Is(err, identity.ErrInvalidCredentials) {
+		if err := att.Fail(ctx); err != nil {
+			render.ServerError(w, r, h.logger, err)
+			return
+		}
 		h.invalidCredentials(w, r, in.Username)
 		return
 	}
 	if err != nil {
+		render.ServerError(w, r, h.logger, err)
+		return
+	}
+	if err := att.Succeed(ctx); err != nil {
 		render.ServerError(w, r, h.logger, err)
 		return
 	}
@@ -132,7 +158,7 @@ func (h *loginHandler) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 func (h *loginHandler) invalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
 	if username != "" {
 		h.logger.WarnContext(r.Context(), "authentication failed",
-			"method", "login", "username", username, "remote_addr", r.RemoteAddr)
+			"method", string(auth.MethodSession), "username", username, "remote_addr", r.RemoteAddr)
 	}
 	// 401 要帶 WWW-Authenticate（RFC 9110）；login 不是 endpoint，自行設定。
 	w.Header().Set("WWW-Authenticate", challengeFor(r.URL.Path).Header)

@@ -75,12 +75,14 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
 	sessions := auth.NewSessions(pool, c.SessionCookieSecure)
 	tokens := auth.NewTokens(pool, st)
+	limiter := auth.NewLimiter(pool, logger)
 	if c.Role == RoleWorker || c.Role == RoleAll {
 		// 定期維護屬於 worker（ADR 0008）。結束前先停止並等待，才關閉連線池。
 		cleanupCtx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
 		wg.Go(func() { sessions.RunCleanup(cleanupCtx, cleanupInterval, logger) })
 		wg.Go(func() { tokens.RunCleanup(cleanupCtx, cleanupInterval, logger) })
+		wg.Go(func() { limiter.RunCleanup(cleanupCtx, cleanupInterval, logger) })
 		cleaner := &audit.Cleaner{Conn: pool, Logger: logger, Retention: func(ctx context.Context) (int64, error) {
 			return st.Int(ctx, settings.ActivityRetentionDays)
 		}}
@@ -107,6 +109,7 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		RBAC:     rbac.New(pool, st),
 		Sessions: sessions,
 		Tokens:   tokens,
+		Limiter:  limiter,
 		DB:       pool,
 		Logger:   logger,
 	})
