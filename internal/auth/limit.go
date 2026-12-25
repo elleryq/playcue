@@ -57,9 +57,14 @@ func NewLimiter(conn store.Conn, logger *slog.Logger) *Limiter {
 	return &Limiter{conn: conn, Logger: logger, inflight: make(map[[sha256.Size]byte]*inflight)}
 }
 
-// limitKey 回傳帳號與來源位址的 SHA-256。來源位址是 RemoteAddr 去掉 port；IPv6 以 /64 計算（一般分配給
-// 一個用戶的範圍，避免輪換位址繞過），IPv4-mapped 的位址視為 IPv4。
+// limitKey 回傳帳號與來源位址（limitHost）的 SHA-256。
 func limitKey(username, remoteAddr string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(username + "\x00" + limitHost(remoteAddr)))
+}
+
+// limitHost 回傳計數用的來源位址：RemoteAddr 去掉 port；IPv6 以 /64 計算（一般分配給一個用戶的範圍，避免
+// 輪換位址繞過），IPv4-mapped 的位址視為 IPv4。
+func limitHost(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
@@ -71,7 +76,7 @@ func limitKey(username, remoteAddr string) [sha256.Size]byte {
 		}
 		host = a.String()
 	}
-	return sha256.Sum256([]byte(username + "\x00" + host))
+	return host
 }
 
 // Attempt 是一次以帳密驗證的嘗試，由 Limiter.Begin 開始，驗證後一定要呼叫 Fail、Succeed 或 Done（可以都以

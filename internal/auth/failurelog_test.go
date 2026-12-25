@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ func TestFailureLog(t *testing.T) {
 
 	record(MethodBasic, "alice", "192.0.2.1:1")
 	record(MethodBasic, "alice", "192.0.2.1:1")
-	record(MethodBasic, "alice", "192.0.2.1:1")
+	record(MethodBasic, "alice", "192.0.2.1:2") // 每個連線的 port 不同，仍是同一個來源
 	expect("first in window", `msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`)
 
 	// 方式、帳號、位址不同的各自計算；token 沒有帳號。
@@ -58,7 +59,7 @@ func TestFailureLog(t *testing.T) {
 	now = now.Add(failureLogWindow)
 	record(MethodBasic, "alice", "192.0.2.1:1")
 	expect("next window",
-		`msg="authentication failures suppressed" method=token remote_addr=192.0.2.1:1 suppressed=1`,
+		`msg="authentication failures suppressed" method=token remote_addr=192.0.2.1 suppressed=1`,
 		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1 suppressed=2`)
 	f.mu.Lock()
 	if len(f.entries) != 1 {
@@ -78,4 +79,24 @@ func TestFailureLog(t *testing.T) {
 		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`,
 		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`)
 	f.Record(t.Context(), nil, MethodBasic, "alice", "192.0.2.1:1")
+
+	// 過長的帳號截斷。
+	long := strings.Repeat("a", 149) + "é" + strings.Repeat("b", 1000)
+	record(MethodBasic, long, "192.0.2.9:1")
+	expect("long username", `msg="authentication failed" method=basic username=`+strings.Repeat("a", 149)+`… remote_addr=192.0.2.9:1`)
+
+	// 項目達到上限時新的組合不記錄，下一次清除時記一筆彙總。
+	now = now.Add(failureLogWindow)
+	for i := range failureLogMaxEntries + 3 {
+		f.Record(t.Context(), logger, MethodBasic, fmt.Sprint("u", i), "192.0.2.1:1")
+	}
+	if n := strings.Count(buf.String(), "authentication failed"); n != failureLogMaxEntries {
+		t.Errorf("logged %d failures, want %d", n, failureLogMaxEntries)
+	}
+	buf.Reset()
+	now = now.Add(failureLogWindow)
+	record(MethodBasic, "u0", "192.0.2.1:1")
+	expect("overflow",
+		`msg="authentication failures suppressed" suppressed=3 reason="too many distinct sources"`,
+		`msg="authentication failed" method=basic username=u0 remote_addr=192.0.2.1:1`)
 }
