@@ -36,6 +36,7 @@ type loginHandler struct {
 	settings *settings.Store
 	csrf     *auth.CSRF
 	limiter  *auth.Limiter
+	failures *auth.FailureLog
 	logger   *slog.Logger
 }
 
@@ -157,8 +158,7 @@ func (h *loginHandler) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 // invalidCredentials 記錄登入失敗並回 401。
 func (h *loginHandler) invalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
 	if username != "" {
-		h.logger.WarnContext(r.Context(), "authentication failed",
-			"method", string(auth.MethodSession), "username", username, "remote_addr", r.RemoteAddr)
+		h.failures.Record(r.Context(), h.logger, auth.MethodSession, username, r.RemoteAddr)
 	}
 	// 401 要帶 WWW-Authenticate（RFC 9110）；login 不是 endpoint，自行設定。
 	w.Header().Set("WWW-Authenticate", challengeFor(r.URL.Path).Header)

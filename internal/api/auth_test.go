@@ -761,6 +761,34 @@ func TestAuthFailureLimit(t *testing.T) {
 	}
 }
 
+// 驗證失敗的 log 在副本中節流：同一個（方式, 帳號, 來源位址）在 1 分鐘內只記一筆，Basic、token 與 session
+// 登入各自計算（ADR 0041、#33）。
+func TestAuthFailureLogThrottled(t *testing.T) {
+	e := newAuthEnv(t)
+	for range 3 {
+		e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("alice", "wrong"))
+		e.request(t, http.MethodGet, "/api/v2/secret/", "", "", "Authorization: Bearer playcue_pat_invalid")
+	}
+	e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded", "username=alice&password=wrong")
+	e.request(t, http.MethodGet, "/api/v2/secret/", "", "", basic("bob", "wrong"))
+	got := map[string]int{}
+	for line := range strings.Lines(e.log.String()) {
+		if !strings.Contains(line, "authentication failed") {
+			continue
+		}
+		for _, m := range []string{"method=basic username=alice", "method=token", "method=session username=alice", "method=basic username=bob"} {
+			if strings.Contains(line, m) {
+				got[m]++
+			}
+		}
+	}
+	for _, m := range []string{"method=basic username=alice", "method=token", "method=session username=alice", "method=basic username=bob"} {
+		if got[m] != 1 {
+			t.Errorf("%q logged %d times, want 1\n%s", m, got[m], e.log.String())
+		}
+	}
+}
+
 // 同時送出的嘗試在一個副本中最多驗證到達到門檻為止，之後的都看到鎖定；正確密碼的並行請求只是依序驗證，
 // 不會被鎖定（ADR 0041）。
 func TestAuthFailureLimitConcurrent(t *testing.T) {

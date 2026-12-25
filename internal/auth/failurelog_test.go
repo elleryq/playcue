@@ -1,0 +1,81 @@
+package auth
+
+import (
+	"bytes"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFailureLog(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	f := NewFailureLog()
+	f.now = func() time.Time { return now }
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey || a.Key == slog.LevelKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+	record := func(method Method, username, addr string) {
+		t.Helper()
+		f.Record(t.Context(), logger, method, username, addr)
+	}
+	expect := func(step string, want ...string) {
+		t.Helper()
+		got := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		if buf.Len() == 0 {
+			got = nil
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s: logs =\n%s\nwant\n%s", step, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		buf.Reset()
+	}
+
+	record(MethodBasic, "alice", "192.0.2.1:1")
+	record(MethodBasic, "alice", "192.0.2.1:1")
+	record(MethodBasic, "alice", "192.0.2.1:1")
+	expect("first in window", `msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`)
+
+	// 方式、帳號、位址不同的各自計算；token 沒有帳號。
+	record(MethodSession, "alice", "192.0.2.1:1")
+	record(MethodBasic, "bob", "192.0.2.1:1")
+	record(MethodBasic, "alice", "192.0.2.2:1")
+	record(MethodToken, "", "192.0.2.1:1")
+	record(MethodToken, "", "192.0.2.1:1")
+	expect("other keys",
+		`msg="authentication failed" method=session username=alice remote_addr=192.0.2.1:1`,
+		`msg="authentication failed" method=basic username=bob remote_addr=192.0.2.1:1`,
+		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.2:1`,
+		`msg="authentication failed" method=token remote_addr=192.0.2.1:1`)
+
+	// 期間結束後再記時附上略過的次數；其他過期而有略過次數的項目另外記一筆彙總。
+	now = now.Add(failureLogWindow)
+	record(MethodBasic, "alice", "192.0.2.1:1")
+	expect("next window",
+		`msg="authentication failures suppressed" method=token remote_addr=192.0.2.1:1 suppressed=1`,
+		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1 suppressed=2`)
+	f.mu.Lock()
+	if len(f.entries) != 1 {
+		t.Errorf("entries after sweep = %d, want 1", len(f.entries))
+	}
+	f.mu.Unlock()
+
+	now = now.Add(failureLogWindow)
+	record(MethodBasic, "alice", "192.0.2.1:1")
+	expect("no suppressed", `msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`)
+
+	// nil 的 FailureLog 不節流；沒有 logger 時不記錄。
+	var none *FailureLog
+	none.Record(t.Context(), logger, MethodBasic, "alice", "192.0.2.1:1")
+	none.Record(t.Context(), logger, MethodBasic, "alice", "192.0.2.1:1")
+	expect("nil",
+		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`,
+		`msg="authentication failed" method=basic username=alice remote_addr=192.0.2.1:1`)
+	f.Record(t.Context(), nil, MethodBasic, "alice", "192.0.2.1:1")
+}

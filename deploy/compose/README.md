@@ -86,6 +86,11 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 
 同一個 node ID 在 mesh 上只能有一個節點。之後 `serve` 加入 mesh 時，要和整合測試使用不同的 node ID 與憑證。
 
+## 驗證失敗的 log 與鎖定
+
+- 驗證失敗時，playcue 記一筆 warning，內容是帳號、驗證方式與來源位址，不記密碼（ADR 0041）。使用者偶爾把密碼打在帳號欄位，所以 log 中的帳號可能含有密碼，要限制 log 的存取權限。同一個帳號從同一個位址的失敗，每個副本每分鐘只記一筆，之後再記時附上略過的次數（`suppressed`）。
+- 同一個帳號從同一個位址在 15 分鐘內失敗 5 次，就鎖定 1 分鐘，之後每次再失敗鎖定時間加倍，最多 1 小時。鎖定期間以帳密登入與 Basic 驗證都回 429，token 與已登入的 session 不受影響。playcue 在反向代理之後時，所有請求的來源位址都是代理的位址。要提前解除鎖定，刪除 `auth_failures` 表的資料列：表中只存雜湊，無法挑出特定帳號，只能用 `DELETE FROM auth_failures` 全部解除。
+
 ## 清除
 
 ```sh

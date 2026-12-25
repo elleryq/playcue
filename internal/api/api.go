@@ -39,10 +39,12 @@ func NewHandler(o Options) http.Handler { return newHandler(o) }
 // newHandler 建立 API 的 http.Handler；register 讓測試加上自己的 endpoint。
 func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	csrf := &auth.CSRF{Settings: o.Settings, Logger: o.Logger}
+	// 驗證失敗的 log 在這個副本中節流，Basic、token 與 session 登入共用（ADR 0041、#33）。
+	failures := auth.NewFailureLog()
 	chain := auth.Chain{
 		// 先看 Authorization header，再看 session cookie（ADR 0024）。
-		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger, Limiter: o.Limiter},
-		&auth.TokenAuth{Tokens: o.Tokens, Users: o.Users, Logger: o.Logger},
+		&auth.Basic{Users: o.Users, Settings: o.Settings, Logger: o.Logger, Limiter: o.Limiter, Failures: failures},
+		&auth.TokenAuth{Tokens: o.Tokens, Users: o.Users, Logger: o.Logger, Failures: failures},
 		&auth.SessionAuth{
 			Sessions: o.Sessions, Users: o.Users, Settings: o.Settings, CSRF: csrf,
 			// 查詢剩餘時間不延長 session（ADR 0026）。
@@ -64,7 +66,7 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Settings: o.Settings, Logger: o.Logger,
 	}
 	g.Register(mux)
-	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, limiter: o.Limiter, logger: o.Logger}
+	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, limiter: o.Limiter, failures: failures, logger: o.Logger}
 	for _, prefix := range loginPrefixes {
 		mux.HandleFunc(prefix+"login/{$}", l.login)
 		mux.HandleFunc(prefix+"logout/{$}", l.logout)
