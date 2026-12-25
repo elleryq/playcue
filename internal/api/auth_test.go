@@ -541,3 +541,147 @@ func (s *syncBuffer) String() string {
 }
 
 var _ io.Writer = (*syncBuffer)(nil)
+
+// set 修改執行期設定，v 是 JSON。
+func (e *authEnv) set(t *testing.T, key, v string) {
+	t.Helper()
+	if err := e.settings.Set(t.Context(), map[string]json.RawMessage{key: json.RawMessage(v)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// CSRF_TRUSTED_ORIGINS 中的來源通過 session 寫入請求、登入與登出的 CSRF 檢查（ADR 0040）。
+func TestCSRFTrustedOrigins(t *testing.T) {
+	e := newAuthEnv(t)
+	cookie := e.login(t)
+	proxy := "Origin: https://proxy.example"
+	loginForm := url.Values{"username": {"alice"}, "password": {"s3cret"}}.Encode()
+	check := func(name string, want int) {
+		t.Helper()
+		if rec := e.request(t, http.MethodPost, "/api/v2/secret/", "", "", cookie, proxy); rec.Code != want {
+			t.Errorf("%s: POST = %d, want %d; body = %s", name, rec.Code, want, rec.Body)
+		}
+		wantLogin := http.StatusFound
+		if want == http.StatusForbidden {
+			wantLogin = http.StatusForbidden
+		}
+		if rec := e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded", loginForm, proxy); rec.Code != wantLogin {
+			t.Errorf("%s: login = %d, want %d", name, rec.Code, wantLogin)
+		}
+	}
+	sameSite := func(want int) {
+		t.Helper()
+		// 瀏覽器的 same-site 請求（例如 UI 在另一個子網域）：主要的使用情境。
+		if rec := e.request(t, http.MethodPost, "/api/v2/secret/", "", "", cookie, proxy, "Sec-Fetch-Site: same-site"); rec.Code != want {
+			t.Errorf("same-site POST = %d, want %d", rec.Code, want)
+		}
+	}
+	check("untrusted", http.StatusForbidden)
+	sameSite(http.StatusForbidden)
+	e.set(t, "CSRF_TRUSTED_ORIGINS", `["https://other.example", "https://proxy.example"]`)
+	check("trusted", http.StatusOK)
+	sameSite(http.StatusOK)
+	// 其他來源仍然拒絕。
+	if rec := e.request(t, http.MethodPost, "/api/v2/secret/", "", "", cookie, "Origin: https://evil.example"); rec.Code != http.StatusForbidden {
+		t.Errorf("evil origin: status = %d", rec.Code)
+	}
+	// 登出的 POST 也信任。
+	if rec := e.request(t, http.MethodPost, "/api/logout/", "", "", cookie, proxy); rec.Code != http.StatusFound {
+		t.Errorf("logout: status = %d, body = %s", rec.Code, rec.Body)
+	}
+	// 寫入時拒絕沒有 scheme、有路徑或萬用字元的值（訊息同 AWX 的部分）。
+	for v, msg := range map[string]string{
+		`["proxy.example"]`:              "must start with a scheme",
+		`["https://proxy.example/path"]`: "is not a valid origin",
+		`["https://*.example.com"]`:      "is not a valid origin",
+		`["https://Proxy.example"]`:      "is not a valid origin",
+		`["https://proxy.example:443"]`:  "is not a valid origin",
+		`["https://"]`:                   "is not a valid origin",
+	} {
+		err := e.settings.Set(t.Context(), map[string]json.RawMessage{"CSRF_TRUSTED_ORIGINS": json.RawMessage(v)})
+		if err == nil || !strings.Contains(err.Error(), msg) {
+			t.Errorf("Set(%s) = %v, want %q", v, err, msg)
+		}
+	}
+}
+
+// SESSIONS_PER_USER：登入之後刪除超過上限的舊 session（同 AWX，ADR 0040）。
+func TestSessionsPerUser(t *testing.T) {
+	e := newAuthEnv(t)
+	valid := func(cookie string) bool {
+		t.Helper()
+		return e.request(t, http.MethodGet, "/api/v2/secret/", "", "", cookie).Code == http.StatusOK
+	}
+	// 預設 -1：不限制。
+	c1, c2 := e.login(t), e.login(t)
+	if !valid(c1) || !valid(c2) {
+		t.Fatal("sessions were removed without a limit")
+	}
+	e.set(t, "SESSIONS_PER_USER", "2")
+	c3 := e.login(t)
+	if valid(c1) || !valid(c2) || !valid(c3) {
+		t.Errorf("limit 2: c1=%t c2=%t c3=%t, want false true true", valid(c1), valid(c2), valid(c3))
+	}
+	// 其他使用者的 session 不受影響。
+	if _, err := e.users.CreateUser(t.Context(), nil, identity.User{Username: "bob"}, "s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded", url.Values{"username": {"bob"}, "password": {"s3cret"}}.Encode())
+	bob := sessionCookie(t, rec)
+	e.set(t, "SESSIONS_PER_USER", "1")
+	c4 := e.login(t)
+	if valid(c2) || valid(c3) || !valid(c4) || !valid("Cookie: "+bob.Name+"="+bob.Value) {
+		t.Errorf("limit 1: c2=%t c3=%t c4=%t, want only c4 and bob's", valid(c2), valid(c3), valid(c4))
+	}
+	// 帶自己的舊 cookie 登入：舊的 session 先刪除，不計入上限。
+	rec = e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded", url.Values{"username": {"alice"}, "password": {"s3cret"}}.Encode(), c4)
+	c5 := "Cookie: " + sessionCookie(t, rec).Name + "=" + sessionCookie(t, rec).Value
+	if valid(c4) || !valid(c5) {
+		t.Errorf("relogin: c4=%t c5=%t, want false true", valid(c4), valid(c5))
+	}
+	// 0：同 AWX，新的 session 也被刪除，登入回應成功但 cookie 無效。
+	e.set(t, "SESSIONS_PER_USER", "0")
+	if c6 := e.login(t); valid(c6) || valid(c5) {
+		t.Errorf("limit 0: c5=%t c6=%t, want both invalid", valid(c5), valid(c6))
+	}
+	if err := e.settings.Set(t.Context(), map[string]json.RawMessage{"SESSIONS_PER_USER": json.RawMessage("-2")}); err == nil {
+		t.Error("SESSIONS_PER_USER = -2 accepted")
+	}
+}
+
+// 同時登入時仍然遵守上限，每個登入的 session 在它 commit 時都是最新的（ADR 0040）。
+func TestSessionsPerUserConcurrent(t *testing.T) {
+	e := newAuthEnv(t)
+	e.set(t, "SESSIONS_PER_USER", "1")
+	const n = 8
+	cookies := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			rec := e.request(t, http.MethodPost, "/api/login/", "application/x-www-form-urlencoded", url.Values{"username": {"alice"}, "password": {"s3cret"}}.Encode())
+			if rec.Code != http.StatusFound {
+				t.Errorf("login %d: status = %d", i, rec.Code)
+				return
+			}
+			for _, c := range rec.Result().Cookies() {
+				if c.Name == auth.CookieName {
+					cookies[i] = "Cookie: " + c.Name + "=" + c.Value
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var count int
+	for _, c := range cookies {
+		if c != "" && e.request(t, http.MethodGet, "/api/v2/secret/", "", "", c).Code == http.StatusOK {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("valid sessions after %d concurrent logins = %d, want 1", n, count)
+	}
+	var stored int
+	if err := e.pool.QueryRow(t.Context(), "SELECT count(*) FROM sessions WHERE user_id = $1", e.alice.ID).Scan(&stored); err != nil || stored != 1 {
+		t.Errorf("stored sessions = %d, %v; want 1", stored, err)
+	}
+}

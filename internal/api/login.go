@@ -33,7 +33,7 @@ type loginHandler struct {
 	users    *identity.Service
 	sessions *auth.Sessions
 	settings *settings.Store
-	csrf     *http.CrossOriginProtection
+	csrf     *auth.CSRF
 	logger   *slog.Logger
 }
 
@@ -51,8 +51,7 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 		render.MethodNotAllowed(w, r)
 		return
 	}
-	if h.csrf.Check(r) != nil {
-		render.Forbidden(w, auth.ErrCSRF.Detail)
+	if !h.checkCSRF(w, r) {
 		return
 	}
 	in, err := parseLogin(w, r)
@@ -77,13 +76,22 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 		render.ServerError(w, r, h.logger, err)
 		return
 	}
+	perUser, err := h.settings.Int(ctx, settings.SessionsPerUser)
+	if err != nil {
+		render.ServerError(w, r, h.logger, err)
+		return
+	}
+	var limit *int64 // -1 表示不限制
+	if perUser >= 0 {
+		limit = &perUser
+	}
 	// 每次登入都換新的 session；舊 cookie 的 session 一併刪除，等同登出。
 	var old string
 	if c, err := r.Cookie(auth.CookieName); err == nil {
 		old = c.Value
 	}
 	sess, err := h.sessions.Login(ctx, auth.LoginParams{
-		UserID: u.ID, PasswordVersion: version, Age: age, Old: old, RemoteAddr: r.RemoteAddr,
+		UserID: u.ID, PasswordVersion: version, Age: age, Old: old, RemoteAddr: r.RemoteAddr, Limit: limit,
 	})
 	if errors.Is(err, identity.ErrInvalidCredentials) {
 		// 驗證之後密碼被修改或使用者被刪除。
@@ -104,6 +112,20 @@ func (h *loginHandler) login(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, h.sessions.Cookie(sess))
 	w.Header().Set("X-API-Session-Cookie-Name", auth.CookieName)
 	http.Redirect(w, r, safeNext(in.Next), http.StatusFound)
+}
+
+// checkCSRF 檢查 CSRF，不通過時回 403、讀取設定失敗時回 500，回傳是否繼續。
+func (h *loginHandler) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
+	err := h.csrf.Check(r)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, auth.ErrCSRF):
+		render.Forbidden(w, auth.ErrCSRF.Detail)
+	default:
+		render.ServerError(w, r, h.logger, err)
+	}
+	return false
 }
 
 // invalidCredentials 記錄登入失敗並回 401。
@@ -129,8 +151,7 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case http.MethodPost:
-		if h.csrf.Check(r) != nil {
-			render.Forbidden(w, auth.ErrCSRF.Detail)
+		if !h.checkCSRF(w, r) {
 			return
 		}
 	default:
