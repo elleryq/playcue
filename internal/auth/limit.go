@@ -160,8 +160,12 @@ func (l *Limiter) logLock(ctx context.Context, method Method, remoteAddr string,
 
 // lockDuration 是第 n 次失敗（n >= failureThreshold）時鎖定的時間。
 func lockDuration(n int) time.Duration {
-	shift := min(n-failureThreshold, 30)
-	return min(lockMax, lockBase<<shift)
+	d := lockBase
+	// 逐次加倍並在超過上限時停止，失敗次數再多也不會溢位。
+	for i := failureThreshold; i < n && d < lockMax; i++ {
+		d *= 2
+	}
+	return min(lockMax, d)
 }
 
 // DeleteExpired 分批刪除最後一次失敗與鎖定都已超過 failureWindow 的計數，回傳刪除的數量。

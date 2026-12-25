@@ -46,6 +46,15 @@ func TestLockDuration(t *testing.T) {
 			t.Errorf("lockDuration(%d) = %v, want %v", n, got, want)
 		}
 	}
+	// 失敗次數一直增加時鎖定時間不會溢位成負數或變短。
+	prev := time.Duration(0)
+	for n := failureThreshold; n <= 1000; n++ {
+		d := lockDuration(n)
+		if d < prev || d > lockMax {
+			t.Fatalf("lockDuration(%d) = %v after %v", n, d, prev)
+		}
+		prev = d
+	}
 	if e := Throttled(1500 * time.Millisecond); e.Status != 429 || e.RetryAfter != 2 || e.Detail != "Request was throttled. Expected available in 2 seconds." {
 		t.Errorf("Throttled = %+v", e)
 	}
