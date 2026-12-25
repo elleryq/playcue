@@ -9,5 +9,12 @@ CREATE TABLE workers (
     last_heartbeat timestamptz NOT NULL DEFAULT now()
 );
 
+-- 負責者判定失聯之前寫入這一列，確認資料庫可以寫入並取得它的時間。最多一列。
+CREATE TABLE worker_checks (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    checked   timestamptz NOT NULL
+);
+
 -- +goose Down
+DROP TABLE worker_checks;
 DROP TABLE workers;

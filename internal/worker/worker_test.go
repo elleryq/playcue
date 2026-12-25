@@ -149,17 +149,18 @@ func TestReap(t *testing.T) {
 		handled = append(handled, w.Name)
 		return nil
 	}}
-	if err := r.Reap(ctx); !errors.Is(err, errBad) {
-		t.Errorf("Reap err = %v, want %v", err, errBad)
+	reap := func() error { return r.reapBefore(ctx, time.Now().Add(-30*time.Second)) }
+	if err := reap(); !errors.Is(err, errBad) {
+		t.Errorf("reap err = %v, want %v", err, errBad)
 	}
 	if len(handled) != 1 || handled[0] != "lost" || count(t, pool) != 2 {
 		t.Errorf("handled = %v, workers = %d", handled, count(t, pool))
 	}
 	fail = false
-	if err := r.Reap(ctx); err != nil {
+	if err := reap(); err != nil {
 		t.Error(err)
 	}
-	if err := r.Reap(ctx); err != nil {
+	if err := reap(); err != nil {
 		t.Error(err)
 	}
 	var name string
@@ -184,5 +185,110 @@ func TestReaperWaitsFirst(t *testing.T) {
 	(&Reaper{Conn: pool, Logger: slog.New(slog.DiscardHandler), Interval: time.Millisecond}).Run(ctx)
 	if n := count(t, pool); n != 1 {
 		t.Errorf("workers = %d, want 1", n)
+	}
+}
+
+func exec(t *testing.T, pool *pgxpool.Pool, sql string) {
+	t.Helper()
+	if _, err := pool.Exec(t.Context(), sql); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// failWrites 讓資料表的寫入失敗，回傳恢復的函式。
+func failWrites(t *testing.T, pool *pgxpool.Pool, table string) (restore func()) {
+	t.Helper()
+	exec(t, pool, `CREATE OR REPLACE FUNCTION fail_write() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN RAISE EXCEPTION 'write failed'; END $$`)
+	exec(t, pool, "CREATE TRIGGER fail_write BEFORE INSERT OR UPDATE ON "+table+" FOR EACH ROW EXECUTE FUNCTION fail_write()")
+	return func() {
+		t.Helper()
+		exec(t, pool, "DROP TRIGGER fail_write ON "+table)
+	}
+}
+
+// 暫時無法更新心跳時不中斷 Session，恢復後沿用原本的登記。
+func TestHeartbeatRecovers(t *testing.T) {
+	pool := migrated.NewPool(t)
+	started, stopping := make(chan int64, 10), make(chan int64, 10)
+	start(t, &Worker{
+		Conn: pool, Logger: slog.New(slog.DiscardHandler), Name: "w1", Interval: 50 * time.Millisecond,
+		Session: func(ctx context.Context, id int64) {
+			started <- id
+			<-ctx.Done()
+			stopping <- id
+		},
+	})
+	id := receive(t, started, "session starts")
+	expire(t, pool, id)
+	restore := failWrites(t, pool, "workers")
+	time.Sleep(300 * time.Millisecond) // 數次更新失敗
+	restore()
+	waitFresh(t, pool, id)
+	select {
+	case <-stopping:
+		t.Error("session was interrupted")
+	case <-started:
+		t.Error("worker registered again")
+	default:
+	}
+}
+
+// 資料庫無法寫入之後，重新等待 Timeout 才判定失聯。
+func TestReaperWaitsAfterWriteFailure(t *testing.T) {
+	pool := migrated.NewPool(t)
+	var id int64
+	if err := pool.QueryRow(t.Context(), "INSERT INTO workers (name, last_heartbeat) VALUES ('w', now() + interval '1 hour') RETURNING id").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	const timeout = time.Second
+	r := &Reaper{Conn: pool, Logger: slog.New(slog.DiscardHandler), Interval: 20 * time.Millisecond, Timeout: timeout}
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { r.Run(ctx) })
+	defer wg.Wait()
+	defer cancel()
+	time.Sleep(timeout * 3 / 2) // 開始時的等待已結束
+
+	restore := failWrites(t, pool, "worker_checks")
+	time.Sleep(timeout / 5)
+	expire(t, pool, id)
+	restore()
+	time.Sleep(timeout / 2)
+	if n := count(t, pool); n != 1 {
+		t.Fatal("worker was removed right after writes recovered")
+	}
+	for deadline := time.Now().Add(testTimeout); count(t, pool) != 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("lost worker was not removed")
+		}
+	}
+}
+
+func TestGrace(t *testing.T) {
+	g := grace{timeout: time.Minute}
+	local, dbTime := time.Unix(1000, 0), time.Unix(5000, 0)
+	for i, step := range []struct {
+		local, db time.Duration // 與上一步的時間差
+		err       error
+		want      bool
+	}{
+		{0, 0, nil, false}, // 剛開始
+		{30 * time.Second, 30 * time.Second, nil, false},
+		{30 * time.Second, 30 * time.Second, nil, true},
+		{10 * time.Second, 10 * time.Second, nil, true},
+		{10 * time.Second, 10 * time.Second, errors.New("read-only"), false}, // 無法寫入
+		{10 * time.Second, 10 * time.Second, nil, false},
+		{20 * time.Second, 20 * time.Second, nil, false},
+		{30 * time.Second, 30 * time.Second, nil, true},
+		{10 * time.Second, 2 * time.Minute, nil, false}, // 時鐘往前跳
+		{30 * time.Second, 30 * time.Second, nil, false},
+		{30 * time.Second, 30 * time.Second, nil, true},
+		{10 * time.Second, -time.Hour, nil, false}, // 時鐘往回跳
+	} {
+		local, dbTime = local.Add(step.local), dbTime.Add(step.db)
+		if got := g.ready(dbTime, step.err, local); got != step.want {
+			t.Errorf("step %d: ready = %v, want %v", i, got, step.want)
+		}
 	}
 }

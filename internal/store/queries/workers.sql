@@ -15,13 +15,17 @@ UPDATE workers SET last_heartbeat = now() WHERE id = @id;
 -- name: DeleteWorker :exec
 DELETE FROM workers WHERE id = @id;
 
+-- name: CheckWorkers :one
+-- 確認資料庫可以寫入，並回傳它的時間，作為這一輪判定失聯的基準。
+INSERT INTO worker_checks (checked) VALUES (now())
+ON CONFLICT (singleton) DO UPDATE SET checked = EXCLUDED.checked
+RETURNING checked;
+
 -- name: ListLostWorkers :many
-SELECT id FROM workers
-WHERE last_heartbeat < now() - make_interval(secs => @timeout_seconds::double precision)
-ORDER BY id;
+SELECT id FROM workers WHERE last_heartbeat < @before ORDER BY id;
 
 -- name: LockLostWorker :one
 -- 鎖住並重新確認仍然失聯；已恢復心跳、已刪除或正由其他交易處理時沒有資料列。
 SELECT id, name, started, last_heartbeat FROM workers
-WHERE id = @id AND last_heartbeat < now() - make_interval(secs => @timeout_seconds::double precision)
+WHERE id = @id AND last_heartbeat < @before
 FOR UPDATE SKIP LOCKED;

@@ -20,11 +20,10 @@ const (
 	MaxPayload = 7999
 
 	connectTimeout = 10 * time.Second
-	// idleCheck 是沒有收到通知時，確認連線仍然正常的間隔。
-	idleCheck    = 30 * time.Second
-	pingTimeout  = 5 * time.Second
-	minReconnect = time.Second
-	maxReconnect = 30 * time.Second
+	defaultIdle    = 30 * time.Second
+	pingTimeout    = 5 * time.Second
+	minReconnect   = time.Second
+	maxReconnect   = 30 * time.Second
 	// queueSize 是每個訂閱最多保留的訊息數，超過時改為一個 Resync。
 	queueSize = 1024
 )
@@ -57,6 +56,8 @@ type Message struct {
 type Bus struct {
 	pool   *pgxpool.Pool
 	logger *slog.Logger
+	// idle 是沒有收到通知時，確認連線仍然正常的間隔。
+	idle time.Duration
 
 	mu      sync.Mutex
 	running bool
@@ -65,7 +66,7 @@ type Bus struct {
 
 // New 建立 Bus。先以 Subscribe 訂閱，再呼叫 Run。
 func New(pool *pgxpool.Pool, logger *slog.Logger) *Bus {
-	return &Bus{pool: pool, logger: logger, subs: map[string][]*Subscription{}}
+	return &Bus{pool: pool, logger: logger, idle: defaultIdle, subs: map[string][]*Subscription{}}
 }
 
 // Subscribe 訂閱 channel。必須在 Run 之前呼叫，否則 panic。
@@ -120,7 +121,7 @@ func (b *Bus) listen(ctx context.Context) (connected bool, err error) {
 		}
 	}
 	for {
-		waitCtx, cancel := context.WithTimeout(ctx, idleCheck)
+		waitCtx, cancel := context.WithTimeout(ctx, b.idle)
 		n, err := conn.WaitForNotification(waitCtx)
 		cancel()
 		switch {

@@ -125,6 +125,23 @@ func TestReconnect(t *testing.T) {
 	}
 }
 
+// 沒有通知時確認連線後繼續等待，不重新連線，之後的通知照常收到。
+func TestIdleConnection(t *testing.T) {
+	pool := newPool(t)
+	b := New(pool, slog.New(slog.DiscardHandler))
+	b.idle = 20 * time.Millisecond
+	s := b.Subscribe("jobs")
+	start(t, b.Run)
+	next(t, s)
+	for _, payload := range []string{"1", "2", "3"} {
+		time.Sleep(5 * b.idle)
+		publish(t, pool, "jobs", payload)
+		if m := next(t, s); m.Payload != payload || m.Resync {
+			t.Errorf("message = %+v, want %s without resync", m, payload)
+		}
+	}
+}
+
 func TestSubscriptionOverflow(t *testing.T) {
 	s := &Subscription{ready: make(chan struct{}, 1)}
 	for range queueSize + 1 {

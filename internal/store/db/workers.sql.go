@@ -7,7 +7,22 @@ package db
 
 import (
 	"context"
+	"time"
 )
+
+const checkWorkers = `-- name: CheckWorkers :one
+INSERT INTO worker_checks (checked) VALUES (now())
+ON CONFLICT (singleton) DO UPDATE SET checked = EXCLUDED.checked
+RETURNING checked
+`
+
+// 確認資料庫可以寫入，並回傳它的時間，作為這一輪判定失聯的基準。
+func (q *Queries) CheckWorkers(ctx context.Context) (time.Time, error) {
+	row := q.db.QueryRow(ctx, checkWorkers)
+	var checked time.Time
+	err := row.Scan(&checked)
+	return checked, err
+}
 
 const deleteWorker = `-- name: DeleteWorker :exec
 DELETE FROM workers WHERE id = $1
@@ -19,13 +34,11 @@ func (q *Queries) DeleteWorker(ctx context.Context, id int64) error {
 }
 
 const listLostWorkers = `-- name: ListLostWorkers :many
-SELECT id FROM workers
-WHERE last_heartbeat < now() - make_interval(secs => $1::double precision)
-ORDER BY id
+SELECT id FROM workers WHERE last_heartbeat < $1 ORDER BY id
 `
 
-func (q *Queries) ListLostWorkers(ctx context.Context, timeoutSeconds float64) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listLostWorkers, timeoutSeconds)
+func (q *Queries) ListLostWorkers(ctx context.Context, before time.Time) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listLostWorkers, before)
 	if err != nil {
 		return nil, err
 	}
@@ -46,18 +59,18 @@ func (q *Queries) ListLostWorkers(ctx context.Context, timeoutSeconds float64) (
 
 const lockLostWorker = `-- name: LockLostWorker :one
 SELECT id, name, started, last_heartbeat FROM workers
-WHERE id = $1 AND last_heartbeat < now() - make_interval(secs => $2::double precision)
+WHERE id = $1 AND last_heartbeat < $2
 FOR UPDATE SKIP LOCKED
 `
 
 type LockLostWorkerParams struct {
-	ID             int64
-	TimeoutSeconds float64
+	ID     int64
+	Before time.Time
 }
 
 // 鎖住並重新確認仍然失聯；已恢復心跳、已刪除或正由其他交易處理時沒有資料列。
 func (q *Queries) LockLostWorker(ctx context.Context, arg LockLostWorkerParams) (Worker, error) {
-	row := q.db.QueryRow(ctx, lockLostWorker, arg.ID, arg.TimeoutSeconds)
+	row := q.db.QueryRow(ctx, lockLostWorker, arg.ID, arg.Before)
 	var i Worker
 	err := row.Scan(
 		&i.ID,

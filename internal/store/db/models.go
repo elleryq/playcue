@@ -147,3 +147,8 @@ type Worker struct {
 	Started       time.Time
 	LastHeartbeat time.Time
 }
+
+type WorkerCheck struct {
+	Singleton bool
+	Checked   time.Time
+}
