@@ -140,3 +140,10 @@ type User struct {
 	ModifiedByID    *int64
 	PasswordVersion int64
 }
+
+type Worker struct {
+	ID            int64
+	Name          string
+	Started       time.Time
+	LastHeartbeat time.Time
+}

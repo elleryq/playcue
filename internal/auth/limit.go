@@ -28,8 +28,6 @@ const (
 	// lockBase 是第一次鎖定的時間，之後每次失敗加倍，最多 lockMax。
 	lockBase = time.Minute
 	lockMax  = time.Hour
-	// authFailureCleanupLockID 是清理過期計數時取得的 advisory lock。
-	authFailureCleanupLockID int64 = 0x706c61796166 // "playaf"
 	// recordTimeout 是記錄一次失敗的時間上限（不隨請求取消）。
 	recordTimeout = 10 * time.Second
 )
@@ -243,12 +241,12 @@ func lockDuration(n int) time.Duration {
 
 // DeleteExpired 分批刪除最後一次失敗與鎖定都已超過 failureWindow 的計數，回傳刪除的數量。
 func (l *Limiter) DeleteExpired(ctx context.Context) (int64, error) {
-	return deleteExpired(ctx, l.conn, authFailureCleanupLockID, func(q *db.Queries, batch int32) (int64, error) {
+	return deleteExpired(ctx, l.conn, func(q *db.Queries, batch int32) (int64, error) {
 		return q.DeleteExpiredAuthFailures(ctx, db.DeleteExpiredAuthFailuresParams{WindowSeconds: int64(failureWindow / time.Second), Batch: batch})
 	})
 }
 
-// RunCleanup 每隔 interval 刪除過期的計數，直到 ctx 取消（由 worker 角色執行）。
+// RunCleanup 每隔 interval 刪除過期的計數，直到 ctx 取消（由負責者執行，ADR 0042）。
 func (l *Limiter) RunCleanup(ctx context.Context, interval time.Duration, logger *slog.Logger) {
 	runCleanup(ctx, interval, logger, "authentication failures", l.DeleteExpired)
 }

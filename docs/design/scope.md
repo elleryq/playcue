@@ -324,6 +324,7 @@ playcue/
 │   ├── query/              # 列表查詢參數（篩選、排序、搜尋）轉成 SQL
 │   ├── store/              # PostgreSQL 存取、migrations、事件分割表
 │   ├── bus/                # LISTEN／NOTIFY、advisory lock 選負責者
+│   ├── worker/             # worker 行程的登記、心跳與失聯處理
 │   ├── audit/              # 稽核紀錄（activity stream）
 │   ├── settings/           # 有型別的設定註冊表
 │   └── eda/                # 之後的階段
@@ -357,6 +358,7 @@ playcue/
 | Log | `log/slog` | [0018](adr/0018-logging-slog.md) |
 | Lint | golangci-lint v2 | [0019](adr/0019-lint-golangci-lint.md) |
 | receptor mesh | 內嵌 receptor 的 Go 套件 | [0021](adr/0021-embed-receptor.md) |
+| 負責者選舉與心跳 | 專用連線的 advisory lock；`workers` 資料表 | [0042](adr/0042-worker-leader-heartbeat-bus.md) |
 | 密碼雜湊 | argon2id（PHC 字串），參數變強時於登入成功後重新雜湊 | [0023](adr/0023-password-hashing-argon2id.md) |
 
 其他技術選擇在實作時遇到再以 ADR 決定。
