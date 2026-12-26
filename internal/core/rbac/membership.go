@@ -20,6 +20,13 @@ const (
 	CredentialAdmin             = "Credential Admin" //nolint:gosec // 角色的名稱
 	CredentialUse               = "Credential Use"   //nolint:gosec // 角色的名稱
 	OrganizationCredentialAdmin = "Organization Credential Admin"
+
+	InventoryAdmin             = "Inventory Admin"
+	InventoryUse               = "Inventory Use"
+	InventoryAdhoc             = "Inventory Adhoc"
+	InventoryUpdate            = "Inventory Update"
+	InventoryRead              = "Inventory Read"
+	OrganizationInventoryAdmin = "Organization Inventory Admin"
 )
 
 // directAssignmentSQL 是「使用者 user 在 contentType 的物件 object 上有內建角色 roles 之一的直接指派」

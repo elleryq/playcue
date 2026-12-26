@@ -22,6 +22,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
+	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
@@ -124,6 +125,7 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		Sessions:    sessions,
 		Tokens:      tokens,
 		Credentials: credential.New(pool, keys),
+		Inventories: inventory.New(pool),
 		Limiter:     limiter,
 		DB:          pool,
 		Logger:      logger,

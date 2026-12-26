@@ -105,6 +105,7 @@ func (r *assignmentRecorder) common(ctx context.Context) (audit.Entry, error) {
 //   - 紀錄所屬的使用者是自己。
 //   - 對紀錄中的任一個組織有 change_organization。
 //   - 對屬於組織的物件（例如團隊）有 view_<type>；指派角色的紀錄看角色所在的物件，不看被指派的對象。
+//   - host 與 group 的紀錄：對它們所屬的 inventory 有 view_inventory。
 //   - 使用者本身的建立、修改與刪除：對他目前所屬的任一個組織有 change_organization。
 func (s *Service) VisibleActivity(ctx context.Context, u identity.User) (query.Cond, error) {
 	if u.IsSuperuser {
@@ -158,6 +159,9 @@ func (s *Service) VisibleActivity(ctx context.Context, u identity.User) (query.C
 			v := arg(ids[i])
 			sql.WriteString(" OR (" + t + ".operation" + crud + " AND " + t + ".object_type = " + quote(name) + " AND " + t + ".object_id = ANY (" + v + "::bigint[]))" +
 				" OR (" + t + ".related_type = " + quote(name) + " AND " + t + ".related_id = ANY (" + v + "::bigint[]))")
+			if name == TypeInventory {
+				sql.WriteString(" OR " + t + ".inventory_id = ANY (" + v + "::bigint[])")
+			}
 		}
 		return sql.String()
 	}), nil

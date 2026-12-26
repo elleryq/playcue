@@ -32,6 +32,9 @@ var paths = map[string]string{
 	audit.TypeToken:          "tokens",
 	audit.TypeRoleDefinition: "role_definitions",
 	audit.TypeCredential:     "credentials",
+	audit.TypeInventory:      "inventories",
+	audit.TypeHost:           "hosts",
+	audit.TypeGroup:          "groups",
 }
 
 // ref 是紀錄中的一個物件。

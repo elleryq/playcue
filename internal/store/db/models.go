@@ -29,6 +29,7 @@ type ActivityStream struct {
 	OrganizationIds []int64
 	SubjectUserID   *int64
 	Changes         json.RawMessage
+	InventoryID     *int64
 }
 
 type AuthFailure struct {
@@ -65,6 +66,55 @@ type CredentialType struct {
 type EncryptionKey struct {
 	KeyID   string
 	Created time.Time
+}
+
+type Group struct {
+	ID           int64
+	Name         string
+	Description  string
+	InventoryID  int64
+	Variables    string
+	Created      time.Time
+	Modified     time.Time
+	CreatedByID  *int64
+	ModifiedByID *int64
+}
+
+type GroupChild struct {
+	ParentID int64
+	ChildID  int64
+}
+
+type GroupHost struct {
+	GroupID int64
+	HostID  int64
+}
+
+type Host struct {
+	ID           int64
+	Name         string
+	Description  string
+	InventoryID  int64
+	Enabled      bool
+	InstanceID   string
+	Variables    string
+	Created      time.Time
+	Modified     time.Time
+	CreatedByID  *int64
+	ModifiedByID *int64
+}
+
+type Inventory struct {
+	ID                           int64
+	Name                         string
+	Description                  string
+	OrganizationID               int64
+	Variables                    string
+	PreventInstanceGroupFallback bool
+	Created                      time.Time
+	Modified                     time.Time
+	CreatedByID                  *int64
+	ModifiedByID                 *int64
 }
 
 type Organization struct {

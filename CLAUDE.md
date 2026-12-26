@@ -108,6 +108,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 檢查順序依 AWX：先以請求的原始內容檢查權限（DRF 的 `check_permissions`），使用者再經過 `updateFilter`（AWX 的 `update_filter`，`Cannot change ...`），最後才是欄位驗證。帳號的唯一性在欄位驗證中以 `UsernameTaken` 查詢，與其他欄位錯誤一起回傳；建立成員時只對能建立的 actor 查詢（ADR 0038，#87）。
     - 欄位依 AWX 的 `CharNullField`／`BooleanNullField` 接受 null（`StringField.NullAsEmpty`、`BoolField.NullAsFalse`；`is_system_auditor` 除外）；建立與 PUT 時有預設值的欄位（`description`、`max_hosts`）設為預設值，`is_superuser`、`is_system_auditor` 在 PUT 時保留原本的值。
     - `credential_types/`、`credentials/`（`credentials.go`，ADR 0044）：類型唯讀。建立 credential 時 `user`、`team`、`organization` 恰好一個，先檢查擁有者與權限，再驗證其他欄位；寫入以 `identityapi.Service.Write`（鎖住物件 → actor → 重新檢查）執行。PUT 沒有送出 `organization`、`inputs` 時保留原本的值。`users|teams|organizations/<id>/credentials/` 可以列出與建立。
+    - `inventories/`、`hosts/`、`groups/`（`inventories.go`、`hosts.go`、`groups.go`，ADR 0045）：host 與 group 的寫入一律經過 `editInventory`（鎖住 inventory → actor → 重新檢查 `change_inventory`），可見範圍是 `rbac.VisibleThrough`。host 與 group 建立之後不能移到其他 inventory。`variable_data/`（PUT 與 PATCH 都取代全部）與 `script/` 以 `resource.RegisterSubView` 掛上。
   - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。有 `Actions` 時必須設定 `OnError`（以呼叫端的 logger 處理錯誤），否則 `Register` 會 panic。
     - 預設需要驗證：沒有憑證回 401，驗證先於方法的檢查（沒有憑證時不支援的方法也是 401）。只有 `Anonymous: true` 的 endpoint（API 根路徑、ping）允許匿名；憑證錯誤或 CSRF 失敗時，匿名的 endpoint 也回 401／403。
     - token 的 scope 也在這裡檢查（`auth.Identity.Allows`）：`read` 的 token 送出寫入請求時回 403，先於方法的檢查；各資源不必處理。不經過 `endpoint.Register` 的寫入路徑要自行檢查。
@@ -116,7 +117,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
-    - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。
+    - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。`RegisterSubView` 是物件之下只有一個值的子端點（GET，選用 PUT、PATCH）。
     - 回傳 `*ValidationError`（與 `core.ValidationError` 是同一個型別）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，`endpoint.WriteActorGone`：帶 `WWW-Authenticate`，detail 依驗證方式與下一個請求相同）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`、AWX 的 OPTIONS metadata）、`GatewayAPI`（每頁 50、`non_field_errors`、DRF 的 `SimpleMetadata`：`actions` 只有有權限的 POST／PUT，欄位依 `Fields` 的順序）。
     - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息），`*BadRequestError` 為 400 的 `{"detail": ...}`（DRF 的 `ParseError`），`*MessagesError` 為 400 的訊息陣列（DRF 以字串建立的 `ValidationError`）。
@@ -152,6 +153,9 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 新增 RBAC 資源時：在 `registry.go` 註冊（含 slug 的前綴）、在 `rbacapi` 的 `objectPaths` 加上 URL 名稱、在 `activityapi` 的 `paths` 與兩套 API 的 `activity.go` 加上類型、資料表加上 trigger、以 migration 更新內建角色。
   - `credential/`：credential type 與 credential（ADR 0044）。內建類型的輸入欄位在 `builtins`（資料表只有識別與名稱，`TestBuiltinTypes` 核對）。機密欄位在 `inputs` 中以密文存放，空字串與 `ASK` 例外；API 以 `Credential.Display` 輸出，執行時以 `Service.Resolve` 取得明文（`Values`，必填欄位在這時才檢查）、以 `Inject` 組成 ansible 的參數、檔案與密碼提示。這些值都不可記錄。修改要在交易中先 `Lock` 再 `Update`（鎖的順序：金鑰登記 → 組織 → credential）。刪除組織時以 `identity.OnDeleteOrganization` 一併刪除並記錄；之後屬於組織的資源也用這個方式。
     - 角色的對象有限制（`rbac.CheckUserAssignee`／`CheckTeamAssignee`：要在 credential 的組織中），新增指派角色的路徑時也要呼叫。
+  - `inventory/`：靜態 inventory、host、group（ADR 0045）。host 與 group 的寫入在 `Service.Edit` 回傳的 `Edit` 上，它已鎖住 inventory，名稱、循環與 `max_hosts` 的檢查都依賴這個鎖。`ParseVariables` 依 PyYAML（YAML 1.1）的規則解析變數；變數不是機密，會出現在稽核紀錄中。`Service.Data` 產生給 ansible 的 inventory（inventory script 的格式，不是靜態檔案的格式，要以可執行的 script 提供）。
+    - 稽核紀錄以 `Entry.Inventory` 記下所屬的 inventory，看得到 inventory 就看得到它的 host 與 group 的紀錄。
+    - `parentSchema`（可以從 inventory 再走到組織）只給 host 與 group 使用，其他資源指向 inventory 的關聯只能有摘要的欄位。
 - `internal/query/`：列表查詢參數（ADR 0022）。資源以 `Schema` 宣告可以篩選、排序、搜尋的欄位（白名單），SQL 片段中 `{t}` 是資料表別名、`{r}` 是關聯資源的別名；`Parse` 解析查詢參數，`Select`／`Count` 組出 SQL 與參數。跨關聯的條件各自是一個 `EXISTS`（`Relation.Embedded` 例外，見下文與 ADR 0034）。`Private` 欄位（密碼等）不可篩選或排序。`Relation.Embedded` 是目前資料列中當作關聯資源的幾組欄位（稽核紀錄的物件與關聯物件），條件直接比較這些欄位，可以使用索引；只有一組且沒有 `Where` 時欄位可以有 `Column`，與外鍵一樣可以排序（稽核紀錄的操作者，ADR 0035）。列表先算好總數（`Query.SetCount`），不超過 `Schema.FilterFirst` 時先在 materialized CTE 中篩選再排序，避免 planner 高估筆數時依排序的索引掃描整個資料表（ADR 0034）。設定錯誤由 `Schema.Check` 在 `resource.Register` 時檢查。互相關聯的 `Schema` 先以 `new(query.Schema)` 宣告、在 `init` 中填入內容，避免初始化循環。程式中要加條件時用 `Schema.Eq`、`query.And`／`Or`／`Not`／`SQL`。
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。`Open` 讓 timestamptz 一律讀成 UTC（pgx 預設是 `time.Local`），session 的 `timezone` 也預設為 UTC（時間轉成文字的篩選與輸出一致），API 輸出的時間因此以 `Z` 結尾，同 AWX（#75，`internal/api/tztest` 以非 UTC 的 `time.Local` 確認）；連線池要經過 `Open` 建立。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
@@ -178,7 +182,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`secret/`、`core/identity/`、`core/rbac/`、`core/credential/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`secret/`、`core/identity/`、`core/rbac/`、`core/credential/`、`core/inventory/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

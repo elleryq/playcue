@@ -36,12 +36,12 @@ const recordActivity = `-- name: RecordActivity :execrows
 INSERT INTO activity_stream (
     operation, node, actor_id, actor_username, actor_first_name, actor_last_name,
     object_type, object_id, object_name, related_type, related_id, related_name,
-    role_id, role_name, organization_ids, subject_user_id, changes
+    role_id, role_name, organization_ids, subject_user_id, inventory_id, changes
 )
 SELECT $1, $2, u.id, u.username, u.first_name, u.last_name,
     $3, $4, $5, $6, $7, $8,
-    $9, $10, $11::bigint[], $12, $13
-FROM (SELECT $14::bigint AS id) a LEFT JOIN users u ON u.id = a.id
+    $9, $10, $11::bigint[], $12, $13, $14
+FROM (SELECT $15::bigint AS id) a LEFT JOIN users u ON u.id = a.id
 WHERE a.id IS NULL OR u.id IS NOT NULL
 `
 
@@ -58,6 +58,7 @@ type RecordActivityParams struct {
 	RoleName        *string
 	OrganizationIds []int64
 	SubjectUserID   *int64
+	InventoryID     *int64
 	Changes         json.RawMessage
 	ActorID         *int64
 }
@@ -78,6 +79,7 @@ func (q *Queries) RecordActivity(ctx context.Context, arg RecordActivityParams) 
 		arg.RoleName,
 		arg.OrganizationIds,
 		arg.SubjectUserID,
+		arg.InventoryID,
 		arg.Changes,
 		arg.ActorID,
 	)

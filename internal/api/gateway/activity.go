@@ -23,6 +23,9 @@ var activitySlugs = [][2]string{
 	{audit.TypeRoleDefinition, "shared.roledefinition"},
 	{audit.TypeSession, "shared.session"},
 	{audit.TypeCredential, "awx.credential"},
+	{audit.TypeInventory, "awx.inventory"},
+	{audit.TypeHost, "awx.host"},
+	{audit.TypeGroup, "awx.group"},
 }
 
 // activitySlug 回傳物件類型的 slug；不認得的類型（較新的版本寫入）原樣回傳。

@@ -11,6 +11,7 @@ const (
 	TypeOrganization = "organization"
 	TypeTeam         = "team"
 	TypeCredential   = "credential"
+	TypeInventory    = "inventory"
 )
 
 // PlatformAuditor 是內建的全域角色，擁有所有物件的 view permission。
@@ -33,6 +34,13 @@ const (
 	ChangeCredential   = "change_credential" //nolint:gosec // permission 的名稱
 	DeleteCredential   = "delete_credential" //nolint:gosec // permission 的名稱
 	UseCredential      = "use_credential"    //nolint:gosec // permission 的名稱
+	AddInventory       = "add_inventory"
+	ViewInventory      = "view_inventory"
+	ChangeInventory    = "change_inventory"
+	DeleteInventory    = "delete_inventory"
+	UseInventory       = "use_inventory"
+	AdhocInventory     = "adhoc_inventory"
+	UpdateInventory    = "update_inventory"
 )
 
 // resourceType 是一種 RBAC 物件。父資源上的角色涵蓋子資源（ADR 0025）。
@@ -66,10 +74,15 @@ var types = map[string]*resourceType{
 		name: TypeCredential, service: "awx", table: "credentials", parent: TypeOrganization, parentColumn: "organization_id",
 		actions: []string{"view", "change", "delete", "use"},
 	},
+	// host 與 group 的權限來自 inventory（ADR 0045）。
+	TypeInventory: {
+		name: TypeInventory, service: "awx", table: "inventories", parent: TypeOrganization, parentColumn: "organization_id",
+		actions: []string{"view", "change", "delete", "use", "adhoc", "update"},
+	},
 }
 
 // typeOrder 是列出資源類型的順序。
-var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential}
+var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential, TypeInventory}
 
 // ContentTypes 回傳所有的資源類型。
 func ContentTypes() []string { return slices.Clone(typeOrder) }
@@ -237,6 +250,18 @@ func ManagedRoles() []ManagedRole {
 		{
 			OrganizationCredentialAdmin, "Has all permissions to credentials within an organization",
 			TypeOrganization, sorted(append(Permissions(TypeCredential), ViewOrganization)),
+		},
+		{
+			InventoryAdmin, "Has all permissions to a single inventory",
+			TypeInventory, sorted(AllowedPermissions(TypeInventory)[TypeInventory]),
+		},
+		{InventoryUse, "Has use permissions to a single inventory", TypeInventory, sorted([]string{ViewInventory, UseInventory})},
+		{InventoryAdhoc, "Has adhoc permissions to a single inventory", TypeInventory, sorted([]string{ViewInventory, AdhocInventory})},
+		{InventoryUpdate, "Has update permissions to a single inventory", TypeInventory, sorted([]string{ViewInventory, UpdateInventory})},
+		{InventoryRead, "Has view permissions to a single inventory", TypeInventory, []string{ViewInventory}},
+		{
+			OrganizationInventoryAdmin, "Has all permissions to inventories within an organization",
+			TypeOrganization, sorted(append(Permissions(TypeInventory), ViewOrganization)),
 		},
 	}
 }
