@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/plumbing/transport"
@@ -71,7 +72,12 @@ func checkAddress(address string) error {
 
 // checkProxiedHost 檢查交給 proxy 的主機。127.1、2130706433、0x7f000001 等寫法不是標準的 IP，但 proxy 可能接受，
 // 所以最後一段是數字、又不是標準 IP 的一律拒絕。主機名稱由 proxy 解析，結果要由 proxy 限制。
+//
+// net/http 送出前會把全形數字等字元轉成 ASCII，與這裡檢查的不同，所以只接受 ASCII；國際化網域要寫成 punycode。
 func checkProxiedHost(host string) error {
+	if strings.ContainsFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) {
+		return errors.New("internationalized host names must be written in punycode when a proxy is used")
+	}
 	host = strings.ToLower(strings.TrimRight(host, "."))
 	if _, err := netip.ParseAddr(host); err == nil {
 		return checkAddress(net.JoinHostPort(host, "0"))

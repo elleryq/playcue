@@ -674,8 +674,9 @@ func TestProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", srv.URL)
 	for _, host := range []string{
 		"169.254.169.254", "169.254.169.254.", "2852039166", "0xA9FEA9FE", "127.1", "0177.0.0.1", "[::ffff:169.254.169.254]", "localhost.", "a.localhost",
+		"１６９.254.169.254", "169。254。169。254", "ｌｏｃａｌｈｏｓｔ.", "2852039166%EF%BC%90",
 	} {
-		if _, err := (&Fetcher{}).Resolve(t.Context(), Source{URL: "http://" + host + "/p.git"}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		if _, err := (&Fetcher{}).Resolve(t.Context(), Source{URL: "http://" + host + "/p.git"}); err == nil || !strings.Contains(err.Error(), "not allowed") && !strings.Contains(err.Error(), "punycode") {
 			t.Errorf("%s: %v", host, err)
 		}
 	}
