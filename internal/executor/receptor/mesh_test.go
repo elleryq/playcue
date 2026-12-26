@@ -1,6 +1,7 @@
 package receptor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -17,16 +18,16 @@ import (
 // 對實際的 receptor mesh 的整合測試，環境見 deploy/compose/README.md：
 //
 //	PLAYCUE_TEST_RECEPTOR_PEER   要連線的 peer，例如 localhost:27199
-//	PLAYCUE_TEST_RECEPTOR_CERTS  gen-certs.sh 產生的目錄（ca.crt、playcue.crt／.key、work_private.pem）
+//	PLAYCUE_TEST_RECEPTOR_CERTS  gen-certs.sh 產生的目錄（ca.crt、playcue-test.crt／.key、work_private.pem）
 //	PLAYCUE_TEST_EE_IMAGE        執行節點以 podman 執行的 EE，預設 quay.io/ansible/awx-ee:latest
 //
 // awx-ee 的版本 tag 停在 24.6.1，之後只持續發布 latest，因此預設不固定版本；
 // 需要固定時，以 PLAYCUE_TEST_EE_IMAGE 指定 digest。
 //
-// 本測試以 node ID playcue 加入 mesh，把工作送到執行節點 exec 的
+// 本測試以 node ID playcue-test（可以用 PLAYCUE_TEST_RECEPTOR_NODE_ID 指定，不能與執行中的節點相同）加入 mesh，把工作送到執行節點 exec 的
 // ansible-runner work type。未設定 PLAYCUE_TEST_RECEPTOR_PEER 時略過。
 const (
-	meshNodeID   = "playcue"
+	meshNodeID   = "playcue-test"
 	meshTarget   = "exec"
 	meshWorkType = "ansible-runner"
 	defaultEE    = "quay.io/ansible/awx-ee:latest"
@@ -66,12 +67,13 @@ func meshConfig(t *testing.T) Config {
 	if certs == "" {
 		t.Fatal("PLAYCUE_TEST_RECEPTOR_CERTS is required with PLAYCUE_TEST_RECEPTOR_PEER")
 	}
+	node := cmp.Or(os.Getenv("PLAYCUE_TEST_RECEPTOR_NODE_ID"), meshNodeID)
 	return Config{
-		NodeID:     meshNodeID,
+		NodeID:     node,
 		Peers:      []string{peer},
 		CACert:     filepath.Join(certs, "ca.crt"),
-		Cert:       filepath.Join(certs, meshNodeID+".crt"),
-		Key:        filepath.Join(certs, meshNodeID+".key"),
+		Cert:       filepath.Join(certs, node+".crt"),
+		Key:        filepath.Join(certs, node+".key"),
 		SigningKey: filepath.Join(certs, "work_private.pem"),
 		DataDir:    t.TempDir(),
 	}
@@ -121,6 +123,7 @@ func TestMesh(t *testing.T) {
 	t.Run("successful", func(t *testing.T) { testMeshSuccessful(t, e) })
 	t.Run("failed playbook", func(t *testing.T) { testMeshFailed(t, e) })
 	t.Run("cancel", func(t *testing.T) { testMeshCancel(t, e) })
+	t.Run("abandoned", func(t *testing.T) { testMeshAbandoned(t, n, e) })
 	t.Run("remote unit gone", func(t *testing.T) { testMeshRemoteGone(t, cfg, n, e) })
 }
 
@@ -129,7 +132,7 @@ func submitMesh(t *testing.T, e *Executor, job runner.Job) *work {
 	// 第一次執行時，執行節點要先下載 EE 映像檔，但那發生在 Submit 之後。
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	w, err := e.Submit(ctx, job)
+	w, err := e.Submit(ctx, executor.NewID(1), job)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +254,36 @@ func testMeshCancel(t *testing.T, e *Executor) {
 	}
 }
 
+// 只知道執行節點與 unit ID 的行程可以停止並釋放執行中的 unit；已經不存在時也是成功。
+func testMeshAbandoned(t *testing.T, n *Node, e *Executor) {
+	w := submitMesh(t, e, eeJob("mesh-abandoned", "slow.yml"))
+	started := false
+	_, err := processMesh(t, w, runner.Handler{Event: func(ev runner.Event) error {
+		if !started && strings.Contains(ev.Stdout, "started") {
+			started = true
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			begin := time.Now()
+			err := n.ReleaseAbandoned(ctx, meshTarget, w.id)
+			t.Logf("released a running unit in %s", time.Since(begin))
+			return err
+		}
+		return nil
+	}})
+	if !started {
+		t.Fatalf("playbook did not start: %v", err)
+	}
+	t.Logf("result after release: %v", err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := n.ReleaseAbandoned(ctx, meshTarget, w.id); err != nil {
+		t.Errorf("release again: %v", err)
+	}
+	if err := n.ReleaseAbandoned(ctx, "nosuchnode", w.id); err == nil {
+		t.Error("release on an unknown node succeeded")
+	}
+}
+
 // 執行節點上的 unit 已不存在（例如執行節點重建）時，Release 仍要刪除本機
 // 的 unit 目錄。做法：關閉節點後，把本機的 unit 目錄複製一份（另一個本機
 // unit ID，指向同一個 remote unit），以同一個 data dir 重新建立節點；先
@@ -258,7 +291,7 @@ func testMeshCancel(t *testing.T, e *Executor) {
 func testMeshRemoteGone(t *testing.T, cfg Config, n *Node, e *Executor) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	sw, err := e.Submit(ctx, eeJob("mesh-gone", "hello.yml"))
+	sw, err := e.Submit(ctx, executor.NewID(1), eeJob("mesh-gone", "hello.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}

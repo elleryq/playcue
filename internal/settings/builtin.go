@@ -12,6 +12,7 @@ import (
 const (
 	CategorySystem         = "system"
 	CategoryAuthentication = "authentication"
+	CategoryJobs           = "jobs"
 )
 
 // NewDefaultRegistry 建立包含 Playcue 內建設定的註冊表。
@@ -21,6 +22,7 @@ func NewDefaultRegistry() *Registry {
 	for _, c := range []Category{
 		{Slug: CategorySystem, Name: "System"},
 		{Slug: CategoryAuthentication, Name: "Authentication"},
+		{Slug: CategoryJobs, Name: "Jobs"},
 	} {
 		if err := r.RegisterCategory(c); err != nil {
 			panic(err)
@@ -49,6 +51,18 @@ func NewDefaultRegistry() *Registry {
 			NoFallback: true,
 			Label:      "Activity Stream Retention Days",
 			Help:       "Number of days to keep activity stream entries. Older entries are deleted. 0 keeps them forever.",
+		},
+		// 排程（ADR 0047）。
+		Definition{
+			Key:      MaxConcurrentJobs,
+			Category: CategoryJobs,
+			Type:     Int,
+			Default:  int64(10),
+			Min:      new(int64(1)),
+			Max:      new(int64(1000)),
+			Label:    "Maximum Concurrent Jobs",
+			Help: "Maximum number of jobs, project updates and ad hoc commands that run at the same time on all execution nodes. " +
+				"Others wait in the pending state.",
 		},
 		// project 快照（ADR 0046）。
 		Definition{
@@ -163,6 +177,9 @@ func checkTrustedOrigins(v any) error {
 
 // ActivityRetentionDays 是稽核紀錄的保留天數；0 表示永久保留。
 const ActivityRetentionDays = "ACTIVITY_STREAM_RETENTION_DAYS"
+
+// MaxConcurrentJobs 是所有執行節點合計同時執行的工作數上限。
+const MaxConcurrentJobs = "MAX_CONCURRENT_JOBS"
 
 // ProjectSnapshotRetention 是每個 project 保留的快照數量。
 const ProjectSnapshotRetention = "PROJECT_SNAPSHOT_RETENTION"

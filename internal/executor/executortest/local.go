@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,11 +39,11 @@ var _ executor.Executor = (*Local)(nil)
 
 // Submit 啟動 worker，並以 runner.Transmit 送出 job；回傳時 job 已完整送出。
 // 送出失敗時會停止 worker、清除暫存檔並回傳錯誤。
-func (l *Local) Submit(ctx context.Context, job runner.Job) (executor.Work, error) {
+func (l *Local) Submit(ctx context.Context, id string, job runner.Job) (executor.Work, error) {
 	if len(l.Command) == 0 {
 		return nil, errors.New("executortest: command is required")
 	}
-	w := &work{grace: l.CancelGracePeriod, done: make(chan struct{})}
+	w := &work{id: id, grace: l.CancelGracePeriod, done: make(chan struct{})}
 	if w.grace <= 0 {
 		w.grace = DefaultCancelGracePeriod
 	}
@@ -99,6 +98,7 @@ func (l *Local) Submit(ctx context.Context, job runner.Job) (executor.Work, erro
 }
 
 type work struct {
+	id      string
 	out     string // worker 的 stdout
 	errFile string // worker 的 stderr
 	cmd     *exec.Cmd
@@ -112,7 +112,7 @@ type work struct {
 	timer    *time.Timer // Cancel 的寬限期
 }
 
-func (w *work) ID() string { return "local-" + strings.TrimSuffix(filepath.Base(w.out), ".out") }
+func (w *work) ID() string { return w.id }
 
 func (w *work) wait() {
 	err := w.cmd.Wait()

@@ -60,3 +60,5 @@
 | [0044](0044-credentials.md) | credential：內建類型定義在程式中，整個 inputs 視為機密，擁有者以角色指派表示 | 已採用 |
 | [0045](0045-static-inventory.md) | 靜態 inventory：host 與 group 的權限來自 inventory，變數依 PyYAML 的規則解析，寫入時鎖住 inventory | 已採用 |
 | [0046](0046-git-checkout-snapshot-format.md) | 以 go-git 只取得需要的 commit，快照是 gzip 壓縮的 tar，存成 large object | 已採用 |
+| [0047](0047-unified-jobs-and-scheduling.md) | 工作的共用欄位放在一個資料表，由負責者指派，由 worker 執行 | 已採用 |
+| [0048](0048-abandoned-work-units.md) | 送出之前先登記 unit，由負責者清除失效的 worker 留下的工作 | 已採用 |

@@ -9,16 +9,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/elleryq/playcue/internal/api"
-	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/auth"
-	"github.com/elleryq/playcue/internal/bus"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
@@ -26,9 +21,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
-	"github.com/elleryq/playcue/internal/snapshot"
 	"github.com/elleryq/playcue/internal/store"
-	"github.com/elleryq/playcue/internal/worker"
 )
 
 // 行程角色（見 ADR 0008）。
@@ -46,9 +39,6 @@ const shutdownTimeout = 10 * time.Second
 // （ADR 0032）。
 const readTimeout = time.Minute
 
-// cleanupInterval 是負責者刪除過期的 session、token 與超過保留天數的稽核紀錄的間隔。
-const cleanupInterval = 10 * time.Minute
-
 // ServeCmd 啟動 Playcue 伺服器。
 type ServeCmd struct {
 	Role     string `help:"Process role (${enum})." env:"PLAYCUE_ROLE" enum:"api,worker,all" default:"all"`
@@ -56,12 +46,22 @@ type ServeCmd struct {
 	NodeName string `help:"Node name reported by the API (default: hostname)." env:"PLAYCUE_NODE_NAME" placeholder:"NAME"`
 	// 預設與 AWX 相同帶 Secure；以 HTTP 測試時關閉（ADR 0024）。
 	SessionCookieSecure bool `help:"Set the Secure attribute on the session cookie." env:"PLAYCUE_SESSION_COOKIE_SECURE" default:"true" negatable:""`
+
+	Mesh MeshConfig `embed:""`
 }
 
 // Run 執行 serve 子指令。
-func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
+func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) (err error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// 無法繼續執行時（例如 mesh 節點停止）以原因結束行程。
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+	defer func() {
+		if cause, ok := errors.AsType[*fatalError](context.Cause(ctx)); ok {
+			err = errors.Join(err, cause)
+		}
+	}()
 
 	node, err := c.nodeName()
 	if err != nil {
@@ -93,19 +93,14 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	tokens := auth.NewTokens(pool, st)
 	limiter := auth.NewLimiter(pool, logger)
 	if c.Role == RoleWorker || c.Role == RoleAll {
-		// 結束前先停止並等待，才關閉連線池。
-		workerCtx, cancel := context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		w := &worker.Worker{Conn: pool, Logger: logger, Name: node}
-		wg.Go(func() { w.Run(workerCtx) })
-		leader := &bus.Leader{Pool: pool, Logger: logger}
-		wg.Go(func() {
-			leader.Run(workerCtx, func(ctx context.Context) {
-				lead(ctx, pool, st, sessions, tokens, limiter, logger)
-			})
+		stopWorker, err := c.startWorker(ctx, fail, services{
+			pool: pool, settings: st, sessions: sessions, tokens: tokens, limiter: limiter, logger: logger, node: node,
 		})
-		defer wg.Wait()
-		defer cancel()
+		if err != nil {
+			return err
+		}
+		// 結束前先停止並等待，才關閉連線池。
+		defer stopWorker()
 	}
 	if c.Role == RoleWorker {
 		<-ctx.Done()
@@ -132,27 +127,6 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		Logger:      logger,
 	})
 	return serveHTTP(ctx, ln, handler, logger)
-}
-
-// lead 執行同一時間只需要一個副本做的工作，直到 ctx 取消（ADR 0042）。
-func lead(ctx context.Context, pool *pgxpool.Pool, st *settings.Store, sessions *auth.Sessions, tokens *auth.Tokens,
-	limiter *auth.Limiter, logger *slog.Logger,
-) {
-	reaper := &worker.Reaper{Conn: pool, Logger: logger}
-	cleaner := &audit.Cleaner{Conn: pool, Logger: logger, Retention: func(ctx context.Context) (int64, error) {
-		return st.Int(ctx, settings.ActivityRetentionDays)
-	}}
-	snapshots := &snapshot.Cleaner{Store: snapshot.NewPostgres(pool), Logger: logger, Keep: func(ctx context.Context) (int64, error) {
-		return st.Int(ctx, settings.ProjectSnapshotRetention)
-	}}
-	var wg sync.WaitGroup
-	wg.Go(func() { reaper.Run(ctx) })
-	wg.Go(func() { snapshots.Run(ctx, cleanupInterval) })
-	wg.Go(func() { sessions.RunCleanup(ctx, cleanupInterval, logger) })
-	wg.Go(func() { tokens.RunCleanup(ctx, cleanupInterval, logger) })
-	wg.Go(func() { limiter.RunCleanup(ctx, cleanupInterval, logger) })
-	wg.Go(func() { cleaner.Run(ctx, cleanupInterval) })
-	wg.Wait()
 }
 
 func (c *ServeCmd) nodeName() (string, error) {

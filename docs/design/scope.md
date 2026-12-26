@@ -325,6 +325,7 @@ playcue/
 │   ├── store/              # PostgreSQL 存取、migrations、事件分割表
 │   ├── bus/                # LISTEN／NOTIFY、advisory lock 選負責者
 │   ├── worker/             # worker 行程的登記、心跳與失聯處理
+│   ├── jobcontrol/         # 執行指派給 worker 的工作，清除殘留的工作
 │   ├── audit/              # 稽核紀錄（activity stream）
 │   ├── secret/             # 機密欄位的加密與金鑰
 │   ├── settings/           # 有型別的設定註冊表

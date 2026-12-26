@@ -218,6 +218,35 @@ type Token struct {
 	ModifiedByID  *int64
 }
 
+type UnifiedJob struct {
+	ID              int64
+	Type            string
+	Name            string
+	Description     string
+	LaunchType      string
+	Status          string
+	Failed          bool
+	OrganizationID  *int64
+	Created         time.Time
+	Modified        time.Time
+	CreatedByID     *int64
+	ModifiedByID    *int64
+	Started         *time.Time
+	Finished        *time.Time
+	Elapsed         float64
+	CancelFlag      bool
+	CanceledOn      *time.Time
+	ExecutionNode   string
+	ControllerNode  string
+	WorkerID        *int64
+	WorkUnitID      string
+	JobArgs         string
+	JobCwd          string
+	JobEnv          json.RawMessage
+	JobExplanation  string
+	ResultTraceback string
+}
+
 type User struct {
 	ID              int64
 	Username        string
@@ -234,11 +263,20 @@ type User struct {
 	PasswordVersion int64
 }
 
+type WorkUnit struct {
+	ID            string
+	JobID         int64
+	ExecutionNode string
+	WorkerID      *int64
+	Created       time.Time
+}
+
 type Worker struct {
 	ID            int64
 	Name          string
 	Started       time.Time
 	LastHeartbeat time.Time
+	AcceptsJobs   bool
 }
 
 type WorkerCheck struct {

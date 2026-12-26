@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alecthomas/kong"
 
+	"github.com/elleryq/playcue/internal/scheduler"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/store/storetest"
 )
@@ -268,5 +270,28 @@ func TestMigrateRequiresDatabaseURL(t *testing.T) {
 	err := (&MigrateCmd{}).Run(&Globals{}, slog.New(slog.DiscardHandler))
 	if !errors.Is(err, store.ErrNoDatabaseURL) {
 		t.Errorf("err = %v, want ErrNoDatabaseURL", err)
+	}
+}
+
+func TestMeshConfig(t *testing.T) {
+	cli, _ := mustParse(t, "serve")
+	if cli.Serve.Mesh.enabled() {
+		t.Errorf("mesh enabled by default: %+v", cli.Serve.Mesh)
+	}
+	// 路徑的環境變數以 _FILE 結尾，不可以被當作「從檔案讀取值」。
+	t.Setenv("PLAYCUE_RECEPTOR_KEY_FILE", "/nonexistent/node.key")
+	t.Setenv("PLAYCUE_RECEPTOR_PEERS", "hop1:27199,hop2:27199")
+	t.Setenv("PLAYCUE_EXECUTION_NODES", "exec1=5,exec2")
+	cli, _ = mustParse(t, "serve")
+	m := cli.Serve.Mesh
+	nodes, err := m.nodes()
+	want := []scheduler.Node{{Name: "exec1", Capacity: 5}, {Name: "exec2"}}
+	if err != nil || !m.enabled() || m.Key != "/nonexistent/node.key" || len(m.Peers) != 2 || !slices.Equal(nodes, want) {
+		t.Errorf("mesh = %+v, nodes = %v, %v", m, nodes, err)
+	}
+	for _, bad := range [][]string{nil, {"a", "a=1"}, {"a=x"}} {
+		if _, err := (&MeshConfig{Nodes: bad}).nodes(); err == nil {
+			t.Errorf("nodes(%v) succeeded", bad)
+		}
 	}
 }

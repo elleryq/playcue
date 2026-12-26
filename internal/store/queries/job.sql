@@ -1,0 +1,104 @@
+-- unified job 的狀態轉換與排程（internal/core/job、internal/scheduler、ADR 0047）。
+
+-- name: CreateUnifiedJob :one
+INSERT INTO unified_jobs (type, name, description, launch_type, organization_id, created_by_id, modified_by_id)
+VALUES (@type, @name, @description, @launch_type, @organization_id, sqlc.narg('actor_id'), sqlc.narg('actor_id'))
+RETURNING *;
+
+-- name: GetUnifiedJob :one
+SELECT * FROM unified_jobs WHERE id = @id;
+
+-- name: LockUnifiedJob :one
+SELECT * FROM unified_jobs WHERE id = @id FOR UPDATE;
+
+-- name: QueueUnifiedJob :execrows
+UPDATE unified_jobs SET status = 'pending', modified = now() WHERE id = @id AND status = 'new';
+
+-- name: CancelUnstartedJob :one
+-- 還沒有開始執行的工作直接取消。
+UPDATE unified_jobs SET status = 'canceled', cancel_flag = true, canceled_on = now(), finished = now(), modified = now(),
+    worker_id = NULL, job_explanation = ''
+WHERE id = @id AND status IN ('new', 'pending', 'waiting')
+RETURNING *;
+
+-- name: RequestJobCancel :one
+UPDATE unified_jobs SET cancel_flag = true, canceled_on = now(), modified = now()
+WHERE id = @id AND status = 'running' AND NOT cancel_flag
+RETURNING *;
+
+-- name: LockScheduling :exec
+-- 兩個負責者短暫重疊時，避免同時指派而超過並行上限。
+SELECT pg_advisory_xact_lock(@key);
+
+-- name: ListAssignedJobs :many
+SELECT execution_node, worker_id::bigint AS worker_id FROM unified_jobs WHERE status IN ('waiting', 'running');
+
+-- name: ListSchedulableWorkers :many
+-- FOR KEY SHARE 讓登記在指派完成之前不會被刪除。
+SELECT id, name FROM workers
+WHERE accepts_jobs AND last_heartbeat > now() - make_interval(secs => @max_age_seconds::double precision)
+ORDER BY id FOR KEY SHARE;
+
+-- name: LockPendingJobs :many
+SELECT * FROM unified_jobs WHERE status = 'pending' ORDER BY id LIMIT @max_jobs FOR UPDATE SKIP LOCKED;
+
+-- name: AssignJob :exec
+UPDATE unified_jobs SET status = 'waiting', worker_id = @worker_id::bigint, controller_node = @controller_node,
+    execution_node = @execution_node, job_explanation = '', modified = now()
+WHERE id = @id;
+
+-- name: ExplainPendingJobs :exec
+-- 等待超過 30 秒才說明原因，避免每個工作都多寫入一次（同 AWX）。
+UPDATE unified_jobs SET job_explanation = @explanation, modified = now()
+WHERE status = 'pending' AND created < now() - interval '30 seconds' AND job_explanation <> @explanation;
+
+-- name: SetWorkerAcceptsJobs :exec
+UPDATE workers SET accepts_jobs = @accepts WHERE id = @id;
+
+-- name: ListWorkerJobs :many
+SELECT id, status, cancel_flag, work_unit_id FROM unified_jobs
+WHERE worker_id = @worker_id::bigint AND status IN ('waiting', 'running') ORDER BY id;
+
+-- name: ClaimJob :one
+UPDATE unified_jobs SET status = 'running', started = now(), modified = now(), work_unit_id = @work_unit_id
+WHERE id = @id AND status = 'waiting' AND worker_id = @worker_id::bigint
+RETURNING *;
+
+-- name: CreateWorkUnit :exec
+INSERT INTO work_units (id, job_id, execution_node, worker_id) VALUES (@id, @job_id, @execution_node, @worker_id::bigint);
+
+-- name: SetJobRuntime :execrows
+UPDATE unified_jobs SET job_args = @job_args, job_cwd = @job_cwd, job_env = @job_env, modified = now()
+WHERE id = @id AND status = 'running' AND worker_id = @worker_id::bigint;
+
+-- name: FinishJob :execrows
+UPDATE unified_jobs SET status = @status, finished = now(), modified = now(), worker_id = NULL,
+    job_explanation = @job_explanation, result_traceback = @result_traceback
+WHERE id = @id AND status = 'running' AND worker_id = @worker_id::bigint;
+
+-- name: ReturnWorkerJobs :execrows
+-- 已指派、還沒開始的工作退回排程。
+UPDATE unified_jobs SET status = 'pending', worker_id = NULL, controller_node = '', execution_node = '', modified = now()
+WHERE status = 'waiting' AND worker_id = @worker_id::bigint;
+
+-- name: ReturnLostJobs :many
+-- 登記已經不在（或就是 lost_id）的 worker 還沒開始的工作退回排程。
+UPDATE unified_jobs j SET status = 'pending', worker_id = NULL, controller_node = '', execution_node = '', modified = now()
+WHERE j.status = 'waiting' AND NOT EXISTS (SELECT FROM workers w WHERE w.id = j.worker_id AND w.id <> @lost_id::bigint)
+RETURNING j.id;
+
+-- name: FailLostJobs :many
+UPDATE unified_jobs j SET status = 'failed', finished = now(), modified = now(), worker_id = NULL, job_explanation = @explanation
+WHERE j.status = 'running' AND NOT EXISTS (SELECT FROM workers w WHERE w.id = j.worker_id AND w.id <> @lost_id::bigint)
+RETURNING j.id;
+
+-- name: DeleteWorkUnit :exec
+DELETE FROM work_units WHERE id = @id;
+
+-- name: AbandonWorkUnit :exec
+UPDATE work_units SET worker_id = NULL WHERE id = @id;
+
+-- name: ListAbandonedWorkUnits :many
+SELECT id, job_id, execution_node FROM work_units u
+WHERE NOT EXISTS (SELECT FROM workers w WHERE w.id = u.worker_id)
+ORDER BY execution_node, created;

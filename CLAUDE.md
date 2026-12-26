@@ -42,7 +42,7 @@ make image                     # 以 deploy/container/Containerfile 建置映像
   make test-db-down
   ```
 
-- `internal/runner` 與 `internal/executor/executortest` 中與實際 `ansible-runner worker` 的相容測試（`TestCompat*`）讀取 `PLAYCUE_TEST_RUNNER_WORKER`（worker 的指令），未設定時略過：
+- `internal/runner`、`internal/executor/executortest` 與 `internal/jobcontrol`（另外需要測試資料庫）中與實際 `ansible-runner worker` 的相容測試（`TestCompat*`）讀取 `PLAYCUE_TEST_RUNNER_WORKER`（worker 的指令），未設定時略過：
 
   ```sh
   PLAYCUE_TEST_RUNNER_WORKER="ansible-runner worker" go test -run Compat ./internal/runner/ ./internal/executor/...
@@ -57,11 +57,11 @@ make image                     # 以 deploy/container/Containerfile 建置映像
     go test -count=1 -run TestMesh -v ./internal/executor/receptor/
   ```
 
-  升級 receptor 時要跑這個測試。
+  升級 receptor 時要跑這個測試。測試的 node ID 是 `playcue-test`，憑證由 `gen-certs.sh` 產生；可以用 `PLAYCUE_TEST_RECEPTOR_NODE_ID` 改用其他憑證，不能與執行中的節點相同。
 
 - `test/compat/collections/`：以 `ansible.platform` 與 `awx.awx` collection（GPL-3.0，只在測試時安裝到 `.cache/collections`，版本固定在 `requirements.yml`）對實際的 playcue 做相容測試，Basic 與 token 各跑一次（`awx.awx` 以 Basic 換 token 後都用 token，controller API 的 Basic 另外以 `uri` 檢查）。修改之後以相同的參數再執行一次確認沒有變更，權限不足的檢查要讓只有被測的那一項會擋（例如 read token 用 superuser 的）。`run.sh` 讀取 `PLAYCUE_COMPAT_URL`／`_USERNAME`／`_PASSWORD`（已啟動的 playcue 與 superuser），本機的執行方式見該目錄的 README。修改身分、RBAC、token 端點的行為時要跑這個測試。
 
-CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat`、`collection-compat` 並行，通過後跑 `build`；預設分支與 git tag 另外跑 `build-image`，在 tag 為 `k8s` 的 runner（沒有 privileged）以 kaniko 建置映像檔並推到 GitLab Container Registry（tag 是 git tag 或 commit 的短 SHA，不推 `latest`）。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。`collection-compat` 建置並啟動 playcue（PostgreSQL service）後執行 `test/compat/collections/run.sh`，playcue 的 log 保留為 artifact。測試用的 PostgreSQL 關閉同步寫入（`.postgres`）。`runner-compat` 只列出有 `TestCompat*` 的套件，在其他套件新增時要加進去。所有 runner 共用同一個 cache（S3 相容的儲存，設定在 runner，不在本 repo，#80），`lint`、`test`、`collection-compat` 保留 `GOCACHE`，`test` 以 `-count=1` 避免使用上一次的測試結果。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
+CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`runner-compat`、`collection-compat` 並行，通過後跑 `build`；預設分支與 git tag 另外跑 `build-image`，在 tag 為 `k8s` 的 runner（沒有 privileged）以 kaniko 建置映像檔並推到 GitLab Container Registry（tag 是 git tag 或 commit 的短 SHA，不推 `latest`）。`runner-compat` 以 pip 安裝與 awx-ee 相同版本的 ansible-runner 與 ansible-core（版本寫在 job 的變數中）。`collection-compat` 建置並啟動 playcue（PostgreSQL service）後執行 `test/compat/collections/run.sh`，playcue 的 log 保留為 artifact。測試用的 PostgreSQL 關閉同步寫入（`.postgres`）。`runner-compat` 有 PostgreSQL service，只列出有 `TestCompat*` 的套件，在其他套件新增時要加進去。所有 runner 共用同一個 cache（S3 相容的儲存，設定在 runner，不在本 repo，#80），`lint`、`test`、`collection-compat` 保留 `GOCACHE`，`test` 以 `-count=1` 避免使用上一次的測試結果。module cache 放在專案內的 `.cache/`，以 `.` 開頭的目錄不在 `./...` 內，不要用 `gofmt -l .` 這類會掃整個目錄的指令。
 
 ## 程式結構
 
@@ -73,7 +73,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
   - `--encryption-keys`（`PLAYCUE_ENCRYPTION_KEYS`）是加密機密欄位的金鑰（ADR 0043），`serve` 沒有金鑰或少了資料庫登記的金鑰時拒絕啟動。`secret reencrypt` 是更換金鑰的步驟，新增存放密文的資料表時要加入 `cmd/playcue/secret.go` 的 `reencrypt`。
-  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `lead`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數與超過保留天數的稽核紀錄，ADR 0042）。同一時間只需要一個副本做的工作加在 `lead` 中。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
+  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `runLeader`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數與超過保留天數的稽核紀錄，ADR 0042）。同一時間只需要一個副本做的工作加在 `runLeader` 中（`worker.go`）。`--receptor-*` 與 `--execution-nodes` 有設定時，worker 加入 mesh、排程並執行工作（ADR 0047）；mesh 節點自行停止時行程以錯誤結束。值是路徑的環境變數以 `_FILE` 結尾，與上面的 `<ENV>_FILE` 無關。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
@@ -154,6 +154,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `project/`：目前只有取得原始碼（ADR 0046）。`Fetcher.Resolve` 查詢遠端目前的 commit，`Checkout` 把內容（含 submodule，不含 `.git`）寫到目錄。每次操作以執行檔本身啟動子行程（`HelperCommand`，由 `cmd/playcue/main.go` 處理），限制記憶體與下載大小並與金鑰隔開；`worker` 的方法只在子行程中執行，使用 `Fetcher` 的測試要在 `TestMain` 中呼叫 `project.Helper`。呼叫端要給有期限的 ctx。只有這個套件可以 import go-git（depguard），它的傳輸設定是全域的。不連線到本機與 link-local 的位址（`AllowLocal` 只用於測試）。不支援 `file://` 與本機路徑。錯誤訊息不可包含網址中的密碼；`Auth` 不可記錄。測試以本機的 `git` 指令建立 repo 與 HTTP、SSH 伺服器，沒有 `git` 時略過。
   - `credential/`：credential type 與 credential（ADR 0044）。內建類型的輸入欄位在 `builtins`（資料表只有識別與名稱，`TestBuiltinTypes` 核對）。機密欄位在 `inputs` 中以密文存放，空字串與 `ASK` 例外；API 以 `Credential.Display` 輸出，執行時以 `Service.Resolve` 取得明文（`Values`，必填欄位在這時才檢查）、以 `Inject` 組成 ansible 的參數、檔案與密碼提示。這些值都不可記錄。修改要在交易中先 `Lock` 再 `Update`（鎖的順序：金鑰登記 → 組織 → credential）。刪除組織時以 `identity.OnDeleteOrganization` 一併刪除並記錄；之後屬於組織的資源也用這個方式。
     - 角色的對象有限制（`rbac.CheckUserAssignee`／`CheckTeamAssignee`：要在 credential 的組織中），新增指派角色的路徑時也要呼叫。
+  - `job/`：各類型的工作共用的欄位與狀態轉換（ADR 0047），狀態一律經過這個套件寫入。建立時在同一個交易中依序呼叫 `Create`、寫入類型的資料、`Start`。
   - `inventory/`：靜態 inventory、host、group（ADR 0045）。host 與 group 的寫入在 `Service.Edit` 回傳的 `Edit` 上，它已鎖住 inventory，名稱、循環與 `max_hosts` 的檢查都依賴這個鎖。`ParseVariables` 依 PyYAML（YAML 1.1）的規則解析變數；變數不是機密，會出現在稽核紀錄中。`Service.Data` 產生給 ansible 的 inventory（inventory script 的格式，不是靜態檔案的格式，要以可執行的 script 提供）。
     - 稽核紀錄以 `Entry.Inventory` 記下所屬的 inventory，看得到 inventory 就看得到它的 host 與 group 的紀錄。
     - `parentSchema`（可以從 inventory 再走到組織）只給 host 與 group 使用，其他資源指向 inventory 的關聯只能有摘要的欄位。
@@ -163,15 +164,17 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。
 - `internal/bus/`：`LISTEN`／`NOTIFY` 與負責者選舉（ADR 0042），都使用連線池之外的專用連線（`store.Connect`）。
   - `Publish(ctx, tx, channel, payload)` 在交易中呼叫，commit 之後才送出。payload 只放識別資料（最多 7999 位元組），內容從資料庫讀取；大量寫入時一批只通知一次。
-  - 訂閱要在 `Bus.Run` 之前以 `Subscribe` 宣告。`Subscription.Next` 收到 `Resync` 時表示可能遺漏訊息，要從資料庫重新讀取；另外以定期檢查作為後備。目前還沒有訂閱者，`serve` 尚未啟動 `Bus`。
+  - 訂閱要在 `Bus.Run` 之前以 `Subscribe` 宣告。`Subscription.Next` 收到 `Resync` 時表示可能遺漏訊息，要從資料庫重新讀取；另外以定期檢查作為後備。`Bus` 只在 worker 有設定 mesh 時啟動，新增 `api` 角色的訂閱者時要另外啟動。
   - `Leader.Run` 成為負責者時執行傳入的函式，失去身分時取消它的 ctx。可能短暫有兩個負責者，寫入要以資料列的鎖與狀態條件保護。
-- `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（之後的 job 控制），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
+- `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（`jobcontrol.Controller.Session`），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
+- `internal/scheduler/`：排程（ADR 0047），由負責者執行，在一個交易中把 `pending` 的工作指派到執行節點與 worker。某個工作可以使用哪些節點由 `Scheduler.Nodes` 決定（之後的 instance group）。
+- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。
 - `internal/secret/`：機密欄位的加密（ADR 0043）。`Keyring.Encrypt`／`Decrypt` 以 `Ref`（物件類型、id、欄位）綁定密文，所以要先有物件的 id 才能加密，並在寫入密文的交易中呼叫 `Encrypt`（在鎖住存放密文的資料列之前；金鑰已沒有登記時失敗），複製物件時要解密後重新加密。API 輸出機密欄位一律是 `secret.Placeholder`（`$encrypted$`），寫入這個值表示不變。明文與金鑰不可記錄，也不可放進錯誤訊息。
 - `internal/snapshot/`：project 快照（ADR 0007、0046）。`Store` 是共用的儲存（`Postgres`：gzip 壓縮的 tar 存成 large object，刪除資料列時由 trigger 一併刪除），`Cache` 是每個副本在本機磁碟的讀取快取。`Cache.Open` 回傳的 `Dir` 用完要 `Close`，內容只能經由 `Dir.FS()` 讀取：快照中的 symlink 來自使用者的 repo，以 `os.DirFS` 或路徑開啟會讀到控制平面的檔案。舊的快照由負責者刪除（設定 `PROJECT_SNAPSHOT_RETENTION`）。
 - `internal/tempdir/`：以檔案鎖標示使用中的暫存目錄，行程異常結束留下的由之後的 `New` 刪除。需要暫存檔時使用它，不要直接使用 `os.MkdirTemp`。
 - `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。`Object` 設定的內容以 `Definition.Check` 檢查（讀寫都會檢查，要接受之後的版本加入的內容）；只在寫入時的檢查用 `CheckSet`。`NoFallback` 的設定在資料庫的值不合格時 `Get` 回傳錯誤，不改用預設值（給預設值最寬鬆的安全設定）。`Encrypted` 的設定加密後存放，只能是字串；`Get` 回傳明文，`List` 只回傳 `$encrypted$`，`Set` 收到 `$encrypted$` 時不修改。
 - `internal/runner/`：ansible-runner 串流協定（ADR 0006）。`Transmit(w, Job{Kwargs, PrivateDataDir fs.FS})` 對應 `ansible-runner transmit`；`Process(r, Handler)` 解析 worker 的輸出（status、event、artifacts、eof），結束碼取自 artifacts 的 `rc`。worker 回報的失敗是 `Result.Status`，不是 error。starting status 的 `Env` 含有注入的憑證，不可記錄、存檔前要遮蔽；錯誤訊息也不可附上 worker 輸出的原文。`testdata/*.stream` 是上游 worker 實際的輸出，產生方式見 `testdata/README.md`。
-- `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, runner.Job)` 回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
+- `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, id, runner.Job)`（id 以 `NewID` 產生，送出前先登記在 `work_units`，ADR 0048）回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
   - `receptor/`：內嵌 receptor 套件的執行器（ADR 0021）。`Start(ctx, Config)` 建立 mesh 節點（同一個行程同時只能有一個；ctx 是 worker 的生命週期），`Node.Executor(Target)` 回傳送到某個執行節點的執行器。
     - 送出一律使用 work TLS 與簽章，不提供關閉的設定。`Submit` 等到執行節點收下工作才回傳（`Target.SubmitTimeout`，預設 5 分鐘），失敗時 release。不設定 unit 的 ttl（receptor v1.6.11 有 ttl 時與 Release 有 data race）。
     - `Release` 等本機的 unit 目錄（含 stdin）刪除；執行節點拒絕 release（例如 unit 已不存在）時改用 force release，一定刪除本機目錄。`Node.Close` 等待進行中的 Release；Close 開始後，Submit、Results、Release 等回傳 `ErrClosed`。
@@ -185,7 +188,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`secret/`、`core/identity/`、`core/rbac/`、`core/credential/`、`core/inventory/`、`core/project/`、`snapshot/`、`tempdir/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`secret/`、`core/identity/`、`core/rbac/`、`core/credential/`、`core/inventory/`、`core/project/`、`core/job/`、`scheduler/`、`jobcontrol/`、`snapshot/`、`tempdir/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

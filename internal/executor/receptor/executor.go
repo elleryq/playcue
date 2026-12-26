@@ -62,16 +62,19 @@ func (n *Node) Executor(t Target) (*Executor, error) {
 	return &Executor{n: n, t: t}, nil
 }
 
-// Submit 在本機配置 remote unit、寫入 runner.Transmit 的內容並啟動，等到
+// Submit 在本機配置 id 的 remote unit（執行節點上的 unit ID 也是 id）、寫入 runner.Transmit 的內容並啟動，等到
 // 執行節點收下完整的工作才回傳。
 //
 // 第一次就連上執行節點時，執行節點拒絕工作（例如簽章不符）會直接回傳
 // 錯誤。第一次連不上時，receptor 改在背景重試，之後執行節點的拒絕只會記在
 // log，Submit 要等到 Target.SubmitTimeout 才失敗。Submit 也在 ctx 結束或
 // 節點停止時失敗。失敗時 release unit，刪除本機的 stdin。
-func (e *Executor) Submit(ctx context.Context, job runner.Job) (executor.Work, error) {
+func (e *Executor) Submit(ctx context.Context, id string, job runner.Job) (executor.Work, error) {
 	if err := e.n.stopErr(); err != nil {
 		return nil, err
+	}
+	if !validID(id) {
+		return nil, fmt.Errorf("receptor: invalid unit id %q", id)
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, e.t.SubmitTimeout,
 		fmt.Errorf("%s did not accept the work within %s: %w", e.t.Node, e.t.SubmitTimeout, context.DeadlineExceeded))
@@ -87,7 +90,7 @@ func (e *Executor) Submit(ctx context.Context, job runner.Job) (executor.Work, e
 	// 不設定 ttl，送出的逾時由上面的 ctx 控制：receptor v1.6.11 在有 ttl 時
 	// 以背景 goroutine 監看過期，與之後的 Release 有 data race（remoteUnit
 	// 的 topJC）。
-	unit, err := e.n.w.AllocateRemoteUnit(e.t.Node, e.t.WorkType, "", tlsClientName, "", true, nil)
+	unit, err := e.n.w.AllocateRemoteUnit(e.t.Node, e.t.WorkType, id, tlsClientName, "", true, nil)
 	if err != nil {
 		return nil, fmt.Errorf("receptor: allocate unit: %w", err)
 	}

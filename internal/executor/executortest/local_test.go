@@ -108,7 +108,7 @@ const testTimeout = 30 * time.Second
 
 func submit(t *testing.T, ex executor.Executor, job runner.Job) executor.Work {
 	t.Helper()
-	w, err := ex.Submit(t.Context(), job)
+	w, err := ex.Submit(t.Context(), executor.NewID(1), job)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestLocalReplay(t *testing.T) {
 	if st := waitDone(t, w); st.State != executor.Succeeded {
 		t.Errorf("state = %+v", st)
 	}
-	if !strings.HasPrefix(w.ID(), "local-playcue-work-") {
+	if !strings.HasPrefix(w.ID(), "job1x") {
 		t.Errorf("ID = %q", w.ID())
 	}
 }
@@ -318,7 +318,7 @@ func TestLocalResultsContextCanceled(t *testing.T) {
 // Release 會停止仍在執行的 worker 並刪除輸出；之後的呼叫回傳 ErrReleased。
 func TestLocalRelease(t *testing.T) {
 	l := fakeLocal(t, "ignore-term")
-	w, err := l.Submit(t.Context(), testJob)
+	w, err := l.Submit(t.Context(), executor.NewID(1), testJob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestLocalReleaseKillsGrandchild(t *testing.T) {
 	l := fakeLocal(t, "grandchild")
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	t.Setenv(envFakePidFile, pidFile)
-	w, err := l.Submit(t.Context(), testJob)
+	w, err := l.Submit(t.Context(), executor.NewID(1), testJob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,11 +416,11 @@ func TestLocalConcurrentUse(t *testing.T) {
 }
 
 func TestLocalSubmitErrors(t *testing.T) {
-	if _, err := (&Local{}).Submit(t.Context(), testJob); err == nil {
+	if _, err := (&Local{}).Submit(t.Context(), executor.NewID(1), testJob); err == nil {
 		t.Error("expected error without command")
 	}
 	l := &Local{Command: []string{"/nonexistent/worker"}, Dir: t.TempDir()}
-	if _, err := l.Submit(t.Context(), testJob); err == nil {
+	if _, err := l.Submit(t.Context(), executor.NewID(1), testJob); err == nil {
 		t.Error("expected error for missing command")
 	}
 	if entries, _ := os.ReadDir(l.Dir); len(entries) != 0 {
@@ -433,7 +433,7 @@ func TestLocalSubmitTransmitError(t *testing.T) {
 	l := fakeLocal(t, "ignore-term")
 	bad := runner.Job{Kwargs: map[string]any{"keepalive_seconds": 1}, PrivateDataDir: testJob.PrivateDataDir}
 	start := time.Now()
-	if _, err := l.Submit(t.Context(), bad); err == nil || !strings.Contains(err.Error(), "keepalive_seconds") {
+	if _, err := l.Submit(t.Context(), executor.NewID(1), bad); err == nil || !strings.Contains(err.Error(), "keepalive_seconds") {
 		t.Errorf("err = %v", err)
 	}
 	if d := time.Since(start); d > 10*time.Second {
