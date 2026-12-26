@@ -5,9 +5,14 @@ import (
 	"os"
 
 	"github.com/alecthomas/kong"
+
+	"github.com/elleryq/playcue/internal/core/project"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == project.HelperCommand {
+		os.Exit(project.Helper(os.Stdin, os.Stdout))
+	}
 	var cli CLI
 	ctx, err := parse(&cli, os.Args[1:], kong.Exit(os.Exit))
 	if err != nil {

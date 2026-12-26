@@ -26,6 +26,13 @@ linters:
           deny:
             - pkg: github.com/ansible/receptor
               desc: 只有 internal/executor/receptor 可以 import receptor 的套件（ADR 0021）
+        go-git:
+          files:
+            - $all
+            - "!**/internal/core/project/**"
+          deny:
+            - pkg: github.com/go-git
+              desc: 只有 internal/core/project 可以 import go-git，它的傳輸設定是全域的（ADR 0046）
     gosec:
       excludes:
         - G104 # 與 errcheck 重複
