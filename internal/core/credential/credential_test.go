@@ -159,6 +159,10 @@ func TestResolveDefaultsAndRequired(t *testing.T) {
 	if _, err := e.svc.Resolve(t.Context(), c.ID, nil); err == nil {
 		t.Error("a vault credential without a password was resolved")
 	}
+	c = e.create(NamespaceVault, "ask", Inputs{"vault_password": "ASK"})
+	if _, err := e.svc.Resolve(t.Context(), c.ID, map[string]string{"vault_password": ""}); err == nil {
+		t.Error("a required input was resolved from an empty prompt")
+	}
 	if _, err := e.svc.Resolve(t.Context(), c.ID+100, nil); !errors.Is(err, core.ErrNotFound) {
 		t.Errorf("err = %v, want ErrNotFound", err)
 	}
@@ -169,6 +173,12 @@ func TestUpdateRules(t *testing.T) {
 	v := e.create(NamespaceVault, "v", Inputs{"vault_id": "dev", "vault_password": "p"})
 	if _, err := e.update(v.ID, Changes{Inputs: Inputs{"vault_id": "prod", "vault_password": secret.Placeholder}}); err == nil {
 		t.Error("vault_id was changed")
+	}
+	if _, err := e.update(v.ID, Changes{Inputs: Inputs{"vault_password": secret.Placeholder}}); err == nil {
+		t.Error("vault_id was removed")
+	}
+	if _, err := e.update(v.ID, Changes{Inputs: Inputs{"vault_id": "dev", "vault_password": "p2"}}); err != nil {
+		t.Error(err)
 	}
 	m := e.create(NamespaceMachine, "m", Inputs{"username": "u", "password": "p"})
 	// 改成其他類型時，原本的輸入要符合新的類型，且仍能解密。
@@ -189,6 +199,34 @@ func TestUpdateRules(t *testing.T) {
 	_, err = e.update(m.ID, Changes{Organization: new(new(int64(9999)))})
 	if _, ok := errors.AsType[*core.ValidationError](err); !ok {
 		t.Errorf("unknown organization: %v", err)
+	}
+}
+
+// 金鑰遺失之後，可以用新的值取代無法解密的值，不能保留它。
+func TestReplaceUnreadableSecret(t *testing.T) {
+	e := newEnv(t)
+	c := e.create(NamespaceMachine, "m", Inputs{"username": "u", "password": "lost"})
+	e.svc = New(e.pool, keyring(t, 2))
+	if err := secret.RegisterKeys(t.Context(), e.pool, keyring(t, 2, 1)); err != nil {
+		t.Fatal(err)
+	}
+	for name, ch := range map[string]Changes{
+		"keep":        {Inputs: Inputs{"password": secret.Placeholder}},
+		"change type": {TypeID: new(e.types[NamespaceSCM].ID)},
+	} {
+		_, err := e.update(c.ID, ch)
+		if ie, ok := errors.AsType[*InputError](err); !ok || ie.Fields["password"] == nil {
+			t.Errorf("%s: err = %v, want an input error", name, err)
+		}
+	}
+	if _, err := e.update(c.ID, Changes{Name: new("renamed")}); err != nil {
+		t.Error(err)
+	}
+	if _, err := e.update(c.ID, Changes{Inputs: Inputs{"username": "u", "password": "fresh"}}); err != nil {
+		t.Fatal(err)
+	}
+	if in := e.resolve(c.ID, nil); in["password"] != "fresh" {
+		t.Error("the new password was not stored")
 	}
 }
 

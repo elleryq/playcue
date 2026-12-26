@@ -73,7 +73,7 @@ func (s *Service) Resolve(ctx context.Context, id int64, prompts map[string]stri
 	for _, f := range d.Fields {
 		if f.asks(in[f.ID]) {
 			v, ok := prompts[f.ID]
-			if !ok {
+			if !ok || v == "" && slices.Contains(d.Required, f.ID) {
 				missing = append(missing, f.ID)
 			}
 			in[f.ID] = v
@@ -166,15 +166,20 @@ func injectMachine(i *Injection, v *Values) {
 		i.Passwords[`BECOME password.*:\s*?$`] = p
 	}
 	if key := v.Get("ssh_key_data"); key != "" {
-		i.Files[SSHKeyFile] = []byte(strings.TrimRight(key, "\r\n") + "\n") // ssh-add 要求 OpenSSH 格式以換行結尾
+		i.Files[SSHKeyFile] = unixLines(key)
 		if p := v.Get("ssh_key_unlock"); p != "" {
 			i.Passwords[`Enter passphrase for .*:\s*?$`] = p
 			i.Passwords[`Bad passphrase, try again for .*:\s*?$`] = "" // 密碼錯誤時放棄，不要一直等待
 		}
 		if cert := v.Get("ssh_public_key_data"); cert != "" {
-			i.SSHCertificate = []byte(strings.TrimRight(cert, "\r\n") + "\n")
+			i.SSHCertificate = unixLines(cert)
 		}
 	}
+}
+
+// unixLines 把換行統一為 \n 並以一個換行結尾；OpenSSH 不能載入 CRLF 或沒有以換行結尾的私鑰。
+func unixLines(s string) []byte {
+	return []byte(strings.TrimRight(strings.ReplaceAll(s, "\r\n", "\n"), "\r\n") + "\n")
 }
 
 func injectVault(i *Injection, v *Values) {

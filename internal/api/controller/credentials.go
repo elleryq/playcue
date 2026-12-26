@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -195,12 +196,7 @@ func (s *Server) credentials() *resource.Resource[cred] {
 		// 任何人都可以建立自己的 credential，所以 OPTIONS 一律列出 POST。
 		Create: s.createCredential,
 		Update: s.updateCredential,
-		Delete: func(ctx context.Context, c cred) error {
-			if err := s.require(ctx, rbac.DeleteCredential, rbac.TypeCredential, c.ID); err != nil {
-				return err
-			}
-			return s.Credentials.Delete(ctx, actorID(ctx), c.ID)
-		},
+		Delete: s.deleteCredential,
 		CanUpdate: func(ctx context.Context, c cred) (bool, error) {
 			return s.RBAC.Has(ctx, currentUser(ctx), rbac.ChangeCredential, &rbac.Object{Type: rbac.TypeCredential, ID: c.ID})
 		},
@@ -436,16 +432,19 @@ func (s *Server) createCredential(ctx context.Context, p *resource.Payload) (cre
 	var created credential.Credential
 	err = s.ops.Write(ctx, rb,
 		func(ctx context.Context, tx pgx.Tx) error {
+			if err := s.Credentials.Hold(ctx, tx); err != nil {
+				return err
+			}
 			users := s.Users.WithTx(tx)
 			switch {
 			case o.team != nil:
 				// credential 屬於團隊的組織。先讀取組織，才能依組織、團隊的順序鎖住。
 				t, err := users.GetTeam(ctx, *o.team)
-				if err != nil {
-					return err
+				if err == nil {
+					t, err = users.LockTeam(ctx, *o.team, &t.OrganizationID)
 				}
-				if t, err = users.LockTeam(ctx, *o.team, &t.OrganizationID); err != nil {
-					return err
+				if err != nil {
+					return ownerGone(err, "team", *o.team)
 				}
 				c.OrganizationID = &t.OrganizationID
 			case o.org != nil:
@@ -453,7 +452,7 @@ func (s *Server) createCredential(ctx context.Context, p *resource.Payload) (cre
 			case *o.user != currentUser(ctx).ID:
 				// 依 id 的順序鎖住對象與 actor。
 				_, err := users.LockUser(ctx, *o.user, currentUser(ctx).ID)
-				return err
+				return ownerGone(err, "user", *o.user)
 			}
 			return nil
 		},
@@ -477,6 +476,38 @@ func (s *Server) createCredential(ctx context.Context, p *resource.Payload) (cre
 		return cred{}, credentialError(err)
 	}
 	return reload(ctx, s.credentials(), created.ID)
+}
+
+// ownerGone 把擁有者在檢查之後被刪除的錯誤轉成與一開始就不存在相同的欄位錯誤。
+func ownerGone(err error, field string, id int64) error {
+	if errors.Is(err, core.ErrNotFound) {
+		return resource.FieldError(field, fmt.Sprintf(`Invalid pk "%d" - object does not exist.`, id))
+	}
+	return err
+}
+
+// deleteCredential 刪除 credential，在交易中以鎖住後的內容重新檢查權限：它可能剛移到其他組織。
+func (s *Server) deleteCredential(ctx context.Context, c cred) error {
+	rb, err := s.RBAC.PinSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if err := requireAs(ctx, rb, currentUser(ctx), rbac.DeleteCredential, rbac.TypeCredential, c.ID); err != nil {
+		return err
+	}
+	var locked credential.Credential
+	return s.ops.Write(ctx, rb,
+		func(ctx context.Context, tx pgx.Tx) error {
+			var err error
+			locked, err = s.Credentials.Lock(ctx, tx, c.ID, credential.Changes{})
+			return err
+		},
+		func(ctx context.Context, tx pgx.Tx, rb *rbac.Service, actor identity.User) error {
+			if err := requireAs(ctx, rb, actor, rbac.DeleteCredential, rbac.TypeCredential, c.ID); err != nil {
+				return err
+			}
+			return s.Credentials.Delete(ctx, tx, &actor.ID, locked)
+		})
 }
 
 // grantOwner 指派建立時的角色：指定的使用者是 Credential Admin；指定的團隊是 Credential Use。不是個人的

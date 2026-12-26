@@ -3,6 +3,7 @@ package credential
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -18,6 +19,12 @@ func (Inputs) String() string { return "credential.Inputs" }
 
 // GoString 不輸出內容。
 func (i Inputs) GoString() string { return i.String() }
+
+// LogValue 不輸出內容。
+func (i Inputs) LogValue() slog.Value { return slog.StringValue(i.String()) }
+
+// MarshalJSON 不輸出內容，含有 Inputs 的 struct 以 JSON 寫入 log 時也不會外洩；存放時由 seal 另外處理。
+func (i Inputs) MarshalJSON() ([]byte, error) { return json.Marshal(i.String()) }
 
 // InputError 是 inputs 的驗證錯誤。API 層轉成 400 的 {"inputs": ...}。
 type InputError struct {

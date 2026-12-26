@@ -41,6 +41,20 @@ CREATE INDEX credentials_modified_by_id_idx ON credentials (modified_by_id);
 CREATE TRIGGER credentials_rbac_delete AFTER DELETE ON credentials
     FOR EACH ROW EXECUTE FUNCTION rbac_delete_object_assignments('credential');
 
+-- 角色的名稱不可重複。已有同名的自訂角色時，說明要先改名，而不是只有唯一性錯誤。
+-- +goose StatementBegin
+DO $$
+DECLARE
+    names text;
+BEGIN
+    SELECT string_agg(name, ', ' ORDER BY name) INTO names FROM role_definitions
+    WHERE name IN ('Credential Admin', 'Credential Use', 'Organization Credential Admin');
+    IF names IS NOT NULL THEN
+        RAISE EXCEPTION 'custom role definitions use names that are now reserved: %; rename them and run migrate again', names;
+    END IF;
+END $$;
+-- +goose StatementEnd
+
 INSERT INTO role_definitions (name, description, managed, content_type) VALUES
     ('Credential Admin', 'Has all permissions to a single credential', true, 'credential'),
     ('Credential Use', 'Has use permissions to a single credential', true, 'credential'),

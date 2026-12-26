@@ -46,7 +46,8 @@ AWX 的做法：
 - 機密欄位各自加密，綁定 credential 的 id 與欄位名稱。空字串與 `ASK`（啟動時詢問）不是機密，以明文存放。
 - API 輸出 `$encrypted$`；寫入 `$encrypted$` 表示保留原本的值，建立時使用則是錯誤。`inputs` 不可篩選或排序。
 - 稽核紀錄把整個 `inputs` 視為敏感，只記錄有修改，不記錄哪個欄位。帳號等不是機密的欄位也不輸出。
-- `vault_id` 建立後不能修改，同 AWX。
+- `vault_id` 建立後不能修改或移除。AWX 只檢查請求中有 `vault_id` 的情況，省略時會移除。
+- 無法解密的值（金鑰遺失）可以用新的值取代；要保留它時回 400。
 
 **擁有者與權限**
 
@@ -57,7 +58,7 @@ AWX 的做法：
   - `organization`：需要組織的 `add_credential`。
   - 建立者如果不能管理建立的 credential（例如只是團隊的管理者），另外得到 Credential Admin。
 - 看不到的使用者、團隊、組織與不存在的回應相同。
-- 角色的對象必須是 credential 的組織的成員或團隊；superuser 不受限制。個人的 credential 只有 superuser 能分享給其他使用者，不能指派給團隊。
+- 角色的對象必須是 credential 的組織的成員或團隊；superuser 不受限制，另一個例外是上述的建立者：團隊的管理者即使不是組織的成員，也能管理自己建立的 credential。個人的 credential 只有 superuser 能分享給其他使用者，不能指派給團隊。
 - 移到其他組織需要新組織的 `add_credential`；改為沒有組織只有 superuser 可以。
 - PUT 沒有送出 `organization` 或 `inputs` 時保留原本的值。DRF 會套用預設值，也就是移出組織並清空機密，這通常不是呼叫者要的。
 
@@ -69,7 +70,9 @@ AWX 的做法：
 
 ## 後果
 
-- 依 ADR 0027，要修改使用者必須涵蓋他所有的權限。使用者有個人的 credential 之後，組織的管理者就不能再修改這個使用者（包括重設密碼），只有 superuser 可以。這避免以重設密碼取得別人的個人 credential。
+- 依 ADR 0027，要修改使用者必須涵蓋他所有的權限。使用者有個人的 credential 之後，組織的管理者就不能再修改這個使用者（包括重設密碼），只有 superuser 可以。依 ADR 0029，組織的管理者也不能把這個使用者加入組織。這避免以重設密碼取得別人的個人 credential。
+- 內建角色使用了三個新的名稱；已有同名的自訂角色時 `migrate` 會失敗並列出它們，要先改名。
+- 刪除使用者時會清除 credential 的 `created_by`／`modified_by`，與同時修改這個 credential 的請求可能 deadlock，與團隊、組織相同，在 #88 一起處理。
 - 刪除使用者不會刪除他個人的 credential，之後只有 superuser 看得到（同 AWX）。刪除組織會刪除組織的 credential，並逐一留下稽核紀錄。
 - 把 credential 移到其他組織時，原本的角色指派保留，原組織中得到指派的人仍有權限。
 - 目前不提供 `copy`、`access_list`、`object_roles`、`input_sources`（外部機密系統）與 `test`，`awx.awx.credential` 的 `copy_from` 因此不能使用。能存取 credential 的使用者以 `role_user_access/` 查詢（ADR 0031）。

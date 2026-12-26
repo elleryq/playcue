@@ -1,16 +1,24 @@
 package controller_test
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"maps"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elleryq/playcue/internal/api/apitest"
+	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/secret"
 )
 
 type obj = map[string]any
@@ -227,4 +235,93 @@ func TestCredentialRoleAssignees(t *testing.T) {
 		`{"detail":"You cannot grant private credential access to another user"}`)
 	want(t, e.Do(&e.Super, http.MethodPost, users, obj{"role_definition": use, "user": e.AdminA.ID, "object_id": personal}), http.StatusCreated)
 	want(t, e.Do(&e.AdminA, http.MethodGet, e.path+personal+"/", nil), http.StatusOK)
+}
+
+// 組織與個人之間的移動只有 superuser 可以；Platform Auditor 只能檢視。
+func TestCredentialMoveAndAudit(t *testing.T) {
+	e := newCredEnv(t)
+	c, _ := e.create(e.AdminA, obj{"organization": e.OrgA.ID})
+	self := e.path + c + "/"
+	want(t, e.Do(&e.Auditor, http.MethodGet, self, nil), http.StatusOK)
+	e.status(e.Auditor, http.MethodPatch, self, obj{"description": "x"}, http.StatusForbidden, denied)
+	e.status(e.Auditor, http.MethodDelete, self, nil, http.StatusForbidden, denied)
+
+	if m := want(t, e.Do(&e.Super, http.MethodPatch, self, obj{"organization": nil}), http.StatusOK); m["organization"] != nil {
+		t.Errorf("organization = %v", m["organization"])
+	}
+	want(t, e.Do(&e.AdminA, http.MethodGet, self, nil), http.StatusNotFound)
+	want(t, e.Do(&e.Super, http.MethodPatch, self, obj{"organization": e.OrgA.ID}), http.StatusOK)
+	want(t, e.Do(&e.AdminA, http.MethodGet, self, nil), http.StatusOK)
+}
+
+// 檢查權限之後、鎖住之前 credential 移到其他組織時，以新的組織重新檢查。
+func TestCredentialRecheckAfterMove(t *testing.T) {
+	for method, body := range map[string]any{http.MethodDelete: nil, http.MethodPatch: obj{"description": "x"}} {
+		t.Run(method, func(t *testing.T) {
+			e := newCredEnv(t)
+			c, _ := e.create(e.Super, obj{"organization": e.OrgA.ID})
+			tx, err := e.Pool.Begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			if _, err := tx.Exec(t.Context(), "UPDATE credentials SET organization_id = $1", e.OrgB.ID); err != nil {
+				t.Fatal(err)
+			}
+			done := e.Async(&e.AdminA, method, e.path+c+"/", body)
+			e.WaitForLockWaiters(1)
+			if err := tx.Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if rec := e.Await(done); rec.Code != http.StatusForbidden {
+				t.Errorf("%s = %d %s, want 403", method, rec.Code, rec.Body)
+			}
+			want(t, e.Do(&e.Super, http.MethodGet, e.path+c+"/", nil), http.StatusOK)
+		})
+	}
+}
+
+// 建立 credential 先鎖金鑰的登記，再鎖使用者：等待輪替時不會擋住輪替在等的交易。
+func TestCredentialCreateDuringRotation(t *testing.T) {
+	e := newCredEnv(t)
+	c, _ := e.create(e.Super, obj{"organization": e.OrgA.ID})
+	blocker, err := e.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(context.Background()) }()
+	if _, err := blocker.Exec(t.Context(), "SELECT 1 FROM credentials WHERE id = $1 FOR UPDATE", c); err != nil {
+		t.Fatal(err)
+	}
+	key := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	keys, err := secret.ParseKeys(key(2) + "," + key(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated := make(chan error, 1)
+	go func() {
+		_, err := secret.Rotate(t.Context(), e.Pool, keys, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := credential.New(e.Pool, keys).Reencrypt(ctx, tx)
+			return err
+		})
+		rotated <- err
+	}()
+	e.WaitForLockWaiters(1) // 輪替在等 blocker
+	created := e.Async(&e.Super, http.MethodPost, e.path, e.body(obj{"user": e.MemberA.ID, "name": "p"}))
+	e.WaitForLockWaiters(2) // 建立在等輪替
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := blocker.Exec(ctx, "SELECT 1 FROM users WHERE id = $1 FOR SHARE", e.Super.ID); err != nil {
+		t.Fatalf("the actor is locked while waiting for the key: %v", err)
+	}
+	if err := blocker.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-rotated; err != nil {
+		t.Errorf("rotate: %v", err)
+	}
+	// 這個副本仍以已移除的金鑰加密，不能寫入。
+	if rec := e.Await(created); rec.Code != http.StatusInternalServerError {
+		t.Errorf("create with a retired key = %d", rec.Code)
+	}
 }

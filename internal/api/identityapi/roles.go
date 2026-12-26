@@ -12,11 +12,20 @@ import (
 	"github.com/elleryq/playcue/internal/core/rbac"
 )
 
-// SetTeamGrant 指派（on 為 true）或撤銷團隊的角色，其他同 SetGrant。對象不是使用者，只需要鎖住 actor。
+// SetTeamGrant 指派（on 為 true）或撤銷團隊的角色，其他同 SetGrant：依序鎖住物件、actor。
 func (s *Service) SetTeamGrant(ctx context.Context, rb *rbac.Service, teamID int64, g Grant, on bool, check CreateCheck) (rbac.TeamAssignment, error) {
 	var out rbac.TeamAssignment
-	err := s.WithActor(ctx, rb, check, func(rb *rbac.Service) error {
-		var err error
+	lock := func(ctx context.Context, tx pgx.Tx) error {
+		if !on || g.ObjectID == nil || g.Role.ContentType == nil {
+			return nil
+		}
+		return rb.WithTx(tx).LockObject(ctx, rbac.Object{Type: *g.Role.ContentType, ID: *g.ObjectID})
+	}
+	err := s.Write(ctx, rb, lock, func(ctx context.Context, _ pgx.Tx, rb *rbac.Service, actor identity.User) error {
+		err := check(ctx, rb, actor)
+		if err != nil {
+			return err
+		}
 		if on {
 			out, err = rb.AssignTeam(ctx, ActorID(ctx), g.Role.ID, teamID, g.ObjectID)
 			return err

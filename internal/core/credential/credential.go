@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -164,12 +166,24 @@ func ref(id int64, field string) secret.Ref {
 	return secret.Ref{Type: "credential", ID: strconv.FormatInt(id, 10), Field: field}
 }
 
-// open 解密 c 的 inputs。
+// open 解密 c 的 inputs，有任何值無法解密時失敗。
 func (s *Service) open(c Credential, d Definition) (Inputs, error) {
-	v, err := c.decode()
+	v, broken, err := s.openAll(c, d)
 	if err != nil {
 		return nil, err
 	}
+	for _, name := range slices.Sorted(maps.Keys(broken)) {
+		return nil, fmt.Errorf("credential %d: %s: %w", c.ID, name, broken[name])
+	}
+	return v, nil
+}
+
+// openAll 解密 c 的 inputs；無法解密的欄位（例如金鑰遺失）不在 v 中，而是在 broken。
+func (s *Service) openAll(c Credential, d Definition) (v Inputs, broken map[string]error, err error) {
+	if v, err = c.decode(); err != nil {
+		return nil, nil, err
+	}
+	broken = map[string]error{}
 	for name, x := range v {
 		f := d.field(name)
 		if f == nil || !f.Secret || f.stored(x) {
@@ -178,11 +192,13 @@ func (s *Service) open(c Credential, d Definition) (Inputs, error) {
 		ciphertext, _ := x.(string)
 		plaintext, err := s.keys.Decrypt(ref(c.ID, name), ciphertext)
 		if err != nil {
-			return nil, fmt.Errorf("credential %d: %s: %w", c.ID, name, err)
+			broken[name] = err
+			delete(v, name)
+			continue
 		}
 		v[name] = string(plaintext)
 	}
-	return v, nil
+	return v, broken, nil
 }
 
 // seal 加密 in 的機密欄位，回傳要存放的 JSON。
@@ -323,9 +339,19 @@ func (s *Service) updateInputs(ctx context.Context, tx pgx.Tx, cur Credential, t
 	if err != nil {
 		return nil, false, err
 	}
-	old, err := s.open(cur, oldType.Inputs())
+	old, broken, err := s.openAll(cur, oldType.Inputs())
 	if err != nil {
 		return nil, false, err
+	}
+	// 金鑰遺失之後仍要能重新輸入（ADR 0043），只有要保留的值必須能解密。
+	unreadable := map[string][]string{}
+	for name := range broken {
+		if in == nil || in[name] == secret.Placeholder {
+			unreadable[name] = []string{"The stored value cannot be decrypted. Enter a new value."}
+		}
+	}
+	if len(unreadable) > 0 {
+		return nil, false, &InputError{Fields: unreadable}
 	}
 	if in == nil {
 		in = old
@@ -336,28 +362,27 @@ func (s *Service) updateInputs(ctx context.Context, tx pgx.Tx, cur Credential, t
 	if err := validate(t.Inputs(), in); err != nil {
 		return nil, false, err
 	}
-	if id, ok := in["vault_id"]; ok && oldType.NamespaceName() == NamespaceVault {
-		// 沒有設定過與空字串相同。
-		if before, _ := old["vault_id"].(string); id != before {
+	if oldType.NamespaceName() == NamespaceVault && t.NamespaceName() == NamespaceVault {
+		// 沒有設定過、沒有送出都與空字串相同，所以省略也不能移除。
+		before, _ := old["vault_id"].(string)
+		if after, _ := in["vault_id"].(string); after != before {
 			return nil, false, &InputError{Message: "Vault IDs cannot be changed once they have been created."}
 		}
 	}
-	if typeID == cur.CredentialTypeID && reflect.DeepEqual(old, in) {
+	if typeID == cur.CredentialTypeID && len(broken) == 0 && reflect.DeepEqual(old, in) {
 		return cur.Inputs, false, nil
 	}
 	stored, err := s.seal(ctx, tx, cur.ID, t.Inputs(), in)
 	return stored, true, err
 }
 
-// Delete 刪除 credential。不存在時回傳 core.ErrNotFound。
-func (s *Service) Delete(ctx context.Context, actor *int64, id int64) error {
-	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
-		c, err := s.Lock(ctx, tx, id, Changes{})
-		if err != nil {
-			return err
-		}
-		return remove(ctx, tx, actor, c)
-	})
+// Hold 在交易 tx 中鎖住金鑰的登記，給之後要在同一個交易中 Create、但會先鎖住其他資料列的呼叫端使用
+// （順序見 Lock）。
+func (s *Service) Hold(ctx context.Context, tx pgx.Tx) error { return s.keys.Hold(ctx, tx) }
+
+// Delete 刪除 c。c 必須是在交易 tx 中呼叫 Lock 的結果。
+func (s *Service) Delete(ctx context.Context, tx pgx.Tx, actor *int64, c Credential) error {
+	return remove(ctx, tx, actor, c)
 }
 
 func remove(ctx context.Context, tx pgx.Tx, actor *int64, c Credential) error {

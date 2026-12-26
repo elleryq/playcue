@@ -3,6 +3,8 @@ package credential
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,6 +147,20 @@ func TestInject(t *testing.T) {
 				t.Errorf("%T printed with %s contains a secret", v, format)
 			}
 		}
+	}
+	for _, h := range []func(io.Writer) slog.Handler{
+		func(w io.Writer) slog.Handler { return slog.NewJSONHandler(w, nil) },
+		func(w io.Writer) slog.Handler { return slog.NewTextHandler(w, nil) },
+	} {
+		var b strings.Builder
+		slog.New(h(&b)).Info("x", "inputs", machine.v, "changes", Changes{Inputs: machine.v}, "values", machine, "injection", got)
+		if strings.Contains(b.String(), "sshpw") {
+			t.Error("the log contains a secret")
+		}
+	}
+	crlf := &Values{Namespace: NamespaceMachine, v: Inputs{"ssh_key_data": "A\r\nB\r\n"}}
+	if i, err := Inject(crlf); err != nil || string(i.Files[SSHKeyFile]) != "A\nB\n" {
+		t.Errorf("CRLF key was not normalized: %v", err)
 	}
 	for name, values := range map[string][]*Values{
 		"two machine credentials": {machine, machine},
