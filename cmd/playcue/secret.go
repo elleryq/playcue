@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
@@ -53,6 +54,7 @@ func reencrypt(ctx context.Context, pool *pgxpool.Pool, keys *secret.Keyring, re
 		run  func(context.Context, pgx.Tx) (int, error)
 	}{
 		{"settings", settings.NewStore(reg, pool, keys, logger).Reencrypt},
+		{"credentials", credential.New(pool, keys).Reencrypt},
 	}
 	counts := make([]any, 0, 2*len(tables))
 	removed, err := secret.Rotate(ctx, pool, keys, func(ctx context.Context, tx pgx.Tx) error {

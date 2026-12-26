@@ -98,6 +98,15 @@ type MessagesError struct {
 
 func (e *MessagesError) Error() string { return "bad request: " + strings.Join(e.Messages, "; ") }
 
+// NestedError 是欄位本身為物件時的驗證錯誤，回應 400 的 {Field: Fields}，例如 AWX 的
+// {"inputs": {"ssh_key_unlock": ["must be set when SSH key is encrypted."]}}。
+type NestedError struct {
+	Field  string
+	Fields map[string][]string
+}
+
+func (e *NestedError) Error() string { return "validation failed: " + e.Field }
+
 // ValidationError 是欄位驗證錯誤，回應 400，格式與 DRF 相同。與 core.ValidationError
 // 是同一個型別（#32），資源回傳哪一個都相同；Error() 的欄位依名稱排序，順序固定。
 type ValidationError = core.ValidationError
@@ -113,10 +122,13 @@ func NonFieldError(msg string) *ValidationError { return core.NonFieldError(msg)
 // 資源可以直接回傳 core 的錯誤。
 func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	ve, isValidation := errors.AsType[*ValidationError](err)
+	ne, isNested := errors.AsType[*NestedError](err)
 	me, isMessages := errors.AsType[*MessagesError](err)
 	switch {
 	case isValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
+	case isNested:
+		render.JSON(w, http.StatusBadRequest, map[string]any{ne.Field: ne.Fields})
 	case isMessages:
 		render.JSON(w, http.StatusBadRequest, me.Messages)
 	case errors.Is(err, ErrNotFound), errors.Is(err, core.ErrNotFound):

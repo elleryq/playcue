@@ -130,7 +130,7 @@ func (s *Server) listOrganizations(ctx context.Context, q *query.Query, limit, o
 
 func renderOrganization(c *resource.Context, o organization) any {
 	rel := related(c, "organizations", resource.NamedURL([]string{o.Name}), o.CreatedByID, o.ModifiedByID)
-	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "activity_stream")...)
+	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "credentials", "activity_stream")...)
 	return organizationJSON{
 		ID: o.ID, Type: "organization", URL: c.URL("organizations", o.ID),
 		Related:       rel,

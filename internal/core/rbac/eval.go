@@ -165,6 +165,22 @@ func (s *Service) Visible(ctx context.Context, u identity.User, perm string) (qu
 	}), nil
 }
 
+// AccessibleTo 是 u 有 perm 的物件的條件，包括經由全域角色。與 Visible 的範圍相同，但不查詢資料庫，
+// 給範圍由路徑中的使用者決定的列表使用（例如 users/<id>/credentials/）。
+func AccessibleTo(u identity.User, perm string) query.Cond {
+	if mustPermission(perm); isAdd(perm) {
+		panic("rbac: AccessibleTo with add permission " + perm)
+	}
+	return query.SQL(func(arg argFunc, t string) string {
+		if u.IsSuperuser {
+			return "TRUE"
+		}
+		return t + ".id IN (" + accessibleIDsSQL(arg, u.ID, perm) + ") OR EXISTS (SELECT 1 FROM (" + effectiveSQL(arg, u.ID) + ") e " +
+			"JOIN role_definition_permissions p ON p.role_definition_id = e.role_definition_id AND p.permission = " + arg(perm) +
+			" WHERE e.content_type IS NULL)"
+	})
+}
+
 // hasGlobalRole 回傳使用者是否有任何全域指派。全域角色只有 view permission（ADR 0025）。
 func (s *Service) hasGlobalRole(ctx context.Context, u identity.User) (bool, error) {
 	return s.exists(ctx, func(arg argFunc) string {

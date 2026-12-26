@@ -20,6 +20,8 @@ var actorConstraints = map[string]bool{
 	"role_definitions_modified_by_id_fkey":     true,
 	"role_user_assignments_created_by_id_fkey": true,
 	"role_team_assignments_created_by_id_fkey": true,
+	"credentials_created_by_id_fkey":           true,
+	"credentials_modified_by_id_fkey":          true,
 	"tokens_created_by_id_fkey":                true,
 	"tokens_modified_by_id_fkey":               true,
 }

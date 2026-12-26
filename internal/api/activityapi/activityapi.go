@@ -24,13 +24,14 @@ import (
 // 開始時才會慢。
 const FilterFirst = 10000
 
-// paths 是有詳細頁的物件類型，在兩套 API 的路徑；資料表的名稱也相同。
+// paths 是有詳細頁的物件類型的路徑；資料表的名稱也相同。
 var paths = map[string]string{
 	audit.TypeUser:           "users",
 	audit.TypeOrganization:   "organizations",
 	audit.TypeTeam:           "teams",
 	audit.TypeToken:          "tokens",
 	audit.TypeRoleDefinition: "role_definitions",
+	audit.TypeCredential:     "credentials",
 }
 
 // ref 是紀錄中的一個物件。
@@ -121,7 +122,7 @@ func (e Entry) URL(c *resource.Context, typ string, id *int64) string {
 	if id == nil || !e.existing[ref{typ, *id}] {
 		return ""
 	}
-	return c.URL(paths[typ], *id)
+	return identityapi.ObjectURL(c, paths[typ], *id)
 }
 
 // ExistingActor 回傳操作者的 id；系統或操作者已經刪除時為 nil。

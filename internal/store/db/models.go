@@ -38,6 +38,30 @@ type AuthFailure struct {
 	LockedUntil *time.Time
 }
 
+type Credential struct {
+	ID               int64
+	Name             string
+	Description      string
+	OrganizationID   *int64
+	CredentialTypeID int64
+	Inputs           json.RawMessage
+	Created          time.Time
+	Modified         time.Time
+	CreatedByID      *int64
+	ModifiedByID     *int64
+}
+
+type CredentialType struct {
+	ID          int64
+	Namespace   *string
+	Kind        string
+	Name        string
+	Description string
+	Managed     bool
+	Created     time.Time
+	Modified    time.Time
+}
+
 type EncryptionKey struct {
 	KeyID   string
 	Created time.Time

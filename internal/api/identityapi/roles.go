@@ -12,11 +12,20 @@ import (
 	"github.com/elleryq/playcue/internal/core/rbac"
 )
 
-// SetTeamGrant 指派（on 為 true）或撤銷團隊的角色，其他同 SetGrant。對象不是使用者，只需要鎖住 actor。
+// SetTeamGrant 指派（on 為 true）或撤銷團隊的角色，其他同 SetGrant：依序鎖住物件、actor。
 func (s *Service) SetTeamGrant(ctx context.Context, rb *rbac.Service, teamID int64, g Grant, on bool, check CreateCheck) (rbac.TeamAssignment, error) {
 	var out rbac.TeamAssignment
-	err := s.WithActor(ctx, rb, check, func(rb *rbac.Service) error {
-		var err error
+	lock := func(ctx context.Context, tx pgx.Tx) error {
+		if !on || g.ObjectID == nil || g.Role.ContentType == nil {
+			return nil
+		}
+		return rb.WithTx(tx).LockObject(ctx, rbac.Object{Type: *g.Role.ContentType, ID: *g.ObjectID})
+	}
+	err := s.Write(ctx, rb, lock, func(ctx context.Context, _ pgx.Tx, rb *rbac.Service, actor identity.User) error {
+		err := check(ctx, rb, actor)
+		if err != nil {
+			return err
+		}
 		if on {
 			out, err = rb.AssignTeam(ctx, ActorID(ctx), g.Role.ID, teamID, g.ObjectID)
 			return err
@@ -47,6 +56,24 @@ func (s *Service) WithActor(ctx context.Context, rb *rbac.Service, check CreateC
 			return err
 		}
 		return fn(txRB)
+	})
+}
+
+// Write 在一個交易中執行寫入：以 lock 鎖住物件，再以 FOR SHARE 鎖住 actor 並確認請求的憑證還有效，最後執行
+// fn。鎖的順序因此是物件、使用者（ADR 0031）。fn 要以最新的 actor 重新檢查權限；它的 rb 使用這個交易。rb 必須
+// 已經 PinSettings。
+func (s *Service) Write(ctx context.Context, rb *rbac.Service, lock func(ctx context.Context, tx pgx.Tx) error,
+	fn func(ctx context.Context, tx pgx.Tx, rb *rbac.Service, actor identity.User) error,
+) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := lock(ctx, tx); err != nil {
+			return err
+		}
+		actor, err := s.shareActor(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return fn(ctx, tx, rb.WithTx(tx), actor)
 	})
 }
 
@@ -84,10 +111,15 @@ func (g Grant) Check(on bool, denied error) UpdateCheck {
 		} else {
 			ok, err = rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
 		}
-		if err == nil && !ok {
+		switch {
+		case err != nil:
+			return err
+		case !ok:
 			return denied
+		case on:
+			return rb.CheckUserAssignee(ctx, actor, target, g.Role, g.ObjectID)
 		}
-		return err
+		return nil
 	}
 }
 

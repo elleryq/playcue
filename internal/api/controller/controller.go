@@ -10,6 +10,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/rbacapi"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -29,7 +30,9 @@ type Server struct {
 	RBAC     *rbac.Service
 	Sessions *auth.Sessions
 	Tokens   *auth.Tokens
-	Logger   *slog.Logger
+	// Credentials 的讀寫（ADR 0044）。
+	Credentials *credential.Service
+	Logger      *slog.Logger
 
 	api *resource.API
 	ops *identityapi.Service
@@ -50,13 +53,14 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	})
 	s.registerRoot(mux, prefix)
 
-	orgs, teams, users := s.organizations(), s.teams(), s.users()
+	orgs, teams, users, creds := s.organizations(), s.teams(), s.users(), s.credentials()
 	resource.Register(mux, s.api, prefix, orgs)
 	resource.Register(mux, s.api, prefix, teams)
 	resource.Register(mux, s.api, prefix, users)
 	s.registerMe(mux, prefix, users)
 	s.registerTokens(mux, prefix, users)
-	s.registerActivity(mux, prefix, orgs, teams, users)
+	s.registerCredentials(mux, prefix, creds, orgs, teams, users)
+	s.registerActivity(mux, prefix, orgs, teams, users, creds)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }

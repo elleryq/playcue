@@ -19,6 +19,7 @@ import (
 	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/bus"
+	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/rbac"
@@ -115,16 +116,17 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		return fmt.Errorf("listen on %s: %w", c.Listen, err)
 	}
 	handler := api.NewHandler(api.Options{
-		Version:  resolveVersion(),
-		Node:     node,
-		Settings: st,
-		Users:    identity.New(pool, password.Default(), logger),
-		RBAC:     rbac.New(pool, st),
-		Sessions: sessions,
-		Tokens:   tokens,
-		Limiter:  limiter,
-		DB:       pool,
-		Logger:   logger,
+		Version:     resolveVersion(),
+		Node:        node,
+		Settings:    st,
+		Users:       identity.New(pool, password.Default(), logger),
+		RBAC:        rbac.New(pool, st),
+		Sessions:    sessions,
+		Tokens:      tokens,
+		Credentials: credential.New(pool, keys),
+		Limiter:     limiter,
+		DB:          pool,
+		Logger:      logger,
 	})
 	return serveHTTP(ctx, ln, handler, logger)
 }

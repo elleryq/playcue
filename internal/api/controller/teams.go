@@ -134,7 +134,7 @@ func renderTeam(c *resource.Context, t team) any {
 		orgName = []string{t.org.Name}
 	}
 	rel := related(c, "teams", resource.NamedURL([]string{t.Name}, orgName), t.CreatedByID, t.ModifiedByID)
-	rel = append(rel, sub(c, "teams", t.ID, "users", "activity_stream")...)
+	rel = append(rel, sub(c, "teams", t.ID, "users", "credentials", "activity_stream")...)
 	rel = append(rel, link{"organization", c.URL("organizations", t.OrganizationID)})
 	return teamJSON{
 		ID: t.ID, Type: "team", URL: c.URL("teams", t.ID),

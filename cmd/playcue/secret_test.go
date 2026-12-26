@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/elleryq/playcue/internal/core/credential"
+	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
@@ -89,6 +91,15 @@ func TestReencrypt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	types, err := credential.New(pool, k1).ListTypes(ctx, query.New(credential.TypeSchema), 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := credential.New(pool, k1).Create(ctx, nil, credential.Credential{Name: "c", CredentialTypeID: types[0].ID}, credential.Inputs{"password": "s3cret"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if err := reencrypt(ctx, pool, k2, reg, logger); err == nil {
 		t.Error("reencrypt succeeded without the old key")
 	}
@@ -103,5 +114,8 @@ func TestReencrypt(t *testing.T) {
 	}
 	if v, err := settings.NewStore(reg, pool, k2, logger).String(ctx, "SECRET"); err != nil || v != "s3cret" {
 		t.Errorf("String = %q, %v", v, err)
+	}
+	if v, err := credential.New(pool, k2).Resolve(ctx, cred.ID, nil); err != nil || v.Get("password") != "s3cret" {
+		t.Errorf("credential was not re-encrypted: %v", err)
 	}
 }
