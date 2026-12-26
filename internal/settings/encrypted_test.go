@@ -2,6 +2,7 @@ package settings
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elleryq/playcue/internal/secret"
@@ -38,6 +40,24 @@ func encryptedRegistry(t *testing.T) *Registry {
 	return r
 }
 
+func register(t *testing.T, pool *pgxpool.Pool, k *secret.Keyring) *secret.Keyring {
+	t.Helper()
+	if err := secret.RegisterKeys(t.Context(), pool, k); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// reencrypt 以 s 的金鑰執行完整的輪替。
+func reencrypt(t *testing.T, s *Store) (n int, err error) {
+	t.Helper()
+	_, err = secret.Rotate(t.Context(), s.pool, s.keys, func(ctx context.Context, tx pgx.Tx) (err error) {
+		n, err = s.Reencrypt(ctx, tx)
+		return err
+	})
+	return n, err
+}
+
 func stored(t *testing.T, pool *pgxpool.Pool, key string) (v string) {
 	t.Helper()
 	if err := pool.QueryRow(t.Context(), "SELECT value::text FROM settings WHERE key = $1", key).Scan(&v); err != nil {
@@ -65,7 +85,7 @@ func TestEncryptedSetting(t *testing.T) {
 	pool := migrated.NewPool(t)
 	ctx := t.Context()
 	var log bytes.Buffer
-	s := NewStore(encryptedRegistry(t), pool, testKeys(t, 1), slog.New(slog.NewTextHandler(&log, nil)))
+	s := NewStore(encryptedRegistry(t), pool, register(t, pool, testKeys(t, 1)), slog.New(slog.NewTextHandler(&log, nil)))
 	set := func(key, value string) {
 		t.Helper()
 		if err := s.Set(ctx, map[string]json.RawMessage{key: raw(value)}); err != nil {
@@ -144,7 +164,7 @@ func TestReencryptSettings(t *testing.T) {
 	pool := migrated.NewPool(t)
 	ctx := t.Context()
 	logger := slog.New(slog.DiscardHandler)
-	old := NewStore(encryptedRegistry(t), pool, testKeys(t, 1), logger)
+	old := NewStore(encryptedRegistry(t), pool, register(t, pool, testKeys(t, 1)), logger)
 	// LOG_AGGREGATOR_LEVEL 等沒有加密的設定不受影響，即使內容像密文。
 	if err := old.Set(ctx, map[string]json.RawMessage{
 		"BIND_PASSWORD": raw(`"s3cret"`), "OTHER_PASSWORD": raw(`""`), "TOWER_URL_BASE": raw(`"enc:v1:x:y"`),
@@ -160,7 +180,7 @@ func TestReencryptSettings(t *testing.T) {
 	// 目前的版本沒有註冊的設定（newTestRegistry 沒有 BIND_PASSWORD）也要重新加密。
 	both := NewStore(newTestRegistry(t), pool, testKeys(t, 2, 1), logger)
 	for _, want := range []int{1, 0} {
-		if n, err := both.Reencrypt(ctx); err != nil || n != want {
+		if n, err := reencrypt(t, both); err != nil || n != want {
 			t.Errorf("Reencrypt = %d, %v; want %d", n, err, want)
 		}
 	}
@@ -174,8 +194,67 @@ func TestReencryptSettings(t *testing.T) {
 	if v, err := newOnly.String(ctx, "TOWER_URL_BASE"); err != nil || v != "enc:v1:x:y" {
 		t.Errorf("unencrypted setting = %q, %v", v, err)
 	}
-	if _, err := old.Reencrypt(ctx); !errors.Is(err, secret.ErrUnknownKey) {
-		t.Errorf("Reencrypt without the key err = %v, want ErrUnknownKey", err)
+}
+
+// 無法處理的值讓輪替失敗並全部列出，舊金鑰的登記與其他設定都不變。
+func TestReencryptReportsAll(t *testing.T) {
+	pool := migrated.NewPool(t)
+	ctx := t.Context()
+	logger := slog.New(slog.DiscardHandler)
+	old := NewStore(encryptedRegistry(t), pool, register(t, pool, testKeys(t, 1)), logger)
+	if err := old.Set(ctx, map[string]json.RawMessage{"BIND_PASSWORD": raw(`"s3cret"`)}); err != nil {
+		t.Fatal(err)
+	}
+	before := stored(t, pool, "BIND_PASSWORD")
+	if _, err := pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES
+		('OTHER_PASSWORD', '"plain-text"'), ('UNREGISTERED', '"enc:v2:abc:def"'), ('UNREGISTERED_PLAIN', '"x"')`); err != nil {
+		t.Fatal(err)
+	}
+	both := NewStore(encryptedRegistry(t), pool, testKeys(t, 2, 1), logger)
+	_, err := reencrypt(t, both)
+	if !errors.Is(err, secret.ErrDecrypt) {
+		t.Fatalf("err = %v, want ErrDecrypt", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "OTHER_PASSWORD") || !strings.Contains(msg, "UNREGISTERED:") ||
+		strings.Contains(msg, "UNREGISTERED_PLAIN") || strings.Contains(msg, "plain-text") {
+		t.Errorf("err = %v", err)
+	}
+	if got := stored(t, pool, "BIND_PASSWORD"); got != before {
+		t.Error("a failed rotation changed other settings")
+	}
+	if err := secret.RegisterKeys(ctx, pool, testKeys(t, 2)); err == nil {
+		t.Error("a failed rotation removed the old key")
+	}
+}
+
+// $encrypted$ 不是實際的值，不經過 Check 與 CheckSet。
+func TestPlaceholderSkipsChecks(t *testing.T) {
+	pool := migrated.NewPool(t)
+	r := newTestRegistry(t)
+	check := func(v any) error {
+		if s := v.(string); s != "" && len(s) < 12 {
+			return errors.New("too short")
+		}
+		return nil
+	}
+	r.MustRegister(
+		Definition{Key: "LONG", Category: "system", Type: String, Default: "", Encrypted: true, Check: check},
+		Definition{Key: "LONG_SET", Category: "system", Type: String, Default: "", Encrypted: true, CheckSet: check},
+		Definition{Key: "PLAIN", Category: "system", Type: String, Default: ""},
+	)
+	s := NewStore(r, pool, register(t, pool, testKeys(t, 1)), slog.New(slog.DiscardHandler))
+	for _, v := range []string{`"long-enough-value"`, `"$encrypted$"`} {
+		if err := s.Set(t.Context(), map[string]json.RawMessage{"LONG": raw(v), "LONG_SET": raw(v), "PLAIN": raw(v)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for key, want := range map[string]string{"LONG": "long-enough-value", "LONG_SET": "long-enough-value", "PLAIN": "$encrypted$"} {
+		if v, err := s.String(t.Context(), key); err != nil || v != want {
+			t.Errorf("%s = %q, %v; want %q", key, v, err, want)
+		}
+	}
+	if err := s.Set(t.Context(), map[string]json.RawMessage{"LONG": raw(`"short"`)}); err == nil {
+		t.Error("the check was not applied to a real value")
 	}
 }
 

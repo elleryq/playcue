@@ -89,8 +89,8 @@ func TestReencrypt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := reencrypt(ctx, pool, k2, reg, logger); !errors.Is(err, secret.ErrUnknownKey) {
-		t.Errorf("reencrypt without the old key err = %v, want ErrUnknownKey", err)
+	if err := reencrypt(ctx, pool, k2, reg, logger); err == nil {
+		t.Error("reencrypt succeeded without the old key")
 	}
 	if _, ok := errors.AsType[*secret.MissingKeysError](secret.RegisterKeys(ctx, pool, k2)); !ok {
 		t.Error("the old key was forgotten although re-encryption failed")

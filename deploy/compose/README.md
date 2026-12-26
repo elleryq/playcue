@@ -88,6 +88,8 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 
 ## 加密機密欄位的金鑰
 
+已經有 `certs/` 時（從舊版升級），`gen-certs.sh` 仍會先產生 `.env`，再以 `certs/ already exists` 結束，這是正常的。
+
 資料庫中的機密欄位以 `PLAYCUE_ENCRYPTION_KEYS` 加密（[ADR 0043](../../docs/design/adr/0043-secret-encryption.md)），沒有設定時 `serve` 拒絕啟動。值是 base64 編碼的 32 位元組隨機金鑰（`openssl rand -base64 32`）；正式環境改用 `PLAYCUE_ENCRYPTION_KEYS_FILE` 從 secret 讀取。
 
 - 所有副本要使用相同的金鑰。資料庫會登記用過的金鑰，設定中少了任何一把時 `serve` 拒絕啟動。
@@ -97,7 +99,7 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 
 1. 改成 `舊,新`，更新所有副本。
 2. 改成 `新,舊`，更新所有副本。
-3. 所有副本都更新之後，執行 `playcue secret reencrypt`（這個範例是 `docker compose run --rm migrate secret reencrypt`）。
+3. 所有副本都更新之後（還在以舊金鑰加密的副本之後無法寫入機密），執行 `playcue secret reencrypt`（這個範例是 `docker compose run --rm migrate secret reencrypt`）。
 4. 改成 `新`，更新所有副本。
 
 舊的金鑰已經外洩時，也要更換機密本身：取得舊備份的人仍能解密。

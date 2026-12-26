@@ -66,6 +66,19 @@ func (q *Queries) ListEncryptionKeys(ctx context.Context) ([]string, error) {
 	return items, nil
 }
 
+const lockEncryptionKey = `-- name: LockEncryptionKey :execrows
+SELECT 1 FROM encryption_keys WHERE key_id = $1 FOR KEY SHARE
+`
+
+// 使用金鑰加密的交易鎖住登記，擋住 DeleteOtherEncryptionKeys 直到交易結束。0 列表示已經沒有登記。
+func (q *Queries) LockEncryptionKey(ctx context.Context, keyID string) (int64, error) {
+	result, err := q.db.Exec(ctx, lockEncryptionKey, keyID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const lockEncryptionKeys = `-- name: LockEncryptionKeys :exec
 
 LOCK TABLE encryption_keys IN SHARE ROW EXCLUSIVE MODE

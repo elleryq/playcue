@@ -13,8 +13,14 @@ RUNTIME=${RUNTIME:-$(command -v podman || command -v docker)}
 IMAGE=quay.io/ansible/receptor:v1.6.11
 
 # 加密機密欄位的金鑰（ADR 0043）。已有 .env 時不覆寫：換掉金鑰就無法解密資料庫中的機密。
-if ! grep -qs '^PLAYCUE_ENCRYPTION_KEYS=' .env; then
-	(umask 077 && printf 'PLAYCUE_ENCRYPTION_KEYS=%s\n' "$(head -c 32 /dev/urandom | base64)" >>.env)
+if ! grep -qs '^PLAYCUE_ENCRYPTION_KEYS=.' .env; then
+	umask_old=$(umask)
+	umask 077
+	# 既有的 .env 結尾可能沒有換行；重複的變數以最後一個為準。
+	if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then echo >>.env; fi
+	printf 'PLAYCUE_ENCRYPTION_KEYS=%s\n' "$(head -c 32 /dev/urandom | base64)" >>.env
+	chmod 600 .env
+	umask "$umask_old"
 	echo "wrote PLAYCUE_ENCRYPTION_KEYS to .env"
 fi
 

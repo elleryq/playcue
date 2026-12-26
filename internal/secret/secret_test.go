@@ -2,13 +2,19 @@ package secret
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
@@ -69,10 +75,7 @@ func TestParseKeys(t *testing.T) {
 func TestEncryptDecrypt(t *testing.T) {
 	k := ring(t, testKey(1))
 	for _, plain := range []string{"", "s3cret", "密碼\x00\n" + strings.Repeat("x", 10000)} {
-		c, err := k.Encrypt(ref, []byte(plain))
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := k.seal(ref, []byte(plain))
 		if !IsCiphertext(c) || (plain != "" && strings.Contains(c, plain)) {
 			t.Errorf("ciphertext = %.60s", c)
 		}
@@ -80,8 +83,7 @@ func TestEncryptDecrypt(t *testing.T) {
 			t.Errorf("Decrypt = %.20q, %v", got, err)
 		}
 	}
-	a, _ := k.Encrypt(ref, []byte("same"))
-	b, _ := k.Encrypt(ref, []byte("same"))
+	a, b := k.seal(ref, []byte("same")), k.seal(ref, []byte("same"))
 	if a == b {
 		t.Error("encrypting the same value twice gives the same ciphertext")
 	}
@@ -90,10 +92,7 @@ func TestEncryptDecrypt(t *testing.T) {
 // 密文只能在原本的欄位解密，修改過或格式不正確時也失敗。
 func TestDecryptRejects(t *testing.T) {
 	k := ring(t, testKey(1))
-	c, err := k.Encrypt(ref, []byte("s3cret"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := k.seal(ref, []byte("s3cret"))
 	for _, other := range []Ref{
 		{Type: "setting", ID: "12", Field: "password"},
 		{Type: "credential", ID: "13", Field: "password"},
@@ -129,17 +128,14 @@ func TestDecryptRejects(t *testing.T) {
 	if _, err := none.Decrypt(ref, c); !errors.Is(err, ErrNoKey) {
 		t.Errorf("nil Decrypt err = %v, want ErrNoKey", err)
 	}
-	if _, err := none.Encrypt(ref, nil); !errors.Is(err, ErrNoKey) {
+	if _, err := none.Encrypt(t.Context(), nil, ref, nil); !errors.Is(err, ErrNoKey) {
 		t.Errorf("nil Encrypt err = %v, want ErrNoKey", err)
 	}
 }
 
 func TestReencrypt(t *testing.T) {
 	old := ring(t, testKey(1))
-	c, err := old.Encrypt(ref, []byte("s3cret"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := old.seal(ref, []byte("s3cret"))
 	both := ring(t, testKey(2), testKey(1))
 	out, changed, err := both.Reencrypt(ref, c)
 	if err != nil || !changed {
@@ -177,9 +173,15 @@ func TestRegisterKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	missing(k1, k2.active) // 還沒有更新的副本
-	removed, err := ForgetOldKeys(ctx, pool, k21)
+	// 失敗時保留登記。
+	errFail := errors.New("fail")
+	if _, err := Rotate(ctx, pool, k21, func(context.Context, pgx.Tx) error { return errFail }); !errors.Is(err, errFail) {
+		t.Errorf("Rotate err = %v, want %v", err, errFail)
+	}
+	missing(k2, k1.active)
+	removed, err := Rotate(ctx, pool, k21, noop)
 	if err != nil || !slices.Equal(removed, []string{k1.active}) {
-		t.Errorf("ForgetOldKeys = %v, %v", removed, err)
+		t.Errorf("Rotate = %v, %v", removed, err)
 	}
 	if err := RegisterKeys(ctx, pool, k2); err != nil {
 		t.Error(err)
@@ -189,15 +191,98 @@ func TestRegisterKeys(t *testing.T) {
 	}
 }
 
+func noop(context.Context, pgx.Tx) error { return nil }
+
+// Rotate 之後，還在使用舊金鑰的副本不能再加密；進行中的加密會先完成，Rotate 才開始重新加密。
+func TestRotateStopsOldKey(t *testing.T) {
+	pool := migrated.NewPool(t)
+	ctx := t.Context()
+	k12, k21 := ring(t, testKey(1), testKey(2)), ring(t, testKey(2), testKey(1))
+	for _, k := range []*Keyring{k12, k21} {
+		if err := RegisterKeys(ctx, pool, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := k12.Encrypt(ctx, tx, ref, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var committed atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		_, err := Rotate(ctx, pool, k21, func(context.Context, pgx.Tx) error {
+			if !committed.Load() {
+				return errors.New("re-encryption started before the write finished")
+			}
+			return nil
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Rotate did not wait for the write: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	committed.Store(true)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	encrypt := func(k *Keyring) error {
+		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			_, err := k.Encrypt(ctx, tx, ref, []byte("x"))
+			return err
+		})
+	}
+	if err := encrypt(k12); !errors.Is(err, ErrKeyRetired) {
+		t.Errorf("old key err = %v, want ErrKeyRetired", err)
+	}
+	if err := encrypt(k21); err != nil {
+		t.Errorf("new key err = %v", err)
+	}
+	// 以相反的順序執行時，登記不會變成空的。
+	if _, err := Rotate(ctx, pool, k12, noop); err != nil {
+		t.Fatal(err)
+	}
+	if err := encrypt(k12); err != nil {
+		t.Errorf("active key after the second rotation err = %v", err)
+	}
+	if err := encrypt(k21); !errors.Is(err, ErrKeyRetired) {
+		t.Errorf("retired key err = %v, want ErrKeyRetired", err)
+	}
+}
+
 // 以不同金鑰同時第一次啟動的副本，只有一個成功。
 func TestRegisterKeysConcurrent(t *testing.T) {
 	pool := migrated.NewPool(t)
-	const n = 8
-	errs := make(chan error, n)
-	for i := range byte(n) {
-		k := ring(t, testKey(i+1))
-		go func() { errs <- RegisterKeys(t.Context(), pool, k) }()
+	// 先建立所有連線並同時放行，否則會被建立連線的時間錯開，沒有鎖也不會重疊。
+	n := int(pool.Config().MaxConns)
+	conns := make([]*pgxpool.Conn, n)
+	for i := range conns {
+		var err error
+		if conns[i], err = pool.Acquire(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
+	for _, c := range conns {
+		c.Release()
+	}
+	begin := make(chan struct{})
+	errs := make(chan error, n)
+	for i := range n {
+		k := ring(t, testKey(byte(i+1)))
+		go func() {
+			<-begin
+			errs <- RegisterKeys(t.Context(), pool, k)
+		}()
+	}
+	close(begin)
 	ok := 0
 	for range n {
 		err := <-errs

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elleryq/playcue/internal/secret"
@@ -41,32 +42,35 @@ func (c *SecretReencryptCmd) Run(g *Globals, logger *slog.Logger) error {
 	if err := store.CheckMigrations(ctx, pool); err != nil {
 		return err
 	}
-	if err := secret.RegisterKeys(ctx, pool, keys); err != nil {
-		return err
-	}
 	return reencrypt(ctx, pool, keys, settings.NewDefaultRegistry(), logger)
 }
 
-// reencrypt 重新加密所有存放密文的資料表，全部成功後才刪除舊金鑰的登記。
+// reencrypt 在一個交易中重新加密所有存放密文的資料表，並移除舊金鑰的登記。
 func reencrypt(ctx context.Context, pool *pgxpool.Pool, keys *secret.Keyring, reg *settings.Registry, logger *slog.Logger) error {
 	// 新增存放密文的資料表時加在這裡。
-	for _, t := range []struct {
+	tables := []struct {
 		name string
-		run  func(context.Context) (int, error)
+		run  func(context.Context, pgx.Tx) (int, error)
 	}{
 		{"settings", settings.NewStore(reg, pool, keys, logger).Reencrypt},
-	} {
-		n, err := t.run(ctx)
-		if err != nil {
-			return fmt.Errorf("re-encrypt %s: %w", t.name, err)
-		}
-		logger.Info("re-encrypted secrets", "table", t.name, "count", n)
 	}
-	removed, err := secret.ForgetOldKeys(ctx, pool, keys)
+	counts := make([]any, 0, 2*len(tables))
+	removed, err := secret.Rotate(ctx, pool, keys, func(ctx context.Context, tx pgx.Tx) error {
+		var errs []error
+		for _, t := range tables {
+			n, err := t.run(ctx, tx)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("re-encrypt %s: %w", t.name, err))
+			}
+			counts = append(counts, t.name, n)
+		}
+		return errors.Join(errs...)
+	})
 	if err != nil {
 		return err
 	}
-	logger.Info("all secrets use the first encryption key; the other keys can be removed from the configuration", "removed_key_ids", removed)
+	logger.Info("all secrets use the first encryption key; the other keys can be removed from the configuration",
+		"removed_key_ids", removed, slog.Group("reencrypted", counts...))
 	return nil
 }
 

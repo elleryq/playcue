@@ -155,6 +155,12 @@ func secretRef(key string) secret.Ref { return secret.Ref{Type: "setting", ID: k
 // isEmpty 回傳值是否為 null 或空字串；加密的設定沒有值時不加密。
 func isEmpty(v any) bool { return v == nil || v == "" }
 
+// isPlaceholder 回傳輸入是否為表示「不變」的 secret.Placeholder。
+func isPlaceholder(raw json.RawMessage) bool {
+	var v string
+	return json.Unmarshal(raw, &v) == nil && v == secret.Placeholder
+}
+
 // decrypt 解密並驗證加密的設定。錯誤不包含值的內容。
 func (s *Store) decrypt(d *Definition, raw json.RawMessage) (any, error) {
 	var stored *string
@@ -175,46 +181,49 @@ func (s *Store) decrypt(d *Definition, raw json.RawMessage) (any, error) {
 	return v, nil
 }
 
-// Reencrypt 以第一把金鑰重新加密所有加密的設定，回傳修改的數量。任一個失敗時全部都不修改。
-func (s *Store) Reencrypt(ctx context.Context) (int, error) {
-	n := 0
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := db.New(tx)
-		rows, err := q.LockSettings(ctx)
-		if err != nil {
-			return fmt.Errorf("list settings: %w", err)
-		}
-		for _, row := range rows {
-			// 沒有註冊的設定（例如其他版本寫入的）是密文時也要重新加密。
-			if d, ok := s.reg.byKey[row.Key]; ok && !d.Encrypted {
-				continue
-			}
-			var stored string
-			if json.Unmarshal(row.Value, &stored) != nil || !secret.IsCiphertext(stored) {
-				continue
-			}
-			out, changed, err := s.keys.Reencrypt(secretRef(row.Key), stored)
-			if err != nil {
-				return fmt.Errorf("setting %s: %w", row.Key, err)
-			}
-			if !changed {
-				continue
-			}
-			value, err := json.Marshal(out)
-			if err != nil {
-				return err
-			}
-			if err := q.ReplaceSettingCiphertext(ctx, db.ReplaceSettingCiphertextParams{Key: row.Key, Value: value}); err != nil {
-				return fmt.Errorf("setting %s: %w", row.Key, err)
-			}
-			n++
-		}
-		return nil
-	})
+// Reencrypt 在 secret.Rotate 的交易中以第一把金鑰重新加密所有加密的設定，回傳修改的數量。
+// 有任何值無法處理時回傳列出全部設定的錯誤（不包含值），呼叫端要 rollback。
+func (s *Store) Reencrypt(ctx context.Context, tx pgx.Tx) (int, error) {
+	q := db.New(tx)
+	rows, err := q.LockSettings(ctx)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("list settings: %w", err)
 	}
-	return n, nil
+	n := 0
+	var errs []error
+	for _, row := range rows {
+		d, registered := s.reg.byKey[row.Key]
+		if registered && !d.Encrypted {
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(row.Value, &value); err != nil {
+			return 0, fmt.Errorf("setting %s: %w", row.Key, err)
+		}
+		stored, _ := value.(string)
+		// 沒有註冊的設定（例如其他版本寫入的）是密文時也要重新加密；加密的設定只有沒有值時可以略過，明文或
+		// 不認得的版本由下面的解密回報錯誤。
+		if isEmpty(value) || (!registered && !secret.IsCiphertext(stored)) {
+			continue
+		}
+		out, changed, err := s.keys.Reencrypt(secretRef(row.Key), stored)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("setting %s: %w", row.Key, err))
+			continue
+		}
+		if !changed {
+			continue
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return 0, err
+		}
+		if err := q.ReplaceSettingCiphertext(ctx, db.ReplaceSettingCiphertextParams{Key: row.Key, Value: b}); err != nil {
+			return 0, fmt.Errorf("setting %s: %w", row.Key, err)
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
 }
 
 // List 依註冊順序回傳設定目前的值；category 為空字串時回傳全部。加密的設定有值時是
@@ -249,6 +258,7 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 	invalid := ValidationError{}
 	// 寫入重新 marshal 的值，而不是原始輸入，確保存進資料庫的是正規化的 JSON。
 	encoded := make(map[string]json.RawMessage, len(values))
+	var encrypt []string // encoded 中要加密的設定
 	for key, raw := range values {
 		d, ok := s.reg.byKey[key]
 		switch {
@@ -256,6 +266,8 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 			invalid[key] = ErrUnknownSetting.Error()
 		case d.ReadOnly:
 			invalid[key] = ErrReadOnly.Error()
+		case d.Encrypted && isPlaceholder(raw):
+			// 不變；不經過 Check，它不是實際的值。
 		default:
 			v, err := d.decode(raw)
 			if err == nil && d.CheckSet != nil {
@@ -265,23 +277,13 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 				invalid[key] = err.Error()
 				continue
 			}
-			if d.Encrypted && v == secret.Placeholder {
-				continue
-			}
 			b, err := json.Marshal(v)
 			if err != nil {
 				invalid[key] = err.Error()
 				continue
 			}
 			if d.Encrypted && !isEmpty(v) {
-				// 沒有金鑰是部署的問題，不是輸入的錯誤。
-				c, err := s.keys.Encrypt(secretRef(key), b)
-				if err != nil {
-					return fmt.Errorf("set setting %s: %w", key, err)
-				}
-				if b, err = json.Marshal(c); err != nil {
-					return fmt.Errorf("set setting %s: %w", key, err)
-				}
+				encrypt = append(encrypt, key)
 			}
 			encoded[key] = b
 		}
@@ -291,6 +293,16 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := db.New(tx)
+		// 加密會鎖住金鑰的登記，要在鎖住設定的資料列之前。
+		for _, key := range encrypt {
+			c, err := s.keys.Encrypt(ctx, tx, secretRef(key), encoded[key])
+			if err != nil {
+				return fmt.Errorf("set setting %s: %w", key, err)
+			}
+			if encoded[key], err = json.Marshal(c); err != nil {
+				return fmt.Errorf("set setting %s: %w", key, err)
+			}
+		}
 		// 依名稱排序，多個交易同時修改時以相同順序取得 row lock。
 		for _, key := range slices.Sorted(maps.Keys(encoded)) {
 			if err := q.UpsertSetting(ctx, db.UpsertSettingParams{Key: key, Value: encoded[key]}); err != nil {
