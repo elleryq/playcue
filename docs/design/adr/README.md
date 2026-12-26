@@ -59,3 +59,4 @@
 | [0043](0043-secret-encryption.md) | 機密欄位以 AES-256-GCM 加密，金鑰由啟動設定提供，資料庫登記使用中的金鑰 | 已採用 |
 | [0044](0044-credentials.md) | credential：內建類型定義在程式中，整個 inputs 視為機密，擁有者以角色指派表示 | 已採用 |
 | [0045](0045-static-inventory.md) | 靜態 inventory：host 與 group 的權限來自 inventory，變數依 PyYAML 的規則解析，寫入時鎖住 inventory | 已採用 |
+| [0046](0046-git-checkout-snapshot-format.md) | 以 go-git 只取得需要的 commit，快照是 gzip 壓縮的 tar，存成 large object | 已採用 |

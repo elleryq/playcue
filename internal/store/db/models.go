@@ -7,6 +7,8 @@ package db
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type ActivityStream struct {
@@ -126,6 +128,18 @@ type Organization struct {
 	Modified     time.Time
 	CreatedByID  *int64
 	ModifiedByID *int64
+}
+
+type ProjectSnapshot struct {
+	ID           int64
+	ProjectID    int64
+	Revision     string
+	Requirements string
+	Data         pgtype.Uint32
+	Size         int64
+	Digest       []byte
+	Created      time.Time
+	LastUsed     time.Time
 }
 
 type RoleDefinition struct {

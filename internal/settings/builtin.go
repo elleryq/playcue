@@ -50,6 +50,18 @@ func NewDefaultRegistry() *Registry {
 			Label:      "Activity Stream Retention Days",
 			Help:       "Number of days to keep activity stream entries. Older entries are deleted. 0 keeps them forever.",
 		},
+		// project 快照（ADR 0046）。
+		Definition{
+			Key:      ProjectSnapshotRetention,
+			Category: CategorySystem,
+			Type:     Int,
+			Default:  int64(5),
+			Min:      new(int64(1)),
+			Max:      new(int64(1000)),
+			Label:    "Project Snapshot Retention",
+			Help: "Number of recently used snapshots to keep for each project. Older snapshots are deleted, except those used within the last day. " +
+				"A deleted snapshot is created again when it is needed.",
+		},
 		// 驗證（ADR 0024）。名稱、範圍與說明沿用 AWX。
 		Definition{
 			Key:      "SESSION_COOKIE_AGE",
@@ -151,6 +163,9 @@ func checkTrustedOrigins(v any) error {
 
 // ActivityRetentionDays 是稽核紀錄的保留天數；0 表示永久保留。
 const ActivityRetentionDays = "ACTIVITY_STREAM_RETENTION_DAYS"
+
+// ProjectSnapshotRetention 是每個 project 保留的快照數量。
+const ProjectSnapshotRetention = "PROJECT_SNAPSHOT_RETENTION"
 
 // AccessTokenExpireSeconds 是 OAUTH2_PROVIDER 中 token 的有效秒數，從建立時起算。
 const AccessTokenExpireSeconds = "ACCESS_TOKEN_EXPIRE_SECONDS"

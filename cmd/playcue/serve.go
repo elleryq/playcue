@@ -26,6 +26,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
+	"github.com/elleryq/playcue/internal/snapshot"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/worker"
 )
@@ -141,8 +142,12 @@ func lead(ctx context.Context, pool *pgxpool.Pool, st *settings.Store, sessions 
 	cleaner := &audit.Cleaner{Conn: pool, Logger: logger, Retention: func(ctx context.Context) (int64, error) {
 		return st.Int(ctx, settings.ActivityRetentionDays)
 	}}
+	snapshots := &snapshot.Cleaner{Store: snapshot.NewPostgres(pool), Logger: logger, Keep: func(ctx context.Context) (int64, error) {
+		return st.Int(ctx, settings.ProjectSnapshotRetention)
+	}}
 	var wg sync.WaitGroup
 	wg.Go(func() { reaper.Run(ctx) })
+	wg.Go(func() { snapshots.Run(ctx, cleanupInterval) })
 	wg.Go(func() { sessions.RunCleanup(ctx, cleanupInterval, logger) })
 	wg.Go(func() { tokens.RunCleanup(ctx, cleanupInterval, logger) })
 	wg.Go(func() { limiter.RunCleanup(ctx, cleanupInterval, logger) })
