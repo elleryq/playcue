@@ -286,11 +286,17 @@ func (e *Edit) checkHost(ctx context.Context, h *Host, current string) error {
 			return err
 		}
 		vars["ansible_ssh_port"] = port
-		b, err := json.Marshal(vars)
-		if err != nil {
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(vars); err != nil {
 			return err
 		}
-		h.Variables = string(b)
+		h.Variables = strings.TrimSpace(b.String())
+		// 展開 alias 後可能超過上限：存入之後無法解析，整個 inventory 都不能使用。
+		if _, err := ParseVariables(h.Variables); err != nil {
+			return core.FieldError("variables", err.Error())
+		}
 	}
 	if h.Name == current {
 		return nil

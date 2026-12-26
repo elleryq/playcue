@@ -183,6 +183,16 @@ func TestHostNames(t *testing.T) {
 	for name, msg := range map[string]string{"web": "A Host with that name", "db": "Group with this Name", "all": "Invalid group name", "_meta": "Invalid group name"} {
 		e.wantError(group(name), msg)
 	}
+	// 帶 port 時存入的是展開後的內容，大小也要符合上限。
+	big := "a: &a " + strings.Repeat("x", 200000) + "\nb: [*a, *a, *a, *a, *a, *a]"
+	e.wantError(e.edit(func(ctx context.Context, ed *Edit) error {
+		_, err := ed.CreateHost(ctx, Host{Name: "big:22", Variables: big})
+		return err
+	}), "exceed the maximum size")
+	e.host("big", big)
+	if _, err := e.svc.Data(t.Context(), e.inv.ID, DataOptions{HostVars: true, Disabled: true}); err != nil {
+		t.Errorf("data = %v", err)
+	}
 	// 修改為目前的名稱（加上 port）不是重複。
 	e.must(e.edit(func(ctx context.Context, ed *Edit) error {
 		got, err := ed.UpdateHost(ctx, h.ID, HostChanges{Name: new("web:2200")})
