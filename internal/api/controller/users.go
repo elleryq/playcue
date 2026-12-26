@@ -12,6 +12,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/secret"
 )
 
 // user 是列表中的使用者、它的共同欄位與是否為 Platform Auditor。
@@ -49,7 +50,7 @@ const (
 	maxUsername, maxName  = 150, 150
 	maxEmail, maxPassword = 254, 128
 	// encryptedPassword 是 AWX 輸出密碼的值；輸入這個值表示不修改。
-	encryptedPassword = "$encrypted$"
+	encryptedPassword = secret.Placeholder
 	usernameHelp      = "Required. 150 characters or fewer. Letters, digits and @/./+/-/_ only."
 	superuserHelp     = "Designates that this user has all permissions without explicitly assigning them."
 	msgPasswordNew    = "Password required for new User."

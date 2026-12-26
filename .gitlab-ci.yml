@@ -156,6 +156,7 @@ collection-compat:
     - .venv/bin/pip install --quiet "ansible-core==${ANSIBLE_CORE_VERSION}" "requests==${REQUESTS_VERSION}"
     - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
     - make build
+    - export PLAYCUE_ENCRYPTION_KEYS="$(head -c 32 /dev/urandom | base64)"
     - ./bin/playcue migrate
     - PLAYCUE_USER_PASSWORD="$PLAYCUE_COMPAT_PASSWORD" ./bin/playcue user create --superuser --username "$PLAYCUE_COMPAT_USERNAME"
     - ./bin/playcue serve --role api --listen 127.0.0.1:8080 >playcue.log 2>&1 &

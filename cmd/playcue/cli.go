@@ -17,6 +17,7 @@ type CLI struct {
 	Serve   ServeCmd   `cmd:"" help:"Run the Playcue server."`
 	Migrate MigrateCmd `cmd:"" help:"Apply database migrations."`
 	User    UserCmd    `cmd:"" help:"Manage users."`
+	Secret  SecretCmd  `cmd:"" help:"Manage encrypted secrets."`
 	Version VersionCmd `cmd:"" help:"Print version information."`
 }
 
@@ -27,6 +28,8 @@ type Globals struct {
 	LogFormat string          `help:"Log format (${enum})." env:"PLAYCUE_LOG_FORMAT" enum:"json,text" default:"json"`
 
 	DatabaseURL string `help:"PostgreSQL connection string (URL or key=value). Can also be read from the file named by $PLAYCUE_DATABASE_URL_FILE." env:"PLAYCUE_DATABASE_URL" placeholder:"URL"`
+	// 金鑰放在命令列會出現在行程列表中，說明中建議改用環境變數或檔案。
+	EncryptionKeys string `help:"Keys that encrypt secrets in the database: base64-encoded 32 byte keys separated by whitespace or commas. The first one encrypts, the others only decrypt. Required by serve. Prefer $PLAYCUE_ENCRYPTION_KEYS or $PLAYCUE_ENCRYPTION_KEYS_FILE: a key on the command line is visible to other users." env:"PLAYCUE_ENCRYPTION_KEYS" placeholder:"KEYS"`
 }
 
 // parse 解析命令列參數，並依旗標、環境變數、設定檔、預設值的優先順序合併設定。

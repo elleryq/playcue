@@ -22,6 +22,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/worker"
@@ -66,6 +67,10 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 	logger = logger.With("role", c.Role, "node", node)
 	logger.Info("starting playcue", "version", resolveVersion())
 
+	keys, err := g.keyring()
+	if err != nil {
+		return err
+	}
 	pool, err := store.Open(ctx, g.DatabaseURL)
 	if err != nil {
 		return err
@@ -76,7 +81,11 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) error {
 		return err
 	}
 
-	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
+	if err := secret.RegisterKeys(ctx, pool, keys); err != nil {
+		return err
+	}
+
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, keys, logger)
 	sessions := auth.NewSessions(pool, c.SessionCookieSecure)
 	tokens := auth.NewTokens(pool, st)
 	limiter := auth.NewLimiter(pool, logger)

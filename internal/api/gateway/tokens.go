@@ -7,10 +7,11 @@ import (
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/api/tokenapi"
+	"github.com/elleryq/playcue/internal/secret"
 )
 
 // encrypted 是 django-ansible-base 的 ENCRYPTED_STRING：token 的值只在建立時輸出。
-const encrypted = "$encrypted$"
+const encrypted = secret.Placeholder
 
 type tokenSummary struct {
 	ModifiedBy *userSummary `json:"modified_by,omitempty"`

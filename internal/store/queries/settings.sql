@@ -15,3 +15,10 @@ DELETE FROM settings WHERE key = $1;
 -- name: GetSettings :many
 -- 一次讀取多個設定（沒有修改過的設定不在結果中）。
 SELECT key, value, modified FROM settings WHERE key = ANY(@keys::text[]);
+
+-- name: LockSettings :many
+SELECT key, value, modified FROM settings ORDER BY key FOR UPDATE;
+
+-- name: ReplaceSettingCiphertext :exec
+-- 重新加密，內容沒有改變，所以不更新 modified。
+UPDATE settings SET value = @value WHERE key = @key;

@@ -16,7 +16,7 @@ func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	logger := slog.New(slog.DiscardHandler)
 	pool := migrated.NewPool(t)
-	return NewStore(newTestRegistry(t), pool, logger)
+	return NewStore(newTestRegistry(t), pool, nil, logger)
 }
 
 func raw(s string) json.RawMessage { return json.RawMessage(s) }
@@ -287,7 +287,7 @@ func TestStoreBools(t *testing.T) {
 		Definition{Key: "N", Category: "system", Type: Int, Default: 0},
 	)
 	pool := migrated.NewPool(t)
-	s := NewStore(r, pool, slog.New(slog.DiscardHandler))
+	s := NewStore(r, pool, nil, slog.New(slog.DiscardHandler))
 
 	got, err := s.Bools(ctx, "A", "B", "C")
 	if err != nil || !reflect.DeepEqual(got, []bool{true, false, true}) {

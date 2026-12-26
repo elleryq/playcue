@@ -19,7 +19,7 @@ func newTestHandler(t *testing.T, withDB bool) http.Handler {
 	o := Options{Version: "1.2.3", Node: "node-1", Logger: logger}
 	if withDB {
 		pool := migrated.NewPool(t)
-		o.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
+		o.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, nil, logger)
 	}
 	return NewHandler(o)
 }

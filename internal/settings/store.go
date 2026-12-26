@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/store/db"
 )
 
@@ -60,6 +61,7 @@ func (v Value) IsDefault() bool { return v.Modified == nil }
 type Store struct {
 	reg    *Registry
 	pool   *pgxpool.Pool
+	keys   *secret.Keyring
 	logger *slog.Logger
 
 	// warned 記錄已經警告過的無效值（key → 原始 JSON），同一筆值只警告一次。
@@ -67,9 +69,9 @@ type Store struct {
 	warned map[string]string
 }
 
-// NewStore 建立 Store。
-func NewStore(reg *Registry, pool *pgxpool.Pool, logger *slog.Logger) *Store {
-	return &Store{reg: reg, pool: pool, logger: logger, warned: map[string]string{}}
+// NewStore 建立 Store。keys 為 nil 時不能讀寫加密的設定。
+func NewStore(reg *Registry, pool *pgxpool.Pool, keys *secret.Keyring, logger *slog.Logger) *Store {
+	return &Store{reg: reg, pool: pool, keys: keys, logger: logger, warned: map[string]string{}}
 }
 
 // Registry 回傳設定的註冊表。
@@ -130,6 +132,14 @@ func (s *Store) resolve(d *Definition, row *db.Setting) (Value, error) {
 	if row == nil {
 		return Value{Key: d.Key, Value: cloneValue(d.Default)}, nil
 	}
+	if d.Encrypted {
+		v, err := s.decrypt(d, row.Value)
+		if err != nil {
+			s.warnInvalid(d, row.Value, err)
+			return Value{}, fmt.Errorf("stored setting %s is invalid: %w", d.Key, err)
+		}
+		return Value{Key: d.Key, Value: v, Modified: &row.Modified}, nil
+	}
 	if d.NoFallback {
 		if _, err := d.decode(row.Value); err != nil {
 			s.warnInvalid(d, row.Value, err)
@@ -139,7 +149,76 @@ func (s *Store) resolve(d *Definition, row *db.Setting) (Value, error) {
 	return s.value(d, *row), nil
 }
 
-// List 依註冊順序回傳設定目前的值；category 為空字串時回傳全部。
+// secretRef 是加密的設定綁定的欄位。
+func secretRef(key string) secret.Ref { return secret.Ref{Type: "setting", ID: key, Field: "value"} }
+
+// isEmpty 回傳值是否為 null 或空字串；加密的設定沒有值時不加密。
+func isEmpty(v any) bool { return v == nil || v == "" }
+
+// decrypt 解密並驗證加密的設定。錯誤不包含值的內容。
+func (s *Store) decrypt(d *Definition, raw json.RawMessage) (any, error) {
+	var stored *string
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return nil, secret.ErrDecrypt
+	}
+	if stored != nil && *stored != "" {
+		plain, err := s.keys.Decrypt(secretRef(d.Key), *stored)
+		if err != nil {
+			return nil, err
+		}
+		raw = plain
+	}
+	v, err := d.decode(raw)
+	if err != nil {
+		return nil, errors.New("decrypted value does not match the definition")
+	}
+	return v, nil
+}
+
+// Reencrypt 以第一把金鑰重新加密所有加密的設定，回傳修改的數量。任一個失敗時全部都不修改。
+func (s *Store) Reencrypt(ctx context.Context) (int, error) {
+	n := 0
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := db.New(tx)
+		rows, err := q.LockSettings(ctx)
+		if err != nil {
+			return fmt.Errorf("list settings: %w", err)
+		}
+		for _, row := range rows {
+			// 沒有註冊的設定（例如其他版本寫入的）是密文時也要重新加密。
+			if d, ok := s.reg.byKey[row.Key]; ok && !d.Encrypted {
+				continue
+			}
+			var stored string
+			if json.Unmarshal(row.Value, &stored) != nil || !secret.IsCiphertext(stored) {
+				continue
+			}
+			out, changed, err := s.keys.Reencrypt(secretRef(row.Key), stored)
+			if err != nil {
+				return fmt.Errorf("setting %s: %w", row.Key, err)
+			}
+			if !changed {
+				continue
+			}
+			value, err := json.Marshal(out)
+			if err != nil {
+				return err
+			}
+			if err := q.ReplaceSettingCiphertext(ctx, db.ReplaceSettingCiphertextParams{Key: row.Key, Value: value}); err != nil {
+				return fmt.Errorf("setting %s: %w", row.Key, err)
+			}
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// List 依註冊順序回傳設定目前的值；category 為空字串時回傳全部。加密的設定有值時是
+// secret.Placeholder，不解密。
 func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 	rows, err := db.New(s.pool).ListSettings(ctx)
 	if err != nil {
@@ -165,7 +244,7 @@ func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 }
 
 // Set 在同一個交易中修改多個設定。任一個設定驗證失敗時，全部都不修改，
-// 並回傳列出所有錯誤的 ValidationError。
+// 並回傳列出所有錯誤的 ValidationError。加密的設定是 secret.Placeholder 時不修改它。
 func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) error {
 	invalid := ValidationError{}
 	// 寫入重新 marshal 的值，而不是原始輸入，確保存進資料庫的是正規化的 JSON。
@@ -186,10 +265,23 @@ func (s *Store) Set(ctx context.Context, values map[string]json.RawMessage) erro
 				invalid[key] = err.Error()
 				continue
 			}
+			if d.Encrypted && v == secret.Placeholder {
+				continue
+			}
 			b, err := json.Marshal(v)
 			if err != nil {
 				invalid[key] = err.Error()
 				continue
+			}
+			if d.Encrypted && !isEmpty(v) {
+				// 沒有金鑰是部署的問題，不是輸入的錯誤。
+				c, err := s.keys.Encrypt(secretRef(key), b)
+				if err != nil {
+					return fmt.Errorf("set setting %s: %w", key, err)
+				}
+				if b, err = json.Marshal(c); err != nil {
+					return fmt.Errorf("set setting %s: %w", key, err)
+				}
 			}
 			encoded[key] = b
 		}
@@ -277,7 +369,17 @@ func get[T any](ctx context.Context, s *Store, key string, want Type) (T, error)
 
 // value 解析資料庫中的值。值不符合目前的定義時（例如升級後定義改變），
 // 改用預設值，避免一筆舊資料讓整個功能無法運作；同一筆值只警告一次。
+//
+// 加密的設定不解密，有值時是 secret.Placeholder。
 func (s *Store) value(d *Definition, row db.Setting) Value {
+	if d.Encrypted {
+		v := Value{Key: d.Key, Value: secret.Placeholder, Modified: &row.Modified}
+		var stored any
+		if json.Unmarshal(row.Value, &stored) == nil && isEmpty(stored) {
+			v.Value = stored
+		}
+		return v
+	}
 	v, err := d.decode(row.Value)
 	if err != nil {
 		s.warnInvalid(d, row.Value, err)
@@ -289,7 +391,7 @@ func (s *Store) value(d *Definition, row db.Setting) Value {
 func (s *Store) warnInvalid(d *Definition, raw json.RawMessage, err error) {
 	key := d.Key
 	msg := "stored setting is invalid; using default until it is changed or reset"
-	if d.NoFallback {
+	if d.NoFallback || d.Encrypted {
 		msg = "stored setting is invalid; operations that need it fail until it is changed or reset"
 	}
 	s.mu.Lock()

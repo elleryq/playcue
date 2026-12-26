@@ -25,7 +25,7 @@ Playcue 的最小部署（[ADR 0004](../../docs/design/adr/0004-control-plane-ru
 
 ```sh
 cd deploy/compose
-./gen-certs.sh        # 產生 certs/：CA、exec 與 playcue 的憑證、工作簽章金鑰
+./gen-certs.sh        # 產生 certs/：CA、exec 與 playcue 的憑證、工作簽章金鑰；.env：加密機密欄位的金鑰
 docker compose up -d --build
 curl http://127.0.0.1:8080/api/v2/ping/
 
@@ -86,6 +86,22 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 
 同一個 node ID 在 mesh 上只能有一個節點。之後 `serve` 加入 mesh 時，要和整合測試使用不同的 node ID 與憑證。
 
+## 加密機密欄位的金鑰
+
+資料庫中的機密欄位以 `PLAYCUE_ENCRYPTION_KEYS` 加密（[ADR 0043](../../docs/design/adr/0043-secret-encryption.md)），沒有設定時 `serve` 拒絕啟動。值是 base64 編碼的 32 位元組隨機金鑰（`openssl rand -base64 32`）；正式環境改用 `PLAYCUE_ENCRYPTION_KEYS_FILE` 從 secret 讀取。
+
+- 所有副本要使用相同的金鑰。資料庫會登記用過的金鑰，設定中少了任何一把時 `serve` 拒絕啟動。
+- 金鑰遺失時，資料庫中的機密無法還原。備份時要另外保管金鑰，不要與資料庫備份放在一起。
+
+更換金鑰時不必停機，多把金鑰以逗號或空白分隔，第一把用來加密，其他的只用來解密：
+
+1. 改成 `舊,新`，更新所有副本。
+2. 改成 `新,舊`，更新所有副本。
+3. 所有副本都更新之後，執行 `playcue secret reencrypt`（這個範例是 `docker compose run --rm migrate secret reencrypt`）。
+4. 改成 `新`，更新所有副本。
+
+舊的金鑰已經外洩時，也要更換機密本身：取得舊備份的人仍能解密。
+
 ## 驗證失敗的 log 與鎖定
 
 - 驗證失敗時，playcue 記一筆 warning，內容是帳號、驗證方式與來源位址，不記密碼（ADR 0041）。使用者偶爾把密碼打在帳號欄位，所以 log 中的帳號可能含有密碼，要限制 log 的存取權限。同一個帳號從同一個位址的失敗，每個副本每分鐘只記一筆，之後再記時附上略過的次數（`suppressed`）。相關的 log：
@@ -100,5 +116,5 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 ```sh
 docker compose down -v      # 連同 PostgreSQL 與 EE 映像檔的 volume
 docker rmi playcue:compose playcue-exec:compose
-rm -rf certs
+rm -rf certs .env           # 保留資料庫時不要刪除 .env，否則無法解密其中的機密
 ```

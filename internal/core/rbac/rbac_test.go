@@ -30,7 +30,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	pool := migrated.NewPool(t)
 	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
-	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil)
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil, nil)
 	return &env{t: t, pool: pool, ids: identity.New(pool, password.New(fast, 0), nil), rbac: rbac.New(pool, st), settings: st}
 }
 
