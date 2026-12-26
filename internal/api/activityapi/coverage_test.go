@@ -78,6 +78,26 @@ func (f *fixture) token() string {
 	return apitest.ID(id)
 }
 
+// machine 是建立 Machine credential 的請求內容。
+func (f *fixture) machine() obj {
+	f.T.Helper()
+	var typ int64
+	if err := f.Pool.QueryRow(f.T.Context(), "SELECT id FROM credential_types WHERE namespace = 'ssh'").Scan(&typ); err != nil {
+		f.T.Fatal(err)
+	}
+	return obj{"name": f.name(), "credential_type": typ, "inputs": obj{"password": "s3cret"}}
+}
+
+func (f *fixture) credential() (string, obj) {
+	f.T.Helper()
+	body := f.machine()
+	body["organization"] = f.OrgA.ID
+	if rec := f.Do(&f.Super, http.MethodPost, "/api/v2/credentials/", body); rec.Code != http.StatusCreated {
+		f.T.Fatalf("create credential = %d %s", rec.Code, rec.Body)
+	}
+	return f.lastID("credentials"), body
+}
+
 func (f *fixture) lastID(table string) string {
 	f.T.Helper()
 	var id int64
@@ -202,6 +222,47 @@ var writes = map[string]write{
 		}
 		return f.lastID("role_team_assignments"), nil
 	}, []string{"disassociate team"}},
+
+	"POST credentials/": {noKey(func(f *fixture) any {
+		body := f.machine()
+		body["organization"] = f.OrgA.ID
+		return body
+	}), []string{"create credential"}},
+	"POST credentials/#user": {noKey(func(f *fixture) any {
+		body := f.machine()
+		body["user"] = f.user().ID
+		return body
+	}), []string{"create credential", "associate user"}},
+	"PUT credentials/{key}/": {func(f *fixture) (string, any) {
+		key, body := f.credential()
+		body["inputs"] = obj{"password": "new"}
+		return key, body
+	}, []string{"update credential"}},
+	"PATCH credentials/{key}/": {func(f *fixture) (string, any) {
+		key, _ := f.credential()
+		return key, obj{"name": f.name()}
+	}, []string{"update credential"}},
+	"DELETE credentials/{key}/": {func(f *fixture) (string, any) {
+		key, _ := f.credential()
+		return key, nil
+	}, []string{"delete credential"}},
+	"DELETE organizations/{key}/#credentials": {func(f *fixture) (string, any) {
+		body, o := f.machine(), f.org()
+		body["organization"] = o.ID
+		if rec := f.Do(&f.Super, http.MethodPost, "/api/v2/credentials/", body); rec.Code != http.StatusCreated {
+			f.T.Fatalf("create credential = %d %s", rec.Code, rec.Body)
+		}
+		return apitest.ID(o.ID), nil
+	}, []string{"delete credential", "delete organization"}},
+	"POST organizations/{key}/credentials/": {func(f *fixture) (string, any) {
+		return apitest.ID(f.OrgA.ID), f.machine()
+	}, []string{"create credential"}},
+	"POST teams/{key}/credentials/": {func(f *fixture) (string, any) {
+		return apitest.ID(f.team().ID), f.machine()
+	}, []string{"create credential", "associate team"}},
+	"POST users/{key}/credentials/": {func(f *fixture) (string, any) {
+		return apitest.ID(f.user().ID), f.machine()
+	}, []string{"create credential", "associate user"}},
 }
 
 func associate(object func(*fixture) int64) func(*fixture) (string, any) {
@@ -450,7 +511,7 @@ func TestWriteFailsWithoutActivity(t *testing.T) {
 	f, found := writeEndpoints(t)
 	tables := []string{
 		"users", "organizations", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
-		"role_team_assignments", "tokens", "sessions",
+		"role_team_assignments", "tokens", "sessions", "credentials",
 	}
 	snapshot := func() string {
 		t.Helper()

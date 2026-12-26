@@ -50,6 +50,24 @@ func (s *Service) WithActor(ctx context.Context, rb *rbac.Service, check CreateC
 	})
 }
 
+// Write 在一個交易中執行寫入：以 lock 鎖住物件，再以 FOR SHARE 鎖住 actor 並確認請求的憑證還有效，最後執行
+// fn。鎖的順序因此是物件、使用者（ADR 0031）。fn 要以最新的 actor 重新檢查權限；它的 rb 使用這個交易。rb 必須
+// 已經 PinSettings。
+func (s *Service) Write(ctx context.Context, rb *rbac.Service, lock func(ctx context.Context, tx pgx.Tx) error,
+	fn func(ctx context.Context, tx pgx.Tx, rb *rbac.Service, actor identity.User) error,
+) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := lock(ctx, tx); err != nil {
+			return err
+		}
+		actor, err := s.shareActor(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return fn(ctx, tx, rb.WithTx(tx), actor)
+	})
+}
+
 // shareActor 在交易中以 FOR SHARE 鎖住 actor 並確認請求的憑證還有效，回傳 actor 最新的內容。actor 已被
 // 刪除時回傳 identity.ErrUnknownActor。
 func (s *Service) shareActor(ctx context.Context, tx pgx.Tx) (identity.User, error) {
@@ -84,10 +102,15 @@ func (g Grant) Check(on bool, denied error) UpdateCheck {
 		} else {
 			ok, err = rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)
 		}
-		if err == nil && !ok {
+		switch {
+		case err != nil:
+			return err
+		case !ok:
 			return denied
+		case on:
+			return rb.CheckUserAssignee(ctx, actor, target, g.Role, g.ObjectID)
 		}
-		return err
+		return nil
 	}
 }
 

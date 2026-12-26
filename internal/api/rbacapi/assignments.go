@@ -90,6 +90,7 @@ type assignmentSummary struct {
 var objectPaths = map[string]string{
 	rbac.TypeOrganization: "organizations",
 	rbac.TypeTeam:         "teams",
+	rbac.TypeCredential:   "credentials",
 }
 
 // kind 是指派的對象（使用者或團隊）不同的部分。
@@ -374,7 +375,7 @@ func renderAssignment(c *resource.Context, k *kind, a assignment) any {
 	if a.contentType != nil && a.objectID != nil {
 		j.ObjectID = new(strconv.FormatInt(*a.objectID, 10))
 		if path, ok := objectPaths[*a.contentType]; ok {
-			j.Related.ContentObject = c.URL(path, *a.objectID)
+			j.Related.ContentObject = identityapi.ObjectURL(c, path, *a.objectID)
 		}
 	}
 	return k.render(c, a, j)
@@ -398,6 +399,9 @@ func (s *Server) assign(ctx context.Context, k *kind, p *resource.Payload) (int6
 		// 對象在讀取之後被刪除：與一開始就不存在時相同。
 		p.RefNotFound(k.field, targetID)
 		return 0, p.Err()
+	}
+	if ae, ok := errors.AsType[*rbac.AssigneeError](err); ok {
+		return 0, &resource.BadRequestError{Detail: ae.Message}
 	}
 	if ve, ok := errors.AsType[*core.ValidationError](err); ok && len(ve.Fields) == 0 {
 		// 團隊不能擁有的角色：DAB 在 serializer 的驗證之後才檢查，回應只有訊息的陣列。
@@ -503,7 +507,10 @@ func (s *Server) setTeam(ctx context.Context, targetID int64, g identityapi.Gran
 		if !on {
 			return allowed(rb.CanUnassignTeam(ctx, actor, targetID, g.Role, g.ObjectID))
 		}
-		return allowed(rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID))
+		if err := allowed(rb.CanManageAssignment(ctx, actor, g.Role, g.ObjectID)); err != nil {
+			return err
+		}
+		return rb.CheckTeamAssignee(ctx, targetID, g.Role, g.ObjectID)
 	})
 	return a.ID, err
 }

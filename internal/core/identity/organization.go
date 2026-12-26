@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -78,6 +79,16 @@ func (s *Service) LockOrganization(ctx context.Context, id int64) (Organization,
 	return Organization(row), nil
 }
 
+// ShareOrganization 在交易中擋住組織被刪除，直到交易結束，給之後在組織中建立物件時使用。不存在時回傳
+// organization 的欄位錯誤。
+func (s *Service) ShareOrganization(ctx context.Context, id int64) error {
+	_, err := s.q.KeyShareOrganization(ctx, id)
+	if err = notFound(err); errors.Is(err, core.ErrNotFound) {
+		return core.FieldError("organization", invalidPK(id))
+	}
+	return err
+}
+
 // UpdateOrganization 以 o 的內容更新 id 為 o.ID 的組織。不存在時回傳 core.ErrNotFound。
 func (s *Service) UpdateOrganization(ctx context.Context, actor *int64, o Organization) (Organization, error) {
 	if err := validateOrganization(&o); err != nil {
@@ -105,7 +116,17 @@ func (s *Service) UpdateOrganization(ctx context.Context, actor *int64, o Organi
 	return out, err
 }
 
-// DeleteOrganization 刪除組織，組織下的團隊一併刪除，各有一筆稽核紀錄。不存在時回傳 core.ErrNotFound。
+// deleteChildren 是刪除組織時刪除其他套件的物件的函式，只在初始化套件時由 OnDeleteOrganization 加入。
+var deleteChildren []func(ctx context.Context, tx pgx.Tx, actor *int64, orgID int64) error
+
+// OnDeleteOrganization 註冊 fn，只能在 init 中呼叫。DeleteOrganization 鎖住組織與它的團隊之後，在同一個
+// 交易中呼叫 fn：刪除組織下的物件並記錄。以外鍵 cascade 刪除時不會有稽核紀錄。
+func OnDeleteOrganization(fn func(ctx context.Context, tx pgx.Tx, actor *int64, orgID int64) error) {
+	deleteChildren = append(deleteChildren, fn)
+}
+
+// DeleteOrganization 刪除組織，組織下的團隊與其他物件一併刪除，各有一筆稽核紀錄。不存在時回傳
+// core.ErrNotFound。
 //
 // 先鎖組織、再依 id 的順序鎖它的團隊：鎖住組織後不會有團隊建立在或移到這個組織。
 func (s *Service) DeleteOrganization(ctx context.Context, actor *int64, id int64) error {
@@ -117,6 +138,11 @@ func (s *Service) DeleteOrganization(ctx context.Context, actor *int64, id int64
 		teams, err := s.q.LockOrganizationTeams(ctx, id)
 		if err != nil {
 			return err
+		}
+		for _, fn := range deleteChildren {
+			if err := fn(ctx, tx, actor, id); err != nil {
+				return err
+			}
 		}
 		if err := affected(s.q.DeleteOrganization(ctx, id)); err != nil {
 			return err

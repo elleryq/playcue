@@ -117,20 +117,30 @@ func (k *Keyring) GoString() string { return k.String() }
 // LogValue 不輸出金鑰。
 func (k *Keyring) LogValue() slog.Value { return slog.StringValue(k.String()) }
 
-// Encrypt 以第一把金鑰加密 ref 的值，密文必須在同一個交易 tx 中寫入。
-//
-// 金鑰已經沒有登記時（這個行程的設定比 playcue secret reencrypt 舊）回傳 ErrKeyRetired，否則寫入的密文在
-// 移除舊的金鑰之後無法解密。登記鎖到交易結束；要在鎖住存放密文的資料列之前呼叫，順序與 Rotate 相同。
-func (k *Keyring) Encrypt(ctx context.Context, tx pgx.Tx, ref Ref, plaintext []byte) (string, error) {
+// Hold 在交易 tx 中確認第一把金鑰仍有登記並鎖住登記，直到交易結束。之後要鎖住存放密文的資料列、再呼叫
+// Encrypt 時先呼叫它，鎖的順序才會與 Rotate 相同。金鑰已經沒有登記時回傳 ErrKeyRetired。
+func (k *Keyring) Hold(ctx context.Context, tx pgx.Tx) error {
 	if k == nil {
-		return "", ErrNoKey
+		return ErrNoKey
 	}
 	n, err := db.New(tx).LockEncryptionKey(ctx, k.active)
 	if err != nil {
-		return "", fmt.Errorf("lock encryption key: %w", err)
+		return fmt.Errorf("lock encryption key: %w", err)
 	}
 	if n == 0 {
-		return "", fmt.Errorf("%w: %s", ErrKeyRetired, k.active)
+		return fmt.Errorf("%w: %s", ErrKeyRetired, k.active)
+	}
+	return nil
+}
+
+// Encrypt 以第一把金鑰加密 ref 的值，密文必須在同一個交易 tx 中寫入。
+//
+// 金鑰已經沒有登記時（這個行程的設定比 playcue secret reencrypt 舊）回傳 ErrKeyRetired，否則寫入的密文在
+// 移除舊的金鑰之後無法解密。登記鎖到交易結束；要在鎖住存放密文的資料列之前呼叫（或先呼叫 Hold），
+// 順序與 Rotate 相同。
+func (k *Keyring) Encrypt(ctx context.Context, tx pgx.Tx, ref Ref, plaintext []byte) (string, error) {
+	if err := k.Hold(ctx, tx); err != nil {
+		return "", err
 	}
 	return k.seal(ref, plaintext), nil
 }

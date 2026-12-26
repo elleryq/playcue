@@ -2,8 +2,12 @@ package rbac
 
 import (
 	"context"
+	"errors"
 	"slices"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/identity"
 )
 
@@ -58,4 +62,66 @@ func (s *Service) CanAssignUser(ctx context.Context, actor, target identity.User
 		return false, nil
 	}
 	return s.exists(ctx, func(arg argFunc) string { return coversUserSQL(arg, actor.ID, target.ID) })
+}
+
+// AssigneeError 表示對象不能擁有這個物件上的角色（ADR 0044）。訊息沿用 AWX，由 API 層回 400。
+type AssigneeError struct{ Message string }
+
+func (e *AssigneeError) Error() string { return e.Message }
+
+// CheckUserAssignee 檢查 target 能不能擁有 rd 在物件 objectID 上的角色，與 actor 的權限無關。目前只有
+// credential 有限制：對象要是 credential 的組織的成員；個人的 credential 只有 superuser 能分享給別人。
+// 對象是 superuser 時不限制。不能擁有時回傳 *AssigneeError。
+func (s *Service) CheckUserAssignee(ctx context.Context, actor, target identity.User, rd RoleDefinition, objectID *int64) error {
+	if rd.contentType() != TypeCredential || objectID == nil || target.IsSuperuser {
+		return nil
+	}
+	org, err := s.credentialOrganization(ctx, *objectID)
+	if err != nil {
+		return err
+	}
+	if org == nil {
+		if actor.IsSuperuser || actor.ID == target.ID {
+			return nil
+		}
+		return &AssigneeError{"You cannot grant private credential access to another user"}
+	}
+	ok, err := s.exists(ctx, func(arg argFunc) string {
+		return "SELECT 1 WHERE " + arg(*org) + "::bigint IN (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")"
+	})
+	if err != nil || ok {
+		return err
+	}
+	return &AssigneeError{"You cannot grant credential access to a User not in the credentials' organization"}
+}
+
+// CheckTeamAssignee 同 CheckUserAssignee，對象是團隊：要屬於 credential 的組織，個人的 credential 不能
+// 指派給團隊。
+func (s *Service) CheckTeamAssignee(ctx context.Context, teamID int64, rd RoleDefinition, objectID *int64) error {
+	if rd.contentType() != TypeCredential || objectID == nil {
+		return nil
+	}
+	org, err := s.credentialOrganization(ctx, *objectID)
+	if err != nil {
+		return err
+	}
+	if org != nil {
+		ok, err := s.exists(ctx, func(arg argFunc) string {
+			return "SELECT 1 FROM teams WHERE id = " + arg(teamID) + " AND organization_id = " + arg(*org)
+		})
+		if err != nil || ok {
+			return err
+		}
+	}
+	return &AssigneeError{"You cannot grant credential access to a Team not in the credentials' organization"}
+}
+
+// credentialOrganization 回傳 credential 的組織，個人的為 nil。不存在時是 object_id 的欄位錯誤。
+func (s *Service) credentialOrganization(ctx context.Context, id int64) (*int64, error) {
+	var org *int64
+	err := s.conn.QueryRow(ctx, "SELECT organization_id FROM credentials WHERE id = $1", id).Scan(&org)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, core.FieldError("object_id", invalidPK(id))
+	}
+	return org, err
 }

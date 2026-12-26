@@ -44,6 +44,7 @@ type activityRelated struct {
 	RoleDefinition []string `json:"role_definition,omitempty"`
 	Role           []string `json:"role,omitempty"`
 	Token          []string `json:"o_auth2_access_token,omitempty"`
+	Credential     []string `json:"credential,omitempty"`
 }
 
 type activitySummary struct {
@@ -53,6 +54,7 @@ type activitySummary struct {
 	RoleDefinition []activityObject   `json:"role_definition,omitempty"`
 	Role           []activityObject   `json:"role,omitempty"`
 	Token          []activityToken    `json:"o_auth2_access_token,omitempty"`
+	Credential     []activityObject   `json:"credential,omitempty"`
 	Actor          *activityapi.Actor `json:"actor,omitempty"`
 }
 
@@ -132,6 +134,7 @@ var activitySchema = &query.Schema{
 		activityObjectField("user", audit.TypeUser, "username"),
 		activityObjectField("team", audit.TypeTeam, "name"),
 		activityObjectField("role_definition", audit.TypeRoleDefinition, "name"),
+		activityObjectField("credential", audit.TypeCredential, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
 	},
@@ -166,8 +169,8 @@ func activityFields() []render.Field {
 	)
 }
 
-// registerActivity 掛上 activity_stream/ 與使用者、組織、團隊之下的 activity_stream/（ADR 0033）。
-func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resource.Resource[organization], teams *resource.Resource[team], users *resource.Resource[user]) {
+// registerActivity 掛上 activity_stream/ 與使用者、組織、團隊、credential 之下的 activity_stream/（ADR 0033）。
+func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resource.Resource[organization], teams *resource.Resource[team], users *resource.Resource[user], creds *resource.Resource[cred]) {
 	activity := (&activityapi.Server{
 		DB: s.DB, RBAC: s.RBAC, Path: "activity_stream",
 		ListName: "Activity Stream List", DetailName: "Activity Stream Detail",
@@ -185,6 +188,10 @@ func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resou
 	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[user, activityapi.Entry]{
 		Name: "User Activity Stream List", Parent: users, Child: activity, Path: "activity_stream",
 		Filter: func(u user) query.Cond { return audit.AboutUser(u.ID) },
+	})
+	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[cred, activityapi.Entry]{
+		Name: "Credential Activity Stream List", Parent: creds, Child: activity, Path: "activity_stream",
+		Filter: func(c cred) query.Cond { return audit.ObjectIs(audit.TypeCredential, c.ID) },
 	})
 }
 
@@ -235,6 +242,9 @@ func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	case audit.TypeRoleDefinition:
 		sum.RoleDefinition = append(sum.RoleDefinition, object)
 		appendURL(&rel.RoleDefinition, url)
+	case audit.TypeCredential:
+		sum.Credential = append(sum.Credential, object)
+		appendURL(&rel.Credential, url)
 	case audit.TypeToken:
 		sum.Token = append(sum.Token, activityToken{*id, name})
 		appendURL(&rel.Token, url)

@@ -20,9 +20,11 @@ import (
 
 	"github.com/elleryq/playcue/internal/api"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/rbac"
+	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
@@ -44,6 +46,8 @@ type Env struct {
 	Pool *pgxpool.Pool
 	IDs  *identity.Service
 	RBAC *rbac.Service
+	// Credentials 使用固定的測試金鑰。
+	Credentials *credential.Service
 	// Settings 是執行期設定；handler 每次都從資料庫讀取，修改後立即生效。
 	Settings *settings.Store
 
@@ -56,6 +60,10 @@ func New(t *testing.T) *Env {
 	t.Helper()
 	pool := migrated.NewPool(t)
 	e := &Env{T: t, URL: pool.Config().ConnString(), Pool: pool}
+	if err := secret.RegisterKeys(t.Context(), pool, testKeys(t)); err != nil {
+		t.Fatal(err)
+	}
+	e.Credentials = credential.New(pool, testKeys(t))
 	e.H = e.Handler(pool)
 	e.IDs = NewIdentity(pool)
 	e.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, nil, slog.New(slog.DiscardHandler))
@@ -72,6 +80,15 @@ func New(t *testing.T) *Env {
 	return e
 }
 
+func testKeys(t *testing.T) *secret.Keyring {
+	t.Helper()
+	k, err := secret.ParseKeys(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
 // NewIdentity 建立以快速雜湊參數計算密碼的 identity.Service。
 func NewIdentity(pool *pgxpool.Pool) *identity.Service {
 	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
@@ -84,7 +101,8 @@ func (e *Env) Handler(pool *pgxpool.Pool) http.Handler {
 	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil, logger)
 	return api.NewHandler(api.Options{
 		Version: "1", Node: "n", Settings: st, Users: NewIdentity(pool), RBAC: rbac.New(pool, st),
-		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), Limiter: auth.NewLimiter(pool, logger), DB: pool, Logger: logger,
+		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), Credentials: credential.New(pool, testKeys(e.T)),
+		Limiter: auth.NewLimiter(pool, logger), DB: pool, Logger: logger,
 	})
 }
 

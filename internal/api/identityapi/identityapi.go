@@ -8,9 +8,11 @@ package identityapi
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
@@ -114,6 +116,17 @@ func (s *Service) WithCommon(ctx context.Context, n int, by func(i int) (created
 		}
 	}
 	return out, nil
+}
+
+// controllerPrefix 是只有 controller API 提供的物件的網址前綴。
+const controllerPrefix = "/api/controller/v2/"
+
+// ObjectURL 回傳物件的網址，與請求使用相同的前綴；gateway API 沒有提供的物件是 controller API 的網址。
+func ObjectURL(c *resource.Context, path string, id int64) string {
+	if path == "credentials" && strings.HasPrefix(c.Prefix, "/api/gateway/") {
+		return (&resource.Context{Prefix: controllerPrefix}).URL(path, id)
+	}
+	return c.URL(path, id)
 }
 
 // IDIn 是 id 在 ids 之中的條件。

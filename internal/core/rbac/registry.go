@@ -10,6 +10,7 @@ import (
 const (
 	TypeOrganization = "organization"
 	TypeTeam         = "team"
+	TypeCredential   = "credential"
 )
 
 // PlatformAuditor 是內建的全域角色，擁有所有物件的 view permission。
@@ -27,6 +28,11 @@ const (
 	ChangeTeam         = "change_team"
 	DeleteTeam         = "delete_team"
 	MemberTeam         = "member_team"
+	AddCredential      = "add_credential"    //nolint:gosec // permission 的名稱
+	ViewCredential     = "view_credential"   //nolint:gosec // permission 的名稱
+	ChangeCredential   = "change_credential" //nolint:gosec // permission 的名稱
+	DeleteCredential   = "delete_credential" //nolint:gosec // permission 的名稱
+	UseCredential      = "use_credential"    //nolint:gosec // permission 的名稱
 )
 
 // resourceType 是一種 RBAC 物件。父資源上的角色涵蓋子資源（ADR 0025）。
@@ -55,10 +61,15 @@ var types = map[string]*resourceType{
 		name: TypeTeam, service: "shared", table: "teams", parent: TypeOrganization, parentColumn: "organization_id",
 		actions: []string{"view", "change", "delete", "member"},
 	},
+	// organization_id 可以是 NULL（個人的 credential），這時只有物件上的指派（ADR 0044）。
+	TypeCredential: {
+		name: TypeCredential, service: "awx", table: "credentials", parent: TypeOrganization, parentColumn: "organization_id",
+		actions: []string{"view", "change", "delete", "use"},
+	},
 }
 
 // typeOrder 是列出資源類型的順序。
-var typeOrder = []string{TypeOrganization, TypeTeam}
+var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential}
 
 // ContentTypes 回傳所有的資源類型。
 func ContentTypes() []string { return slices.Clone(typeOrder) }
@@ -218,6 +229,15 @@ func ManagedRoles() []ManagedRole {
 			TypeTeam, sorted(teamAdmin),
 		},
 		{TeamMember, "Inherits all role assignments to a single team", TypeTeam, sorted([]string{ViewTeam, MemberTeam})},
+		{
+			CredentialAdmin, "Has all permissions to a single credential",
+			TypeCredential, sorted(AllowedPermissions(TypeCredential)[TypeCredential]),
+		},
+		{CredentialUse, "Has use permissions to a single credential", TypeCredential, sorted([]string{ViewCredential, UseCredential})},
+		{
+			OrganizationCredentialAdmin, "Has all permissions to credentials within an organization",
+			TypeOrganization, sorted(append(Permissions(TypeCredential), ViewOrganization)),
+		},
 	}
 }
 

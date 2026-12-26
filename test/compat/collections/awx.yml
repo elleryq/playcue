@@ -319,6 +319,80 @@
                   - r11 is not changed
                   - r12 is changed
 
+            # credential
+            - name: 建立 credential
+              awx.awx.credential:
+                name: "{{ p }}-cred"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                inputs: {username: deploy, password: "{{ plain_password }}"}
+              register: r
+            # 讀到的機密欄位是 $encrypted$，模組只有在 update_secrets 為 false 時才能判斷沒有變更。
+            - name: 再次建立 credential（不更新機密，沒有變更）
+              awx.awx.credential:
+                name: "{{ p }}-cred"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                inputs: {username: deploy, password: "{{ plain_password }}"}
+                update_secrets: false
+              register: r2
+            - name: 修改 credential
+              awx.awx.credential:
+                name: "{{ p }}-cred"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                description: changed
+                inputs: {username: root, password: "{{ plain_password }}"}
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.credential:
+                name: "{{ p }}-cred"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                description: changed
+                inputs: {username: root, password: "{{ plain_password }}"}
+                update_secrets: false
+              register: r4
+            - name: 建立團隊的 credential
+              awx.awx.credential:
+                name: "{{ p }}-teamcred"
+                team: "{{ p }}-team2"
+                credential_type: Vault
+                inputs: {vault_password: "{{ plain_password }}", vault_id: dev}
+              register: r5
+            - name: 指派 credential 的角色給組織的成員
+              awx.awx.role_user_assignment:
+                role_definition: Credential Use
+                user: "{{ p }}-member"
+                object_id: "{{ r.id }}"
+              register: r6
+            - name: 刪除 credential
+              awx.awx.credential:
+                name: "{{ p }}-cred"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                state: absent
+              register: r7
+            - name: 再次刪除 credential（沒有變更）
+              awx.awx.credential:
+                name: "{{ p }}-cred"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                state: absent
+              register: r8
+            - name: 檢查 credential
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r.id == r3.id
+                  - r5 is changed
+                  - r6 is changed
+                  - r7 is changed
+                  - r8 is not changed
+
             # token
             - name: 建立 read token
               awx.awx.token:

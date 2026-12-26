@@ -37,6 +37,7 @@ const (
 	TypeToken          = "token"
 	TypeRoleDefinition = "role_definition"
 	TypeSession        = "session"
+	TypeCredential     = "credential"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。
