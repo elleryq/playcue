@@ -10,8 +10,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -67,20 +69,36 @@ func checkAddress(address string) error {
 	return nil
 }
 
+// checkProxiedHost 檢查交給 proxy 的主機。127.1、2130706433、0x7f000001 等寫法不是標準的 IP，但 proxy 可能接受，
+// 所以最後一段是數字、又不是標準 IP 的一律拒絕。主機名稱由 proxy 解析，結果要由 proxy 限制。
+func checkProxiedHost(host string) error {
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if _, err := netip.ParseAddr(host); err == nil {
+		return checkAddress(net.JoinHostPort(host, "0"))
+	}
+	last := host[strings.LastIndex(host, ".")+1:]
+	if last == "" || last == "localhost" || reNumeric.MatchString(last) {
+		return errors.New("connections to this address are not allowed")
+	}
+	return nil
+}
+
+var reNumeric = regexp.MustCompile(`^([0-9]+|0x[0-9a-f]*)$`)
+
 // httpTransport 不讀取錯誤回應的內容：go-git 會全部放進錯誤訊息。
 type httpTransport struct{ *http.Transport }
 
 func newHTTPTransport(d *net.Dialer) httpTransport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	// proxy 由管理者設定，可以在本機；經過 proxy 時由它連線，無法檢查目的地的 IP，只檢查直接寫在網址中的。
+	// proxy 由管理者設定，可以在本機；經過 proxy 時由它解析主機並連線，這裡只能檢查網址。
 	var proxies sync.Map
 	t.Proxy = func(r *http.Request) (*url.URL, error) {
 		u, err := http.ProxyFromEnvironment(r)
 		if u == nil || err != nil {
 			return nil, err
 		}
-		if _, err := netip.ParseAddr(r.URL.Hostname()); err == nil && d.Control != nil {
-			if err := checkAddress(net.JoinHostPort(r.URL.Hostname(), "0")); err != nil {
+		if d.Control != nil {
+			if err := checkProxiedHost(r.URL.Hostname()); err != nil {
 				return nil, err
 			}
 		}

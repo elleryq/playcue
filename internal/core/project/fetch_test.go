@@ -16,10 +16,13 @@ import (
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
+	"net/http/httputil"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -641,4 +644,43 @@ func TestLocalAddresses(t *testing.T) {
 			t.Errorf("%s: %v", address, err)
 		}
 	}
+}
+
+// 經過 proxy 時也不能連線到本機與 metadata 服務；proxy 本身可以在本機。
+func TestProxy(t *testing.T) {
+	root := newRoot(t)
+	rev := newRepo(t, root, "p").commit("site.yml", "1")
+	url := serve(t, root, "")
+	var hosts sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts.Store(r.URL.Hostname(), true)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	backend, err := neturl.Parse(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forward := httptest.NewServer(httputil.NewSingleHostReverseProxy(backend))
+	defer forward.Close()
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("http_proxy", forward.URL)
+	t.Setenv("HTTP_PROXY", forward.URL)
+	if got, err := (&Fetcher{}).Resolve(t.Context(), Source{URL: "http://git.example.com/p.git"}); err != nil || got != rev {
+		t.Errorf("through the proxy: %s, %v", got, err)
+	}
+	t.Setenv("http_proxy", srv.URL)
+	t.Setenv("HTTP_PROXY", srv.URL)
+	for _, host := range []string{
+		"169.254.169.254", "169.254.169.254.", "2852039166", "0xA9FEA9FE", "127.1", "0177.0.0.1", "[::ffff:169.254.169.254]", "localhost.", "a.localhost",
+	} {
+		if _, err := (&Fetcher{}).Resolve(t.Context(), Source{URL: "http://" + host + "/p.git"}); err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Errorf("%s: %v", host, err)
+		}
+	}
+	hosts.Range(func(host, _ any) bool {
+		t.Errorf("the proxy received a request to %v", host)
+		return true
+	})
 }

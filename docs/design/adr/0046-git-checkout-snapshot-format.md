@@ -65,7 +65,7 @@ ADR 0007 決定由 Go 直接執行 git checkout，並把結果存成不可變的
 
 - 支援 `http`、`https`、`ssh`、`git` 與 `[user@]host:path`。不支援 `file://` 與本機路徑，它們會讀取控制平面的檔案。
 - 不連線到 loopback、link-local 與雲端 metadata 服務的位址，在建立連線時以實際的 IP 檢查，包含轉址、submodule 與 DNS 的結果。內網的位址可以使用，自架的 git 伺服器通常在內網。
-- HTTP 與 HTTPS 使用標準的 proxy 環境變數。經過 proxy 時由 proxy 連線，只能檢查直接寫在網址中的 IP。SSH 不經過 proxy。
+- HTTP 與 HTTPS 使用標準的 proxy 環境變數。經過 proxy 時由 proxy 解析主機並連線，這裡只能檢查寫在網址中的 IP，所以 proxy 本身要拒絕連線到上述位址。SSH 不經過 proxy。
 - HTTPS 使用帳號密碼或 token，SSH 只使用私鑰。credential 的值優先於網址中的帳號密碼。錯誤訊息中的網址不含密碼，也不包含 HTTP 錯誤回應的內容。
 - submodule 依上層 commit 指定的版本取得，可以有多層，適用相同的網址限制。帳號密碼只送到與上層相同的來源（協定、主機、port）；SSH 私鑰可以用在其他主機，登入時不會洩漏私鑰。
 - 預設接受任何 SSH 主機金鑰，同 AWX。`Fetcher.KnownHosts` 提供 known_hosts 的內容時只接受其中的金鑰，由 #61 加上設定。
