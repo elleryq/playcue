@@ -84,7 +84,7 @@ func TestRecord(t *testing.T) {
 func TestCleaner(t *testing.T) {
 	pool := newPool(t)
 	ctx := t.Context()
-	st := settings.NewStore(settings.NewDefaultRegistry(), pool, slog.New(slog.DiscardHandler))
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil, slog.New(slog.DiscardHandler))
 	c := &audit.Cleaner{Conn: pool, Logger: slog.New(slog.DiscardHandler), Retention: func(ctx context.Context) (int64, error) {
 		return st.Int(ctx, settings.ActivityRetentionDays)
 	}}

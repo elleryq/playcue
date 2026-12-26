@@ -79,6 +79,45 @@ func (q *Queries) ListSettings(ctx context.Context) ([]Setting, error) {
 	return items, nil
 }
 
+const lockSettings = `-- name: LockSettings :many
+SELECT key, value, modified FROM settings ORDER BY key FOR UPDATE
+`
+
+func (q *Queries) LockSettings(ctx context.Context) ([]Setting, error) {
+	rows, err := q.db.Query(ctx, lockSettings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Setting
+	for rows.Next() {
+		var i Setting
+		if err := rows.Scan(&i.Key, &i.Value, &i.Modified); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const replaceSettingCiphertext = `-- name: ReplaceSettingCiphertext :exec
+UPDATE settings SET value = $1 WHERE key = $2
+`
+
+type ReplaceSettingCiphertextParams struct {
+	Value json.RawMessage
+	Key   string
+}
+
+// 重新加密，內容沒有改變，所以不更新 modified。
+func (q *Queries) ReplaceSettingCiphertext(ctx context.Context, arg ReplaceSettingCiphertextParams) error {
+	_, err := q.db.Exec(ctx, replaceSettingCiphertext, arg.Value, arg.Key)
+	return err
+}
+
 const upsertSetting = `-- name: UpsertSetting :exec
 INSERT INTO settings (key, value, modified)
 VALUES ($1, $2, now())

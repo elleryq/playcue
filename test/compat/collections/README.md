@@ -29,6 +29,8 @@
 
 ```sh
 export PLAYCUE_DATABASE_URL="postgres://playcue:playcue@localhost:55432/playcue_compat?sslmode=disable"
+# 重複使用同一個資料庫時，要使用同一把金鑰。
+export PLAYCUE_ENCRYPTION_KEYS="$(openssl rand -base64 32)"
 make build
 ./bin/playcue migrate
 PLAYCUE_USER_PASSWORD=compat-admin-password ./bin/playcue user create --superuser --username admin

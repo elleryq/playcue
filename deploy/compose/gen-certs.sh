@@ -1,6 +1,6 @@
 #!/bin/sh
 # 以社群 receptor 映像檔產生 compose 範例用的 CA、節點憑證（含 receptor
-# node ID）與工作簽章用的 RSA 金鑰，放在 certs/。
+# node ID）與工作簽章用的 RSA 金鑰，放在 certs/；另外產生加密機密欄位的金鑰，放在 .env。
 #
 #   exec     執行節點；dnsname 含 localhost，讓主機上的整合測試可以連線
 #   playcue  控制平面（以及 internal/executor/receptor 的整合測試）
@@ -11,6 +11,18 @@ set -eu
 cd "$(dirname "$0")"
 RUNTIME=${RUNTIME:-$(command -v podman || command -v docker)}
 IMAGE=quay.io/ansible/receptor:v1.6.11
+
+# 加密機密欄位的金鑰（ADR 0043）。已有 .env 時不覆寫：換掉金鑰就無法解密資料庫中的機密。
+if ! grep -qs '^PLAYCUE_ENCRYPTION_KEYS=.' .env; then
+	umask_old=$(umask)
+	umask 077
+	# 既有的 .env 結尾可能沒有換行；重複的變數以最後一個為準。
+	if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then echo >>.env; fi
+	printf 'PLAYCUE_ENCRYPTION_KEYS=%s\n' "$(head -c 32 /dev/urandom | base64)" >>.env
+	chmod 600 .env
+	umask "$umask_old"
+	echo "wrote PLAYCUE_ENCRYPTION_KEYS to .env"
+fi
 
 if [ -e certs/ca.crt ]; then
 	echo "certs/ already exists; remove it to generate new certificates" >&2

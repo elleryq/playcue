@@ -27,6 +27,8 @@ services:
     environment: &playcue-env
       PLAYCUE_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue?sslmode=disable
       PLAYCUE_LOG_FORMAT: text
+      # 加密機密欄位的金鑰（ADR 0043），由 gen-certs.sh 寫到 .env；正式環境改用 secret 與 _FILE。
+      PLAYCUE_ENCRYPTION_KEYS: ${PLAYCUE_ENCRYPTION_KEYS:?run ./gen-certs.sh first}
     depends_on:
       postgres:
         condition: service_healthy

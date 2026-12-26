@@ -25,7 +25,7 @@ make sqlc                      # 依 migrations 與 queries 重新產生 interna
 make sqlc-check                # 確認產生的程式碼與 SQL 一致（CI 也會檢查）
 go test ./cmd/playcue -run TestConfigPrecedence        # 執行單一測試
 go test ./cmd/playcue -run 'TestConfigPrecedence/flag' # 執行單一子測試
-go run ./cmd/playcue serve --role all --log-format text   # 需要 PLAYCUE_DATABASE_URL，且已執行 migrate
+go run ./cmd/playcue serve --role all --log-format text   # 需要 PLAYCUE_DATABASE_URL、PLAYCUE_ENCRYPTION_KEYS，且已執行 migrate
 make image                     # 以 deploy/container/Containerfile 建置映像檔（IMAGE=playcue:$(VERSION)）
 ```
 
@@ -65,13 +65,14 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 
 ## 程式結構
 
-- `cmd/playcue/`：唯一的執行檔。CLI 以 kong 定義（ADR 0017），子指令 `serve`（`--role api|worker|all`）、`migrate`、`user create`、`version`。
+- `cmd/playcue/`：唯一的執行檔。CLI 以 kong 定義（ADR 0017），子指令 `serve`（`--role api|worker|all`）、`migrate`、`user create`、`secret reencrypt`、`version`。
   - 設定項集中在 struct tag：旗標名稱、`PLAYCUE_` 環境變數、預設值、說明。
   - 優先順序為旗標 > 環境變數 > YAML 設定檔（`--config`）> 預設值（ADR 0016）。kong 原本讓設定檔蓋過環境變數，由 `cli.go` 的 `yamlLoader` 修正。
   - log 使用 `log/slog`，`--log-format json|text`、`--log-level`（ADR 0018）。
   - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
+  - `--encryption-keys`（`PLAYCUE_ENCRYPTION_KEYS`）是加密機密欄位的金鑰（ADR 0043），`serve` 沒有金鑰或少了資料庫登記的金鑰時拒絕啟動。`secret reencrypt` 是更換金鑰的步驟，新增存放密文的資料表時要加入 `cmd/playcue/secret.go` 的 `reencrypt`。
   - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `lead`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數與超過保留天數的稽核紀錄，ADR 0042）。同一時間只需要一個副本做的工作加在 `lead` 中。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
@@ -157,7 +158,8 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 訂閱要在 `Bus.Run` 之前以 `Subscribe` 宣告。`Subscription.Next` 收到 `Resync` 時表示可能遺漏訊息，要從資料庫重新讀取；另外以定期檢查作為後備。目前還沒有訂閱者，`serve` 尚未啟動 `Bus`。
   - `Leader.Run` 成為負責者時執行傳入的函式，失去身分時取消它的 ctx。可能短暫有兩個負責者，寫入要以資料列的鎖與狀態條件保護。
 - `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（之後的 job 控制），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
-- `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。`Object` 設定的內容以 `Definition.Check` 檢查（讀寫都會檢查，要接受之後的版本加入的內容）；只在寫入時的檢查用 `CheckSet`。`NoFallback` 的設定在資料庫的值不合格時 `Get` 回傳錯誤，不改用預設值（給預設值最寬鬆的安全設定）。
+- `internal/secret/`：機密欄位的加密（ADR 0043）。`Keyring.Encrypt`／`Decrypt` 以 `Ref`（物件類型、id、欄位）綁定密文，所以要先有物件的 id 才能加密，並在寫入密文的交易中呼叫 `Encrypt`（在鎖住存放密文的資料列之前；金鑰已沒有登記時失敗），複製物件時要解密後重新加密。API 輸出機密欄位一律是 `secret.Placeholder`（`$encrypted$`），寫入這個值表示不變。明文與金鑰不可記錄，也不可放進錯誤訊息。
+- `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。`Object` 設定的內容以 `Definition.Check` 檢查（讀寫都會檢查，要接受之後的版本加入的內容）；只在寫入時的檢查用 `CheckSet`。`NoFallback` 的設定在資料庫的值不合格時 `Get` 回傳錯誤，不改用預設值（給預設值最寬鬆的安全設定）。`Encrypted` 的設定加密後存放，只能是字串；`Get` 回傳明文，`List` 只回傳 `$encrypted$`，`Set` 收到 `$encrypted$` 時不修改。
 - `internal/runner/`：ansible-runner 串流協定（ADR 0006）。`Transmit(w, Job{Kwargs, PrivateDataDir fs.FS})` 對應 `ansible-runner transmit`；`Process(r, Handler)` 解析 worker 的輸出（status、event、artifacts、eof），結束碼取自 artifacts 的 `rc`。worker 回報的失敗是 `Result.Status`，不是 error。starting status 的 `Env` 含有注入的憑證，不可記錄、存檔前要遮蔽；錯誤訊息也不可附上 worker 輸出的原文。`testdata/*.stream` 是上游 worker 實際的輸出，產生方式見 `testdata/README.md`。
 - `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, runner.Job)` 回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
   - `receptor/`：內嵌 receptor 套件的執行器（ADR 0021）。`Start(ctx, Config)` 建立 mesh 節點（同一個行程同時只能有一個；ctx 是 worker 的生命週期），`Node.Executor(Target)` 回傳送到某個執行節點的執行器。
@@ -173,7 +175,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`secret/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 

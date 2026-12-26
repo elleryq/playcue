@@ -326,6 +326,7 @@ playcue/
 │   ├── bus/                # LISTEN／NOTIFY、advisory lock 選負責者
 │   ├── worker/             # worker 行程的登記、心跳與失聯處理
 │   ├── audit/              # 稽核紀錄（activity stream）
+│   ├── secret/             # 機密欄位的加密與金鑰
 │   ├── settings/           # 有型別的設定註冊表
 │   └── eda/                # 之後的階段
 ├── deploy/
@@ -358,6 +359,7 @@ playcue/
 | Log | `log/slog` | [0018](adr/0018-logging-slog.md) |
 | Lint | golangci-lint v2 | [0019](adr/0019-lint-golangci-lint.md) |
 | receptor mesh | 內嵌 receptor 的 Go 套件 | [0021](adr/0021-embed-receptor.md) |
+| 機密欄位加密 | AES-256-GCM；金鑰由啟動設定提供 | [0043](adr/0043-secret-encryption.md) |
 | 負責者選舉與心跳 | 專用連線的 advisory lock；`workers` 資料表 | [0042](adr/0042-worker-leader-heartbeat-bus.md) |
 | 密碼雜湊 | argon2id（PHC 字串），參數變強時於登入成功後重新雜湊 | [0023](adr/0023-password-hashing-argon2id.md) |
 

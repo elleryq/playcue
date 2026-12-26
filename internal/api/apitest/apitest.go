@@ -58,7 +58,7 @@ func New(t *testing.T) *Env {
 	e := &Env{T: t, URL: pool.Config().ConnString(), Pool: pool}
 	e.H = e.Handler(pool)
 	e.IDs = NewIdentity(pool)
-	e.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, slog.New(slog.DiscardHandler))
+	e.Settings = settings.NewStore(settings.NewDefaultRegistry(), pool, nil, slog.New(slog.DiscardHandler))
 	e.RBAC = rbac.New(pool, e.Settings)
 	e.OrgA, e.OrgB = e.Org("A"), e.Org("B")
 	e.Super = e.User("super", true)
@@ -81,7 +81,7 @@ func NewIdentity(pool *pgxpool.Pool) *identity.Service {
 // Handler 以 pool 組成 API handler。
 func (e *Env) Handler(pool *pgxpool.Pool) http.Handler {
 	logger := slog.New(slog.DiscardHandler)
-	st := settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
+	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil, logger)
 	return api.NewHandler(api.Options{
 		Version: "1", Node: "n", Settings: st, Users: NewIdentity(pool), RBAC: rbac.New(pool, st),
 		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), Limiter: auth.NewLimiter(pool, logger), DB: pool, Logger: logger,

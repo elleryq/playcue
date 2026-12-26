@@ -42,7 +42,7 @@ func newAuthEnv(t *testing.T) *authEnv {
 	pool := migrated.NewPool(t)
 	e := &authEnv{log: &syncBuffer{}, pool: pool}
 	logger := slog.New(slog.NewTextHandler(e.log, nil))
-	e.settings = settings.NewStore(settings.NewDefaultRegistry(), pool, logger)
+	e.settings = settings.NewStore(settings.NewDefaultRegistry(), pool, nil, logger)
 	fast := password.Params{Memory: 64, Time: 1, Threads: 1, SaltLen: 16, KeyLen: 32}
 	e.users = identity.New(pool, password.New(fast, 0), logger)
 	e.sessions = auth.NewSessions(pool, true)

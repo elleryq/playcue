@@ -56,3 +56,4 @@
 | [0040](0040-session-limit-csrf-trusted-origins.md) | session 數上限與 CSRF 信任來源沿用 AWX 的執行期設定 | 已採用 |
 | [0041](0041-authentication-failure-limit.md) | 驗證失敗以帳號加來源位址計數，存在 PostgreSQL，超過時回 429 | 已採用 |
 | [0042](0042-worker-leader-heartbeat-bus.md) | worker 以專用連線的 advisory lock 選負責者，以資料表心跳判定失聯，NOTIFY 只送識別資料 | 已採用 |
+| [0043](0043-secret-encryption.md) | 機密欄位以 AES-256-GCM 加密，金鑰由啟動設定提供，資料庫登記使用中的金鑰 | 已採用 |

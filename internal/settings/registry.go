@@ -72,6 +72,9 @@ type Definition struct {
 	// NoFallback 為 true 時，資料庫中的值不合格時 Store.Get 回傳錯誤，不改用預設值：給預設值是最寬鬆的
 	// 安全設定使用，避免管理者設定的限制失效後自動放寬。Store.List 仍顯示預設值。
 	NoFallback bool
+	// Encrypted 的設定加密後存入資料庫（ADR 0043）。只能是 String，預設值必須是空字串或 nil。
+	// 無法解密時 Store.Get 回傳錯誤，不改用預設值；Store.List 只回傳 secret.Placeholder。
+	Encrypted bool
 }
 
 var keyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -122,6 +125,9 @@ func (r *Registry) Register(d Definition) error {
 	}
 	if len(d.Choices) > 0 && d.Type != String {
 		return fmt.Errorf("settings: %s: choices only apply to strings", d.Key)
+	}
+	if d.Encrypted && (d.Type != String || len(d.Choices) > 0 || (d.Default != nil && d.Default != "")) {
+		return fmt.Errorf("settings: %s: encrypted settings must be strings without choices and an empty default", d.Key)
 	}
 	raw, err := json.Marshal(d.Default)
 	if err != nil {
