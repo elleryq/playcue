@@ -38,6 +38,9 @@ const (
 	TypeRoleDefinition = "role_definition"
 	TypeSession        = "session"
 	TypeCredential     = "credential"
+	TypeInventory      = "inventory"
+	TypeHost           = "host"
+	TypeGroup          = "group"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。
@@ -63,7 +66,9 @@ type Entry struct {
 	// Organizations 是物件當時所屬的組織，Subject 是紀錄關於哪個使用者（0 表示沒有）；兩者決定誰看得到。
 	Organizations []int64
 	Subject       int64
-	Changes       Changes
+	// Inventory 是 host 或 group 所屬的 inventory（0 表示沒有）：看得到 inventory 就看得到這筆紀錄。
+	Inventory int64
+	Changes   Changes
 }
 
 type nodeKey struct{}
@@ -91,7 +96,8 @@ func Record(ctx context.Context, tx pgx.Tx, actor *int64, e Entry) error {
 	p := db.RecordActivityParams{
 		Operation: string(e.Operation), Node: node, ActorID: actor,
 		ObjectType: e.Object.Type, ObjectID: optionalID(e.Object.ID), ObjectName: e.Object.Name,
-		OrganizationIds: e.Organizations, SubjectUserID: optionalID(e.Subject), Changes: raw,
+		OrganizationIds: e.Organizations, SubjectUserID: optionalID(e.Subject),
+		InventoryID: optionalID(e.Inventory), Changes: raw,
 	}
 	if p.OrganizationIds == nil {
 		p.OrganizationIds = []int64{}

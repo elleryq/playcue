@@ -14,6 +14,7 @@ import (
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/settings"
 )
@@ -29,6 +30,8 @@ type Options struct {
 	Tokens   *auth.Tokens
 	// Credentials 的讀寫（ADR 0044）。
 	Credentials *credential.Service
+	// Inventories 的讀寫（ADR 0045）。
+	Inventories *inventory.Service
 	// Limiter 限制以帳密驗證的失敗次數（ADR 0041）；nil 表示不限制。
 	Limiter *auth.Limiter
 	// DB 開啟需要交易的寫入（例如同時修改使用者與密碼）。
@@ -60,7 +63,7 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	c := &controller.Server{
 		Version: o.Version, Node: o.Node, Settings: o.Settings,
-		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Credentials: o.Credentials, Logger: o.Logger,
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Credentials: o.Credentials, Inventories: o.Inventories, Logger: o.Logger,
 	}
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)

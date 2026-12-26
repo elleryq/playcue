@@ -74,6 +74,13 @@ func ObjectIs(typ string, id int64) query.Cond {
 	})
 }
 
+// AboutInventory 是與 inventory 有關的紀錄：inventory 本身，以及它的 host 與 group（包含已經刪除的）。
+func AboutInventory(id int64) query.Cond {
+	return query.Or(ObjectIs(TypeInventory, id), query.SQL(func(arg func(any) string, t string) string {
+		return t + ".inventory_id = " + arg(id)
+	}))
+}
+
 // AboutUser 是與使用者有關的紀錄：物件、關聯物件、所屬的使用者（例如他的 token）或操作者是他。
 func AboutUser(id int64) query.Cond {
 	return query.Or(ObjectIs(TypeUser, id), query.SQL(func(arg func(any) string, t string) string {

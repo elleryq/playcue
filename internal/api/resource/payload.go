@@ -57,6 +57,20 @@ func (p *Payload) Raw(name string) (json.RawMessage, bool) {
 	return v, ok
 }
 
+// Object 回傳整個請求內容的 JSON 物件，給內容本身就是值的端點使用（例如 variable_data/）。
+// 字串中的跳脫字元以一般的形式輸出，數字保持原樣。
+func (p *Payload) Object() (json.RawMessage, error) {
+	v := make(map[string]any, len(p.raw))
+	for name, raw := range p.raw {
+		v[name] = decode(raw)
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(v)
+	return bytes.TrimSpace(b.Bytes()), err
+}
+
 // Set 以 v 取代（或加入）欄位的值，例如 AWX 的子端點把父物件的 id 放進請求內容（parent_key）。
 // v 必須可以轉成 JSON。
 func (p *Payload) Set(name string, v any) {

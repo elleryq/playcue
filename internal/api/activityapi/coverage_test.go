@@ -98,6 +98,36 @@ func (f *fixture) credential() (string, obj) {
 	return f.lastID("credentials"), body
 }
 
+// create 以 superuser 建立物件並回傳它的 id。
+func (f *fixture) create(path string, body obj) string {
+	f.T.Helper()
+	m := apitest.Want(f.T, f.Do(&f.Super, http.MethodPost, "/api/v2/"+path+"/", body), http.StatusCreated)
+	return apitest.ID(int64(m["id"].(float64)))
+}
+
+func (f *fixture) inventory() string {
+	f.T.Helper()
+	return f.create("inventories", obj{"name": f.name(), "organization": f.OrgA.ID})
+}
+
+func (f *fixture) group(inventory int64) string {
+	f.T.Helper()
+	return f.create("groups", obj{"name": f.name(), "inventory": inventory})
+}
+
+type hostKeys struct {
+	host      string
+	inventory int64
+}
+
+func (f *fixture) host() hostKeys {
+	f.T.Helper()
+	inv := f.inventory()
+	return hostKeys{f.create("inventories/"+inv+"/hosts", obj{"name": f.name()}), num(inv)}
+}
+
+func num(id string) int64 { n, _ := strconv.ParseInt(id, 10, 64); return n }
+
 func (f *fixture) lastID(table string) string {
 	f.T.Helper()
 	var id int64
@@ -263,6 +293,63 @@ var writes = map[string]write{
 	"POST users/{key}/credentials/": {func(f *fixture) (string, any) {
 		return apitest.ID(f.user().ID), f.machine()
 	}, []string{"create credential", "associate user"}},
+
+	"POST inventories/": {noKey(func(f *fixture) any { return obj{"name": f.name(), "organization": f.OrgA.ID} }), []string{"create inventory"}},
+	"PUT inventories/{key}/": {func(f *fixture) (string, any) {
+		return f.inventory(), obj{"name": f.name(), "organization": f.OrgB.ID}
+	}, []string{"update inventory"}},
+	"PATCH inventories/{key}/":  {func(f *fixture) (string, any) { return f.inventory(), obj{"name": f.name()} }, []string{"update inventory"}},
+	"DELETE inventories/{key}/": {func(f *fixture) (string, any) { return apitest.ID(f.host().inventory), nil }, []string{"delete inventory"}},
+	"DELETE organizations/{key}/#inventories": {func(f *fixture) (string, any) {
+		o := f.org()
+		f.create("inventories", obj{"name": f.name(), "organization": o.ID})
+		return apitest.ID(o.ID), nil
+	}, []string{"delete inventory", "delete organization"}},
+	"PUT inventories/{key}/variable_data/":   {func(f *fixture) (string, any) { return f.inventory(), obj{"a": 1} }, []string{"update inventory"}},
+	"PATCH inventories/{key}/variable_data/": {func(f *fixture) (string, any) { return f.inventory(), obj{"a": 1} }, []string{"update inventory"}},
+	"POST inventories/{key}/hosts/":          {func(f *fixture) (string, any) { return f.inventory(), obj{"name": f.name()} }, []string{"create host"}},
+	"POST inventories/{key}/groups/":         {func(f *fixture) (string, any) { return f.inventory(), obj{"name": f.name()} }, []string{"create group"}},
+
+	"POST hosts/": {noKey(func(f *fixture) any { return obj{"name": f.name(), "inventory": num(f.inventory())} }), []string{"create host"}},
+	"PUT hosts/{key}/": {func(f *fixture) (string, any) {
+		h := f.host()
+		return h.host, obj{"name": f.name(), "inventory": h.inventory}
+	}, []string{"update host"}},
+	"PATCH hosts/{key}/":               {func(f *fixture) (string, any) { return f.host().host, obj{"enabled": false} }, []string{"update host"}},
+	"DELETE hosts/{key}/":              {func(f *fixture) (string, any) { return f.host().host, nil }, []string{"delete host"}},
+	"PUT hosts/{key}/variable_data/":   {func(f *fixture) (string, any) { return f.host().host, obj{"a": 1} }, []string{"update host"}},
+	"PATCH hosts/{key}/variable_data/": {func(f *fixture) (string, any) { return f.host().host, obj{"a": 1} }, []string{"update host"}},
+	"POST hosts/{key}/groups/":         {func(f *fixture) (string, any) { return f.host().host, obj{"name": f.name()} }, []string{"create group", "associate group"}},
+	"POST hosts/{key}/groups/#associate": {func(f *fixture) (string, any) {
+		h := f.host()
+		return h.host, obj{"id": num(f.group(h.inventory))}
+	}, []string{"associate group"}},
+
+	"POST groups/": {noKey(func(f *fixture) any { return obj{"name": f.name(), "inventory": num(f.inventory())} }), []string{"create group"}},
+	"PUT groups/{key}/": {func(f *fixture) (string, any) {
+		inv := num(f.inventory())
+		return f.group(inv), obj{"name": f.name(), "inventory": inv}
+	}, []string{"update group"}},
+	"PATCH groups/{key}/":               {func(f *fixture) (string, any) { return f.group(num(f.inventory())), obj{"name": f.name()} }, []string{"update group"}},
+	"PUT groups/{key}/variable_data/":   {func(f *fixture) (string, any) { return f.group(num(f.inventory())), obj{"a": 1} }, []string{"update group"}},
+	"PATCH groups/{key}/variable_data/": {func(f *fixture) (string, any) { return f.group(num(f.inventory())), obj{"a": 1} }, []string{"update group"}},
+	"DELETE groups/{key}/": {func(f *fixture) (string, any) {
+		h := f.host()
+		g := f.group(h.inventory)
+		f.create("groups/"+g+"/children", obj{"name": f.name()})
+		f.create("groups/"+g+"/hosts", obj{"name": f.name()})
+		return g, nil
+	}, []string{"delete host", "delete group", "delete group"}},
+	"POST groups/{key}/hosts/": {func(f *fixture) (string, any) { return f.group(num(f.inventory())), obj{"name": f.name()} }, []string{"create host", "associate group"}},
+	"POST groups/{key}/hosts/#disassociate": {func(f *fixture) (string, any) {
+		g := f.group(num(f.inventory()))
+		return g, obj{"id": num(f.create("groups/"+g+"/hosts", obj{"name": f.name()})), "disassociate": true}
+	}, []string{"disassociate group"}},
+	"POST groups/{key}/children/": {func(f *fixture) (string, any) { return f.group(num(f.inventory())), obj{"name": f.name()} }, []string{"create group", "associate group"}},
+	"POST groups/{key}/children/#disassociate": {func(f *fixture) (string, any) {
+		g := f.group(num(f.inventory()))
+		return g, obj{"id": num(f.create("groups/"+g+"/children", obj{"name": f.name()})), "disassociate": true}
+	}, []string{"disassociate group"}},
 }
 
 func associate(object func(*fixture) int64) func(*fixture) (string, any) {

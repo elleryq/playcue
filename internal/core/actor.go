@@ -22,6 +22,12 @@ var actorConstraints = map[string]bool{
 	"role_team_assignments_created_by_id_fkey": true,
 	"credentials_created_by_id_fkey":           true,
 	"credentials_modified_by_id_fkey":          true,
+	"inventories_created_by_id_fkey":           true,
+	"inventories_modified_by_id_fkey":          true,
+	"hosts_created_by_id_fkey":                 true,
+	"hosts_modified_by_id_fkey":                true,
+	"groups_created_by_id_fkey":                true,
+	"groups_modified_by_id_fkey":               true,
 	"tokens_created_by_id_fkey":                true,
 	"tokens_modified_by_id_fkey":               true,
 }

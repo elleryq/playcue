@@ -12,6 +12,7 @@ import (
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/settings"
@@ -32,6 +33,8 @@ type Server struct {
 	Tokens   *auth.Tokens
 	// Credentials 的讀寫（ADR 0044）。
 	Credentials *credential.Service
+	// Inventories 的讀寫（ADR 0045）。
+	Inventories *inventory.Service
 	Logger      *slog.Logger
 
 	api *resource.API
@@ -60,7 +63,8 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	s.registerMe(mux, prefix, users)
 	s.registerTokens(mux, prefix, users)
 	s.registerCredentials(mux, prefix, creds, orgs, teams, users)
-	s.registerActivity(mux, prefix, orgs, teams, users, creds)
+	activity := s.registerActivity(mux, prefix, orgs, teams, users, creds)
+	s.registerInventories(mux, prefix, orgs, activity)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }

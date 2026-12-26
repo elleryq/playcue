@@ -153,6 +153,12 @@ func (s *Service) Has(ctx context.Context, u identity.User, perm string, obj *Ob
 // Visible 回傳使用者有 perm 的物件的條件，加在 perm 所屬資源的列表查詢上
 // （resource.Resource.Visible）。superuser 與在全域擁有 perm 時回傳 nil（沒有限制）。
 func (s *Service) Visible(ctx context.Context, u identity.User, perm string) (query.Cond, error) {
+	return s.VisibleThrough(ctx, u, perm, "id")
+}
+
+// VisibleThrough 同 Visible，給不是 RBAC 物件、權限來自另一個物件的資源使用（例如 host 的權限來自
+// inventory）：column 是資料表中指向該物件的欄位，由程式指定，不可來自請求。
+func (s *Service) VisibleThrough(ctx context.Context, u identity.User, perm, column string) (query.Cond, error) {
 	if mustPermission(perm); isAdd(perm) {
 		panic("rbac: Visible with add permission " + perm)
 	}
@@ -161,7 +167,7 @@ func (s *Service) Visible(ctx context.Context, u identity.User, perm string) (qu
 		return nil, err
 	}
 	return query.SQL(func(arg argFunc, t string) string {
-		return t + ".id IN (" + accessibleIDsSQL(arg, u.ID, perm) + ")"
+		return t + "." + column + " IN (" + accessibleIDsSQL(arg, u.ID, perm) + ")"
 	}), nil
 }
 

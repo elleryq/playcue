@@ -23,6 +23,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
+	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
@@ -102,7 +103,8 @@ func (e *Env) Handler(pool *pgxpool.Pool) http.Handler {
 	return api.NewHandler(api.Options{
 		Version: "1", Node: "n", Settings: st, Users: NewIdentity(pool), RBAC: rbac.New(pool, st),
 		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), Credentials: credential.New(pool, testKeys(e.T)),
-		Limiter: auth.NewLimiter(pool, logger), DB: pool, Logger: logger,
+		Inventories: inventory.New(pool),
+		Limiter:     auth.NewLimiter(pool, logger), DB: pool, Logger: logger,
 	})
 }
 

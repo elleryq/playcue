@@ -45,6 +45,9 @@ type activityRelated struct {
 	Role           []string `json:"role,omitempty"`
 	Token          []string `json:"o_auth2_access_token,omitempty"`
 	Credential     []string `json:"credential,omitempty"`
+	Inventory      []string `json:"inventory,omitempty"`
+	Host           []string `json:"host,omitempty"`
+	Group          []string `json:"group,omitempty"`
 }
 
 type activitySummary struct {
@@ -55,6 +58,9 @@ type activitySummary struct {
 	Role           []activityObject   `json:"role,omitempty"`
 	Token          []activityToken    `json:"o_auth2_access_token,omitempty"`
 	Credential     []activityObject   `json:"credential,omitempty"`
+	Inventory      []activityObject   `json:"inventory,omitempty"`
+	Host           []activityObject   `json:"host,omitempty"`
+	Group          []activityObject   `json:"group,omitempty"`
 	Actor          *activityapi.Actor `json:"actor,omitempty"`
 }
 
@@ -74,8 +80,8 @@ type activityToken struct {
 	Description string `json:"description"`
 }
 
-// activityAssociation 是指派、撤銷角色的 changes（AWX 的 activity_stream_associate）。relationship 是角色的
-// 名稱，AWX 則是 Django 的關聯名稱。
+// activityAssociation 是指派、撤銷角色，以及 group 加入、移出成員的 changes（AWX 的 activity_stream_associate）。
+// 角色的 relationship 是角色的名稱，AWX 則是 Django 的關聯名稱。
 type activityAssociation struct {
 	Object1      string          `json:"object1"`
 	Object1PK    *int64          `json:"object1_pk"`
@@ -135,6 +141,9 @@ var activitySchema = &query.Schema{
 		activityObjectField("team", audit.TypeTeam, "name"),
 		activityObjectField("role_definition", audit.TypeRoleDefinition, "name"),
 		activityObjectField("credential", audit.TypeCredential, "name"),
+		activityObjectField("inventory", audit.TypeInventory, "name"),
+		activityObjectField("host", audit.TypeHost, "name"),
+		activityObjectField("group", audit.TypeGroup, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
 	},
@@ -169,8 +178,9 @@ func activityFields() []render.Field {
 	)
 }
 
-// registerActivity 掛上 activity_stream/ 與使用者、組織、團隊、credential 之下的 activity_stream/（ADR 0033）。
-func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resource.Resource[organization], teams *resource.Resource[team], users *resource.Resource[user], creds *resource.Resource[cred]) {
+// registerActivity 掛上 activity_stream/ 與使用者、組織、團隊、credential 之下的 activity_stream/（ADR 0033），回傳
+// activity_stream/ 的資源，給其他資源的子端點使用。
+func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resource.Resource[organization], teams *resource.Resource[team], users *resource.Resource[user], creds *resource.Resource[cred]) *resource.Resource[activityapi.Entry] {
 	activity := (&activityapi.Server{
 		DB: s.DB, RBAC: s.RBAC, Path: "activity_stream",
 		ListName: "Activity Stream List", DetailName: "Activity Stream Detail",
@@ -193,6 +203,7 @@ func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resou
 		Name: "Credential Activity Stream List", Parent: creds, Child: activity, Path: "activity_stream",
 		Filter: func(c cred) query.Cond { return audit.ObjectIs(audit.TypeCredential, c.ID) },
 	})
+	return activity
 }
 
 func renderActivity(c *resource.Context, e activityapi.Entry) any {
@@ -206,6 +217,18 @@ func renderActivity(c *resource.Context, e activityapi.Entry) any {
 	out.add(e.ObjectType, e.ObjectID, e.ObjectName, e.URL(c, e.ObjectType, e.ObjectID))
 	if e.RelatedType != nil && e.RelatedName != nil {
 		out.add(*e.RelatedType, e.RelatedID, *e.RelatedName, e.URL(c, *e.RelatedType, e.RelatedID))
+	}
+	if e.RoleID == nil && e.RelatedType != nil {
+		// group 的成員：host 是 hosts，子 group 是 children（AWX 的關聯名稱）。
+		out.ObjectAssociation = "children"
+		if *e.RelatedType == audit.TypeHost {
+			out.ObjectAssociation = "hosts"
+		}
+		out.ObjectType = out.Object1
+		out.Changes = activityAssociation{
+			Object1: out.Object1, Object1PK: e.ObjectID, Object2: out.Object2, Object2PK: e.RelatedID,
+			Action: e.Operation, Relationship: out.ObjectAssociation,
+		}
 	}
 	if e.RoleID != nil && e.RoleName != nil {
 		out.ObjectAssociation = "role"
@@ -245,6 +268,15 @@ func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	case audit.TypeCredential:
 		sum.Credential = append(sum.Credential, object)
 		appendURL(&rel.Credential, url)
+	case audit.TypeInventory:
+		sum.Inventory = append(sum.Inventory, object)
+		appendURL(&rel.Inventory, url)
+	case audit.TypeHost:
+		sum.Host = append(sum.Host, object)
+		appendURL(&rel.Host, url)
+	case audit.TypeGroup:
+		sum.Group = append(sum.Group, object)
+		appendURL(&rel.Group, url)
 	case audit.TypeToken:
 		sum.Token = append(sum.Token, activityToken{*id, name})
 		appendURL(&rel.Token, url)

@@ -112,6 +112,143 @@
               ansible.builtin.set_fact:
                 org_id: "{{ r.id }}"
 
+            # inventory、host、group（ADR 0045）
+            - name: 建立 inventory
+              awx.awx.inventory: &inventory
+                name: "{{ p }}-inv"
+                organization: "{{ p }}-org"
+                description: first
+                variables: {env: test}
+              register: r
+            - name: 再次建立 inventory（沒有變更）
+              awx.awx.inventory: *inventory
+              register: r2
+            - name: 修改 inventory
+              awx.awx.inventory: &inventory_changed
+                name: "{{ p }}-inv"
+                organization: "{{ p }}-org"
+                description: second
+                variables: {env: prod}
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.inventory: *inventory_changed
+              register: r4
+            - name: 建立 host
+              awx.awx.host:
+                name: "{{ p }}-{{ item }}"
+                inventory: "{{ p }}-inv"
+                variables: {ansible_connection: local}
+              loop: [h1, h2, h3]
+              register: r5
+            - name: 再次建立 host（沒有變更）
+              awx.awx.host:
+                name: "{{ p }}-h1"
+                inventory: "{{ p }}-inv"
+                variables: {ansible_connection: local}
+              register: r6
+            - name: 停用 host
+              awx.awx.host: &host_disabled
+                name: "{{ p }}-h3"
+                inventory: "{{ p }}-inv"
+                enabled: false
+              register: r7
+            - name: 再次停用 host（沒有變更）
+              awx.awx.host: *host_disabled
+              register: r8
+            - name: 檢查 inventory 與 host
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r.id == r3.id
+                  - r5.results | select('changed') | length == 3
+                  - r6 is not changed
+                  - r7 is changed
+                  - r8 is not changed
+            - name: 記住 inventory 的 id
+              ansible.builtin.set_fact:
+                inv_id: "{{ r.id }}"
+            - name: 建立子 group
+              awx.awx.group:
+                name: "{{ p }}-child"
+                inventory: "{{ p }}-inv"
+                hosts: ["{{ p }}-h2"]
+              register: r
+            - name: 建立 group，包含 host 與子 group
+              awx.awx.group: &group
+                name: "{{ p }}-group"
+                inventory: "{{ p }}-inv"
+                variables: {port: 80}
+                hosts: ["{{ p }}-h1", "{{ p }}-h3"]
+                children: ["{{ p }}-child"]
+              register: r2
+            - name: 再次建立 group（沒有變更）
+              awx.awx.group: *group
+              register: r3
+            - name: 移出 host
+              awx.awx.group: &group_fewer
+                name: "{{ p }}-group"
+                inventory: "{{ p }}-inv"
+                hosts: ["{{ p }}-h1"]
+              register: r4
+            - name: 再次移出 host（沒有變更）
+              awx.awx.group: *group_fewer
+              register: r5
+            - name: 讀取給 ansible 的 inventory
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/inventories/{{ inv_id }}/script/?hostvars=1"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password }}"
+                force_basic_auth: true
+              register: script
+            - name: 檢查 group 與 inventory 的內容
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is changed
+                  - r3 is not changed
+                  - r4 is changed
+                  - r5 is not changed
+                  - script.json.all.vars.env == 'prod'
+                  - script.json[p ~ '-group'].hosts == [p ~ '-h1']
+                  - script.json[p ~ '-group'].children == [p ~ '-child']
+                  - script.json[p ~ '-group'].vars.port == 80
+                  - p ~ '-h3' not in script.json._meta.hostvars
+            - name: 刪除 host
+              awx.awx.host:
+                name: "{{ p }}-h3"
+                inventory: "{{ p }}-inv"
+                state: absent
+              register: r
+            - name: 刪除 group
+              awx.awx.group: &group_absent
+                name: "{{ p }}-group"
+                inventory: "{{ p }}-inv"
+                state: absent
+              register: r2
+            - name: 再次刪除 group（沒有變更）
+              awx.awx.group: *group_absent
+              register: r3
+            - name: 刪除 inventory
+              awx.awx.inventory: &inventory_absent
+                name: "{{ p }}-inv"
+                organization: "{{ p }}-org"
+                state: absent
+              register: r4
+            - name: 再次刪除 inventory（沒有變更）
+              awx.awx.inventory: *inventory_absent
+              register: r5
+            - name: 檢查刪除 inventory
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is changed
+                  - r3 is not changed
+                  - r4 is changed
+                  - r5 is not changed
+
             # team
             - name: 建立團隊
               awx.awx.team:
