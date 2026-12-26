@@ -121,18 +121,6 @@ func TestCleaner(t *testing.T) {
 	if err := st.Reset(ctx, settings.ActivityRetentionDays); err != nil {
 		t.Fatal(err)
 	}
-	// 其他副本正在清理。
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(0x706c61796163)); err != nil {
-		t.Fatal(err)
-	}
-	clean(0, 2502)
-	if err := tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
 	clean(2500, 2)
 	set("1")
 	clean(1, 1)

@@ -55,3 +55,4 @@
 | [0039](0039-access-list-role-assignments-filter.md) | 存取列表的 role_assignments 只走到授予這個物件權限的指派 | 已採用 |
 | [0040](0040-session-limit-csrf-trusted-origins.md) | session 數上限與 CSRF 信任來源沿用 AWX 的執行期設定 | 已採用 |
 | [0041](0041-authentication-failure-limit.md) | 驗證失敗以帳號加來源位址計數，存在 PostgreSQL，超過時回 429 | 已採用 |
+| [0042](0042-worker-leader-heartbeat-bus.md) | worker 以專用連線的 advisory lock 選負責者，以資料表心跳判定失聯，NOTIFY 只送識別資料 | 已採用 |

@@ -9,17 +9,17 @@ import (
 	"context"
 )
 
-const tryAdvisoryXactLock = `-- name: TryAdvisoryXactLock :one
+const tryAdvisoryLock = `-- name: TryAdvisoryLock :one
 
-SELECT pg_try_advisory_xact_lock($1::bigint)
+SELECT pg_try_advisory_lock($1::bigint)
 `
 
 // 共用的 advisory lock。
-// 取得 advisory lock，已被其他交易持有時回傳 false，不等待；鎖在交易結束時放開。
-// 給定期清理使用，讓同一時間只有一個副本執行（key 各自不同，見各套件的常數）。
-func (q *Queries) TryAdvisoryXactLock(ctx context.Context, key int64) (bool, error) {
-	row := q.db.QueryRow(ctx, tryAdvisoryXactLock, key)
-	var pg_try_advisory_xact_lock bool
-	err := row.Scan(&pg_try_advisory_xact_lock)
-	return pg_try_advisory_xact_lock, err
+// 取得 session 層級的 advisory lock，已被其他連線持有時回傳 false，不等待；連線結束時放開。
+// 只能在專用連線上使用（見 bus.Leader、ADR 0042），不可用連線池。
+func (q *Queries) TryAdvisoryLock(ctx context.Context, key int64) (bool, error) {
+	row := q.db.QueryRow(ctx, tryAdvisoryLock, key)
+	var pg_try_advisory_lock bool
+	err := row.Scan(&pg_try_advisory_lock)
+	return pg_try_advisory_lock, err
 }

@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// 過期的 session 與 token 分批刪除（超過一批也全部刪除，還沒過期的保留）；其他副本正在清理
-// （持有 advisory lock）時不刪除，由它繼續（#34）。
+// 過期的 session 與 token 分批刪除（超過一批也全部刪除，還沒過期的保留）；其他交易
+// 鎖住的略過，留到下一輪（#34）。
 func TestDeleteExpiredInBatches(t *testing.T) {
 	ctx := t.Context()
 	pool, users := newDB(t)
@@ -18,7 +18,6 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 		table  string
 		// lockOne 鎖住一筆過期的資料列；空字串表示以 expires 欄位選擇。
 		lockOne string
-		lockID  int64
 		remove  func(context.Context) (int64, error)
 	}{
 		{
@@ -26,14 +25,14 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 			`INSERT INTO sessions (key_hash, user_id, expires)
 			 SELECT sha256(i::text::bytea), $1::bigint, now() - make_interval(secs => i) FROM generate_series(1, $2::int) i
 			 UNION ALL SELECT 'valid', $1::bigint, now() + interval '1 hour'`,
-			"sessions", "", sessionCleanupLockID, NewSessions(pool, false).DeleteExpired,
+			"sessions", "", NewSessions(pool, false).DeleteExpired,
 		},
 		{
 			"tokens",
 			`INSERT INTO tokens (token_hash, user_id, expires)
 			 SELECT sha256(i::text::bytea), $1::bigint, now() - make_interval(secs => i) FROM generate_series(1, $2::int) i
 			 UNION ALL SELECT 'valid', $1::bigint, now() + interval '1 hour'`,
-			"tokens", "", tokenCleanupLockID, NewTokens(pool, nil).DeleteExpired,
+			"tokens", "", NewTokens(pool, nil).DeleteExpired,
 		},
 		{
 			// 最後一次失敗超過 15 分鐘、沒有鎖定（或鎖定也已超過 15 分鐘）的計數（ADR 0041）。保留的是鎖定 5 分鐘前
@@ -45,7 +44,7 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 			 FROM generate_series(1, $2::int) i WHERE $1::bigint IS NOT NULL
 			 UNION ALL SELECT 'valid', 5, now() - interval '20 minutes', now() - interval '5 minutes'`,
 			"auth_failures", "SELECT 1 FROM auth_failures WHERE key_hash <> 'valid' ORDER BY last_failure LIMIT 1 FOR UPDATE",
-			authFailureCleanupLockID, NewLimiter(pool, nil).DeleteExpired,
+			NewLimiter(pool, nil).DeleteExpired,
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -60,26 +59,8 @@ func TestDeleteExpiredInBatches(t *testing.T) {
 				return n
 			}
 
-			// 其他副本持有 lock：不刪除。
-			tx, err := pool.Begin(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", c.lockID); err != nil {
-				t.Fatal(err)
-			}
-			if n, err := c.remove(ctx); err != nil || n != 0 {
-				t.Errorf("DeleteExpired while locked = %d, %v", n, err)
-			}
-			if err := tx.Rollback(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if got := count(); got != expired+1 {
-				t.Errorf("rows after locked cleanup = %d, want %d", got, expired+1)
-			}
-
 			// 其他交易鎖住的過期資料略過，其餘全部刪除；放開後下一輪刪除。
-			tx, err = pool.Begin(ctx)
+			tx, err := pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}

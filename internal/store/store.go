@@ -73,3 +73,30 @@ func scanUTC(m *pgtype.Map) {
 		Codec: &pgtype.ArrayCodec{ElementType: tstz},
 	})
 }
+
+// Connect 以連線池的設定建立一條不屬於連線池的連線，給 session 層級的 advisory lock 與 LISTEN
+// 使用（ADR 0042），由呼叫端關閉。
+//
+// 伺服器端在約 25 秒內發現對方消失並結束連線（釋放鎖）；系統預設的 keepalive 要兩小時以上。
+func Connect(ctx context.Context, pool *pgxpool.Pool) (*pgx.Conn, error) {
+	conn, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig)
+	if err != nil {
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	// 連線之後才設定：有些連線代理不接受這些啟動參數。
+	if _, err := conn.Exec(ctx, `SELECT set_config('tcp_keepalives_idle', '10', false),
+		set_config('tcp_keepalives_interval', '5', false),
+		set_config('tcp_keepalives_count', '3', false),
+		set_config('tcp_user_timeout', '25000', false)`); err != nil {
+		CloseConn(ctx, conn)
+		return nil, fmt.Errorf("set TCP keepalive: %w", err)
+	}
+	return conn, nil
+}
+
+// CloseConn 關閉 Connect 建立的連線。ctx 已取消時仍會通知伺服器結束連線，最多等 5 秒。
+func CloseConn(ctx context.Context, conn *pgx.Conn) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = conn.Close(ctx)
+}

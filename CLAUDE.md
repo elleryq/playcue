@@ -72,7 +72,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 任何有環境變數的設定都可以改用 `<ENV>_FILE` 從檔案讀取（例如 `PLAYCUE_DATABASE_URL_FILE`），與 `<ENV>` 同時設定時視為錯誤（`config.go`）。
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
-  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色定期刪除過期的 session、token 與驗證失敗的計數，以及超過保留天數的稽核紀錄（都分批刪除，以 advisory lock 讓同一時間只有一個副本執行）。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
+  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `lead`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數與超過保留天數的稽核紀錄，ADR 0042）。同一時間只需要一個副本做的工作加在 `lead` 中。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
@@ -124,7 +124,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 回應的欄位名稱與順序以 AWX 為準，用 struct 定義欄位順序。
 - `internal/auth/`：可串接的驗證器（ADR 0024）。`Authenticator` 有三種結果：沒有這種憑證（`nil, nil`，交給下一個）、成功（`*Identity`）、憑證錯誤（`*auth.Error`，401／403，不再嘗試）；其他錯誤由 API 層回 500。`Chain` 的順序是 Basic、token（都是 `Authorization` header）、session（cookie）。
   - `Basic`：訊息同 DRF；`AUTH_BASIC_ENABLED` 為 false 時視為沒有憑證；不建立 session、不更新 `last_login`。驗證失敗記 warning（帳號、來源位址），不記密碼。
-  - `Limiter`：Basic 與 session 登入共用的驗證失敗次數限制（ADR 0041）：以（帳號, 來源位址）的 SHA-256 計數在 `auth_failures` 表，15 分鐘內失敗 5 次鎖定 1 分鐘、之後加倍到 1 小時，鎖定中回 429（`Retry-After`，訊息同 DRF 的 `Throttled`）且不驗證密碼。驗證前 `Begin`、驗證後 `Attempt.Fail`／`Succeed`（其他錯誤以 defer 的 `Done` 結束，不計數）；驗證前只讀取一次計數，同一個 key 同時驗證的數量在每個副本中限制為門檻減去已失敗的次數，其他的等待。過期的計數由 worker 清理。驗證失敗的 log 以 `FailureLog` 在每個副本中節流（同一個（方式, 帳號, 來源位址）每分鐘一筆，之後附上略過的次數），Basic、token、session 登入共用 `api` 建立的一個；新的驗證失敗路徑也要經過它。
+  - `Limiter`：Basic 與 session 登入共用的驗證失敗次數限制（ADR 0041）：以（帳號, 來源位址）的 SHA-256 計數在 `auth_failures` 表，15 分鐘內失敗 5 次鎖定 1 分鐘、之後加倍到 1 小時，鎖定中回 429（`Retry-After`，訊息同 DRF 的 `Throttled`）且不驗證密碼。驗證前 `Begin`、驗證後 `Attempt.Fail`／`Succeed`（其他錯誤以 defer 的 `Done` 結束，不計數）；驗證前只讀取一次計數，同一個 key 同時驗證的數量在每個副本中限制為門檻減去已失敗的次數，其他的等待。過期的計數由負責者清理。驗證失敗的 log 以 `FailureLog` 在每個副本中節流（同一個（方式, 帳號, 來源位址）每分鐘一筆，之後附上略過的次數），Basic、token、session 登入共用 `api` 建立的一個；新的驗證失敗路徑也要經過它。
   - `Sessions`：session 存在 `sessions` 表，cookie（`playcue_sessionid`）是隨機 token，資料庫只存 SHA-256。閒置逾時為 `SESSION_COOKIE_AGE`；登入時在同一個交易中刪除超過 `SESSIONS_PER_USER` 的舊 session（同 AWX，-1 不限制，`LoginParams.Limit` 為 nil；有上限時以 `FOR NO KEY UPDATE` 鎖住使用者，讓同一個使用者的登入依序執行）。剩餘時間少於逾時減 1 分鐘時才延長（避免每個請求都寫入），是否延長以資料庫的時間判斷，在 CSRF 檢查之後才延長。`Session` 的 `String`／`LogValue` 不輸出 token。`DeleteUser` 給修改密碼時使用。`Login` 在交易中以 `FOR SHARE` 鎖住使用者並比對密碼的版本（`LoginParams.PasswordVersion`，來自 `identity.AuthenticateVersion`），驗證之後密碼被修改或使用者被刪除時回傳 `identity.ErrInvalidCredentials`，登入回 401。
   - `Tokens`／`TokenAuth`：personal access token（`Authorization: Bearer playcue_pat_...`，ADR 0032）。`tokens` 表只存 SHA-256。不存在、過期或格式不正確都是 401 `Invalid token.`，不退回 session。`last_used` 最多每分鐘更新一次；有效期間由設定 `OAUTH2_PROVIDER` 決定，建立時計算。scope 只有 `read`、`write`（包含 `read`），以 `ParseScope` 檢查。`Create` 在交易中鎖住使用者並以 `Recheck` 確認憑證。
   - `Recheck`：在交易中、鎖住使用者之後，確認請求的憑證沒有在驗證之後被撤銷（session、token 的資料列還在且沒有過期、token 仍有 write scope，Basic 的 `users.password_version` 沒有改變），無效時回傳 `core.ErrUnknownActor`。
@@ -134,7 +134,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - 修改與刪除先鎖住資料列、讀出舊值，以 `Schema.Diff` 計算差異；沒有改變時不寫入也不記錄。刪除操作者自己時，要在刪除之前記錄（帳號由資料庫讀出）。
   - 操作者（`actor`）為 nil 表示系統（CLI）；節點名稱由 `api` 以 `audit.WithNode` 放進 context。
   - 可見範圍由紀錄的 `Organizations`、`Subject` 與 `rbac.VisibleActivity` 決定（先查出可以存取的 id，再以實際的值組成條件，#77）。新增資源時要決定它所屬的組織。
-  - `Cleaner` 由 `worker`、`all` 角色執行，依設定 `ACTIVITY_STREAM_RETENTION_DAYS`（預設 365，0 為永久保留）分批刪除；設定不合格時不刪除。
+  - `Cleaner` 由負責者執行，依設定 `ACTIVITY_STREAM_RETENTION_DAYS`（預設 365，0 為永久保留）分批刪除；設定不合格時不刪除。
 - `internal/core/`：領域邏輯，不依賴 API 的形狀。`core.ValidationError`（欄位錯誤與非欄位錯誤，訊息沿用 Django／DRF）與 `core.ErrNotFound` 由 `resource` 的錯誤處理轉成 400／404，資源可以直接回傳。寫入方法的 actor 不是存在的使用者時回傳 `core.ErrUnknownActor`，以 `core.IsActorConstraint` 判斷外鍵名稱；新增有 `created_by_id`／`modified_by_id` 的資料表時要更新 `core/actor.go` 的清單，`TestActorConstraints` 會從資料庫核對。
   - `identity/`：使用者、組織、團隊。`Service` 提供 `List*`／`Count*`（以 `UserSchema`、`OrganizationSchema`、`TeamSchema` 組成的 `query.Query`）、`Get*`、`Create*`、`Update*`（傳入完整的物件；使用者只驗證與鎖住後的值不同的欄位，資料庫中已存的不合法值不影響其他欄位的修改，#68）、`Delete*`；寫入方法的 `actor` 寫入 `created_by`／`modified_by`，nil 表示系統；actor 不是存在的使用者時回傳 `ErrUnknownActor`（即 `core.ErrUnknownActor`）。唯一性與外鍵以資料庫的 constraint 檢查，轉成 `ValidationError`。
   - 其他資源以 `EXISTS` 指向使用者的關聯（`created_by`、`modified_by`、角色指派與 token 的 `user`）一律以 `identity.UserRef` 宣告（稽核紀錄的操作者是更嚴格的嵌入欄位，不要改）：經過關聯只能以 `id`、`username`、`first_name`、`last_name` 篩選與排序，避免猜出看不到的使用者的 email（ADR 0036）。指向組織、團隊的關聯同樣以 `identity.OrganizationRef`／`TeamRef` 宣告，只能以 `id`、`name`、`description` 篩選與排序，組織沒有 `teams` 關聯（ADR 0037）。關聯的對象有可見範圍時，經過關聯只能使用摘要中的欄位、只走一層，新增資源的關聯時依同樣的規則；所有已驗證的使用者都看得到的資源（role definition、content type）不受限制。
@@ -152,6 +152,11 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `internal/store/`：`Open` 建立 pgxpool 連線池；`List`／`Count` 執行 `query.Query`（資料列以 `db` tag 對應到 struct，正規表示式錯誤轉成 `*query.Error`）；`Migrate`／`CheckMigrations` 以 goose 處理 `migrations/` 內 embed 的 SQL 檔，並以 advisory lock 避免多個行程同時執行。不可在 log 或錯誤中輸出連線字串。`Open` 讓 timestamptz 一律讀成 UTC（pgx 預設是 `time.Local`），session 的 `timezone` 也預設為 UTC（時間轉成文字的篩選與輸出一致），API 輸出的時間因此以 `Z` 結尾，同 AWX（#75，`internal/api/tztest` 以非 UTC 的 `time.Local` 確認）；連線池要經過 `Open` 建立。
   - 固定查詢寫在 `internal/store/queries/*.sql`，由 sqlc 產生到 `internal/store/db`（package `db`，設定在 `sqlc.yaml`）。產生的程式碼要 commit，不可手動修改。
   - 新增 migration 時檔名依序編號（`00002_...sql`），已合併的 migration 不再修改。
+- `internal/bus/`：`LISTEN`／`NOTIFY` 與負責者選舉（ADR 0042），都使用連線池之外的專用連線（`store.Connect`）。
+  - `Publish(ctx, tx, channel, payload)` 在交易中呼叫，commit 之後才送出。payload 只放識別資料（最多 7999 位元組），內容從資料庫讀取；大量寫入時一批只通知一次。
+  - 訂閱要在 `Bus.Run` 之前以 `Subscribe` 宣告。`Subscription.Next` 收到 `Resync` 時表示可能遺漏訊息，要從資料庫重新讀取；另外以定期檢查作為後備。目前還沒有訂閱者，`serve` 尚未啟動 `Bus`。
+  - `Leader.Run` 成為負責者時執行傳入的函式，失去身分時取消它的 ctx。可能短暫有兩個負責者，寫入要以資料列的鎖與狀態條件保護。
+- `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（之後的 job 控制），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
 - `internal/settings/`：執行期設定的註冊表（`Registry`／`Definition`）與存取（`Store`），值以 JSONB 存在 `settings` 表，只存修改過的值。啟動設定不在這裡（見套件文件）。內建設定在 `builtin.go` 的 `NewDefaultRegistry`；`ReadOnly` 的設定（例如 migration 產生的 `INSTALL_UUID`）不能由 `Set`／`Reset` 修改，但會讀取資料庫中的值。`Object` 設定的內容以 `Definition.Check` 檢查（讀寫都會檢查，要接受之後的版本加入的內容）；只在寫入時的檢查用 `CheckSet`。`NoFallback` 的設定在資料庫的值不合格時 `Get` 回傳錯誤，不改用預設值（給預設值最寬鬆的安全設定）。
 - `internal/runner/`：ansible-runner 串流協定（ADR 0006）。`Transmit(w, Job{Kwargs, PrivateDataDir fs.FS})` 對應 `ansible-runner transmit`；`Process(r, Handler)` 解析 worker 的輸出（status、event、artifacts、eof），結束碼取自 artifacts 的 `rc`。worker 回報的失敗是 `Result.Status`，不是 error。starting status 的 `Env` 含有注入的憑證，不可記錄、存檔前要遮蔽；錯誤訊息也不可附上 worker 輸出的原文。`testdata/*.stream` 是上游 worker 實際的輸出，產生方式見 `testdata/README.md`。
 - `internal/executor/`：執行器介面（ADR 0005）。`Executor.Submit(ctx, runner.Job)` 回傳 `Work`：`Results`（worker 的原始輸出，每次從頭讀，交給 `runner.Process`）、`Status`（搬運的狀態，不是 job 結果）、`Cancel`、`Release`。同時執行數由 scheduler 控制。
@@ -168,7 +173,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
 - `deploy/container/Containerfile`：多階段建置，最終映像檔是 `scratch`，只有執行檔、CA 憑證與可寫的 `/tmp`（runner 的暫存檔用），以 UID 65532 執行。
   - 版本以 `-ldflags "-X main.version=..."` 注入，未注入時取 VCS revision。
 - `deploy/compose/`：最小部署範例（PostgreSQL、migrate、playcue、執行節點 `exec`）。執行節點是社群 receptor 映像檔加上 podman，以 rootless podman 執行 EE，需要 privileged。`gen-certs.sh` 產生 mesh 的憑證與簽章金鑰到 `certs/`（不 commit）。說明見該目錄的 README。
-- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
+- `internal/`：依 `docs/design/scope.md`「Repository 結構」配置。`core/` 依領域分套件，`api/` 負責 API 表示。除了 `store/`、`settings/`、`query/`、`api/`、`auth/`、`audit/`、`runner/`、`executor/`、`bus/`、`worker/`、`core/identity/`、`core/rbac/`、`api/gateway/`、`api/controller/`、`api/identityapi/`、`api/rbacapi/`、`api/tokenapi/` 與 `api/activityapi/`，多數套件目前只有 `doc.go`。
 
 ## 設計文件與 ADR
 
