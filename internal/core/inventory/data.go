@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/elleryq/playcue/internal/store/db"
 )
 
@@ -30,13 +32,25 @@ type GroupData struct {
 //
 // 這是 inventory script 的輸出格式，與 ansible 的 yaml plugin 讀取的靜態檔案不同，執行 job 時要以可執行的 script
 // 提供（#59）。inventory 不存在時回傳 core.ErrNotFound。
+//
+// 所有查詢在同一個 snapshot 中讀取，所以 Service 的 conn 必須是連線池，不能是已經執行過查詢的交易。
 func (s *Service) Data(ctx context.Context, id int64, o DataOptions) (map[string]any, error) {
-	q := db.New(s.conn)
+	var out map[string]any
+	err := pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+		if err == nil {
+			out, err = data(ctx, db.New(tx), id, o)
+		}
+		return err
+	})
+	return out, err
+}
+
+func data(ctx context.Context, q *db.Queries, id int64, o DataOptions) (map[string]any, error) {
 	variables, err := q.GetInventoryVariables(ctx, id)
 	if err != nil {
 		return nil, notFound(err)
 	}
-	// 各查詢之間可能有其他寫入：都以 id 對應，不在前面的結果中的略過。
 	hosts, err := q.ListInventoryHosts(ctx, id)
 	if err != nil {
 		return nil, err

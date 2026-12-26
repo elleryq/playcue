@@ -73,7 +73,7 @@ CREATE INDEX group_children_child_id_idx ON group_children (child_id);
 
 -- host 與 group 的紀錄所屬的 inventory，用於可見範圍；物件刪除之後仍然知道它屬於哪個 inventory。
 ALTER TABLE activity_stream ADD COLUMN inventory_id bigint;
-CREATE INDEX activity_stream_inventory_id_idx ON activity_stream (inventory_id);
+CREATE INDEX activity_stream_inventory_id_idx ON activity_stream (inventory_id) WHERE inventory_id IS NOT NULL;
 
 -- 角色的名稱不可重複，同 00013。
 -- +goose StatementBegin

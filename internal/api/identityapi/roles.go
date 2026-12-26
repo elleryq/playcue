@@ -12,14 +12,22 @@ import (
 	"github.com/elleryq/playcue/internal/core/rbac"
 )
 
-// SetTeamGrant 指派（on 為 true）或撤銷團隊的角色，其他同 SetGrant：依序鎖住物件、actor。
+// SetTeamGrant 指派（on 為 true）或撤銷團隊的角色，其他同 SetGrant：依序鎖住團隊與物件、actor。
 func (s *Service) SetTeamGrant(ctx context.Context, rb *rbac.Service, teamID int64, g Grant, on bool, check CreateCheck) (rbac.TeamAssignment, error) {
 	var out rbac.TeamAssignment
 	lock := func(ctx context.Context, tx pgx.Tx) error {
 		if !on || g.ObjectID == nil || g.Role.ContentType == nil {
 			return nil
 		}
-		return rb.WithTx(tx).LockObject(ctx, rbac.Object{Type: *g.Role.ContentType, ID: *g.ObjectID})
+		// 與刪除組織的順序相同：組織、團隊、其他物件。指派的外鍵也會鎖住團隊，不先鎖會與刪除組織 deadlock。
+		rb, obj := rb.WithTx(tx), rbac.Object{Type: *g.Role.ContentType, ID: *g.ObjectID}
+		if obj.Type == rbac.TypeOrganization {
+			return rb.LockObject(ctx, obj)
+		}
+		if _, err := tx.Exec(ctx, "SELECT 1 FROM teams WHERE id = $1 FOR KEY SHARE", teamID); err != nil {
+			return err // 團隊不存在時由指派回報錯誤
+		}
+		return rb.LockObject(ctx, obj)
 	}
 	err := s.Write(ctx, rb, lock, func(ctx context.Context, _ pgx.Tx, rb *rbac.Service, actor identity.User) error {
 		err := check(ctx, rb, actor)

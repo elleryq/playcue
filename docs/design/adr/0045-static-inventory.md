@@ -47,13 +47,14 @@ AWX 的做法：
 ### 寫入
 
 - 修改 host、group 與成員關係時，先以 `FOR NO KEY UPDATE` 鎖住 inventory，再檢查名稱與循環。host 與 group 共用名稱。
-- 新增 host 時檢查組織的 `max_hosts`，規則同 AWX（同名的 host 在組織中只算一次，superuser 也適用，0 為不限制），以 advisory lock 讓同一個組織的檢查依序執行。改名與移動 inventory 不檢查。
+- 新增 host 時檢查組織的 `max_hosts`，規則同 AWX（同名的 host 在組織中只算一次，superuser 也適用，0 為不限制），以 advisory lock 讓同一個組織的檢查依序執行。改名與移動 inventory 不檢查，因此可以超過上限：AWX 在啟動 job 時再檢查一次，Playcue 也必須在 #59 加上。
 - 刪除 inventory 同步執行，回傳 204。刪除 group 同 AWX，遞迴刪除只屬於它的 host 與子 group。
 
 ### 變數
 
 - 保存原文。先以 JSON 解析，失敗時以 YAML 解析，沒有引號的值依 PyYAML（YAML 1.1）的規則判斷型別。
 - 無法以 JSON 表示的值（日期、`.nan`、`!vault` 等 tag）與重複的 key 是驗證錯誤。
+- 原文最多 1 MiB，展開 alias 之後最多是原文的 10 倍加 64 KiB。沒有上限時，1 MB 的內容可以展開成 100 GB。自己從語法樹轉換，不使用 YAML 套件的解碼：它檢查重複 key 的時間是 key 數的平方。
 - 變數不是機密：看得到 inventory 的人都看得到，也會記錄在稽核中。機密要放在 credential。
 
 ### 給 ansible 的 inventory
@@ -63,7 +64,7 @@ AWX 的做法：
 
 ### 稽核
 
-- host 與 group 的紀錄另外記下 inventory 的 id，看得到 inventory 就看得到這些紀錄，包括已經刪除的 host 與 group。
+- host 與 group 的紀錄另外記下 inventory 的 id，看得到 inventory 就看得到這些紀錄，包括已經刪除的 host 與 group。移動到其他組織之後，新的組織也看得到移動之前的紀錄（包含以前的變數）。
 - 刪除 inventory 只記一筆，附上 host 與 group 的數量；刪除 group 時一併刪除的物件各有一筆。
 
 ### 不提供

@@ -10,8 +10,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/store/db"
@@ -84,6 +86,65 @@ func WithNode(ctx context.Context, node string) context.Context {
 //
 // 回傳錯誤時呼叫端要讓交易失敗。
 func Record(ctx context.Context, tx pgx.Tx, actor *int64, e Entry) error {
+	p, err := params(ctx, actor, e)
+	if err != nil {
+		return err
+	}
+	n, err := db.New(tx).RecordActivity(ctx, p)
+	if err != nil {
+		return fmt.Errorf("record activity: %w", err)
+	}
+	if n == 0 {
+		return core.ErrUnknownActor
+	}
+	return nil
+}
+
+// recordBatch 是 RecordAll 一次送出的筆數。
+const recordBatch = 500
+
+// RecordAll 依序記錄 entries，結果同逐筆呼叫 Record，但分批送出，不必每筆等待一次來回。
+func RecordAll(ctx context.Context, tx pgx.Tx, actor *int64, entries []Entry) error {
+	for chunk := range slices.Chunk(entries, recordBatch) {
+		var q queue
+		for _, e := range chunk {
+			p, err := params(ctx, actor, e)
+			if err != nil {
+				return err
+			}
+			if _, err := db.New(&q).RecordActivity(ctx, p); err != nil {
+				return err
+			}
+		}
+		var missing bool
+		for _, query := range q.QueuedQueries {
+			query.Exec(func(tag pgconn.CommandTag) error {
+				missing = missing || tag.RowsAffected() == 0
+				return nil
+			})
+		}
+		if err := tx.SendBatch(ctx, &q.Batch).Close(); err != nil {
+			return fmt.Errorf("record activity: %w", err)
+		}
+		if missing {
+			return core.ErrUnknownActor
+		}
+	}
+	return nil
+}
+
+// queue 讓 sqlc 產生的 Exec 查詢排入 pgx.Batch，而不是立即執行。
+type queue struct {
+	pgx.Batch
+	db.DBTX // nil：只能用於 Exec
+}
+
+func (q *queue) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	q.Queue(sql, args...)
+	return pgconn.CommandTag{}, nil
+}
+
+func params(ctx context.Context, actor *int64, e Entry) (db.RecordActivityParams, error) {
 	node, _ := ctx.Value(nodeKey{}).(string)
 	changes := e.Changes
 	if changes == nil {
@@ -91,7 +152,7 @@ func Record(ctx context.Context, tx pgx.Tx, actor *int64, e Entry) error {
 	}
 	raw, err := json.Marshal(changes)
 	if err != nil {
-		return fmt.Errorf("encode activity changes: %w", err)
+		return db.RecordActivityParams{}, fmt.Errorf("encode activity changes: %w", err)
 	}
 	p := db.RecordActivityParams{
 		Operation: string(e.Operation), Node: node, ActorID: actor,
@@ -108,14 +169,7 @@ func Record(ctx context.Context, tx pgx.Tx, actor *int64, e Entry) error {
 	if e.Role != nil {
 		p.RoleID, p.RoleName = &e.Role.ID, &e.Role.Name
 	}
-	n, err := db.New(tx).RecordActivity(ctx, p)
-	if err != nil {
-		return fmt.Errorf("record activity: %w", err)
-	}
-	if n == 0 {
-		return core.ErrUnknownActor
-	}
-	return nil
+	return p, nil
 }
 
 func optionalID(id int64) *int64 {

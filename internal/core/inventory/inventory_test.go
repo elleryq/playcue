@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -332,4 +334,79 @@ func TestCompatInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.equal("w2", vars, map[string]any{"env": "prod", "port": 80.0})
+}
+
+// race 同時執行 fns，回傳成功的數量；失敗的必須是驗證錯誤或 HostLimitError。
+func (e *env) race(fns ...func() error) int {
+	e.Helper()
+	errs := make([]error, len(fns))
+	var wg sync.WaitGroup
+	for i, fn := range fns {
+		wg.Go(func() { errs[i] = fn() })
+	}
+	wg.Wait()
+	ok := 0
+	for _, err := range errs {
+		_, invalid := errors.AsType[*core.ValidationError](err)
+		_, limited := errors.AsType[*HostLimitError](err)
+		switch {
+		case err == nil:
+			ok++
+		case !invalid && !limited:
+			e.Errorf("unexpected error: %v", err)
+		}
+	}
+	return ok
+}
+
+// 檢查與寫入之間不能有其他的寫入：同名的 host 與 group、合起來形成循環、跨 inventory 的 max_hosts。
+func TestConcurrentEdits(t *testing.T) {
+	e := newEnv(t)
+	second := e.inventory("second")
+	in := func(inv int64, fn func(ctx context.Context, ed *Edit) error) func() error {
+		return func() error {
+			return e.tx(func(ctx context.Context, tx pgx.Tx) error {
+				ed, err := e.svc.Edit(ctx, tx, nil, inv)
+				if err != nil {
+					return err
+				}
+				return fn(ctx, ed)
+			})
+		}
+	}
+	host := func(inv int64, name string) func() error {
+		return in(inv, func(ctx context.Context, ed *Edit) error {
+			_, err := ed.CreateHost(ctx, Host{Name: name})
+			return err
+		})
+	}
+	for i := range 10 {
+		n := fmt.Sprintf("n%d", i)
+		group := in(e.inv.ID, func(ctx context.Context, ed *Edit) error {
+			_, err := ed.CreateGroup(ctx, Group{Name: n})
+			return err
+		})
+		if ok := e.race(host(e.inv.ID, n), group, host(e.inv.ID, n), group); ok != 1 {
+			t.Errorf("%d writers created %s", ok, n)
+		}
+		a, b := e.group("a"+n, ""), e.group("b"+n, "")
+		child := func(p, c int64) func() error {
+			return in(e.inv.ID, func(ctx context.Context, ed *Edit) error { return ed.SetChild(ctx, p, c, true) })
+		}
+		if ok := e.race(child(a.ID, b.ID), child(b.ID, a.ID)); ok != 1 {
+			t.Errorf("%d of two opposite associations succeeded", ok)
+		}
+	}
+	for _, sql := range []string{"DELETE FROM hosts", "UPDATE organizations SET max_hosts = 3"} {
+		if _, err := e.pool.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var fns []func() error
+	for i := range 6 {
+		fns = append(fns, host([]int64{e.inv.ID, second.ID}[i%2], fmt.Sprintf("m%d", i)))
+	}
+	if ok := e.race(fns...); ok != 3 {
+		t.Errorf("%d hosts were created, the limit is 3", ok)
+	}
 }

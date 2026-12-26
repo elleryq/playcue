@@ -174,9 +174,11 @@ func (s *Service) Edit(ctx context.Context, tx pgx.Tx, actor *int64, id int64) (
 	return &Edit{Inventory: Inventory(row), tx: tx, q: q, actor: actor}, nil
 }
 
-func (e *Edit) record(ctx context.Context, entry audit.Entry) error {
-	entry.Organizations, entry.Inventory = []int64{e.Inventory.OrganizationID}, e.Inventory.ID
-	return audit.Record(ctx, e.tx, e.actor, entry)
+func (e *Edit) record(ctx context.Context, entries ...audit.Entry) error {
+	for i := range entries {
+		entries[i].Organizations, entries[i].Inventory = []int64{e.Inventory.OrganizationID}, e.Inventory.ID
+	}
+	return audit.RecordAll(ctx, e.tx, e.actor, entries)
 }
 
 func hostObject(h Host) audit.Object {
@@ -245,13 +247,12 @@ func (e *Edit) deleteHosts(ctx context.Context, ids []int64) error {
 		return err
 	}
 	slices.SortFunc(rows, func(a, b db.Host) int { return strings.Compare(a.Name, b.Name) })
-	for _, row := range rows {
+	entries := make([]audit.Entry, len(rows))
+	for i, row := range rows {
 		h := Host(row)
-		if err := e.record(ctx, audit.Entry{Operation: audit.Delete, Object: hostObject(h), Changes: hostAudit.Values(h)}); err != nil {
-			return err
-		}
+		entries[i] = audit.Entry{Operation: audit.Delete, Object: hostObject(h), Changes: hostAudit.Values(h)}
 	}
-	return nil
+	return e.record(ctx, entries...)
 }
 
 func (e *Edit) host(ctx context.Context, id int64) (Host, error) {
@@ -448,14 +449,17 @@ func (e *Edit) DeleteGroup(ctx context.Context, id int64) error {
 		return err
 	}
 	// 依刪除的順序由下而上，要求刪除的 group 在最後。
-	slices.SortFunc(rows, func(a, b db.Group) int { return slices.Index(groups, b.ID) - slices.Index(groups, a.ID) })
-	for _, row := range rows {
-		g := Group(row)
-		if err := e.record(ctx, audit.Entry{Operation: audit.Delete, Object: groupObject(g), Changes: groupAudit.Values(g)}); err != nil {
-			return err
-		}
+	order := make(map[int64]int, len(groups))
+	for i, g := range groups {
+		order[g] = i
 	}
-	return nil
+	slices.SortFunc(rows, func(a, b db.Group) int { return order[b.ID] - order[a.ID] })
+	entries := make([]audit.Entry, len(rows))
+	for i, row := range rows {
+		g := Group(row)
+		entries[i] = audit.Entry{Operation: audit.Delete, Object: groupObject(g), Changes: groupAudit.Values(g)}
+	}
+	return e.record(ctx, entries...)
 }
 
 // SetHost 把 host 加入（on 為 true）或移出 group；已經是要求的狀態時不做任何事。任何一個不在這個 inventory 時回傳

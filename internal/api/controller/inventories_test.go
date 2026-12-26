@@ -1,7 +1,9 @@
 package controller_test
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -240,4 +242,63 @@ func TestInventoryHostLimit(t *testing.T) {
 	want(t, e.Do(&e.Super, http.MethodPatch, v2+"organizations/"+id(e.OrgA.ID)+"/", obj{"max_hosts": 1}), http.StatusOK)
 	e.post(e.AdminA, "inventories/"+inv+"/hosts/", obj{"name": "h"})
 	e.status(e.Super, http.MethodPost, v2+"inventories/"+inv+"/hosts/", obj{"name": "h2"}, http.StatusForbidden, "maximum number of 1 hosts")
+}
+
+// 檢查權限之後、鎖住之前 inventory 移到其他組織時，以新的組織重新檢查。
+func TestInventoryRecheckAfterMove(t *testing.T) {
+	e := newInvEnv(t)
+	inv, _ := e.post(e.Super, "inventories/", obj{"name": "inv", "organization": e.OrgA.ID})
+	host, _ := e.post(e.Super, "inventories/"+inv+"/hosts/", obj{"name": "h"})
+	tx, err := e.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM inventories FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(t.Context(), "UPDATE inventories SET organization_id = $1", e.OrgB.ID); err != nil {
+		t.Fatal(err)
+	}
+	patch := e.Async(&e.AdminA, http.MethodPatch, v2+"hosts/"+host+"/", obj{"enabled": false})
+	del := e.Async(&e.AdminA, http.MethodDelete, v2+"inventories/"+inv+"/", nil)
+	e.WaitForLockWaiters(2)
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, done := range []<-chan *httptest.ResponseRecorder{patch, del} {
+		if rec := e.Await(done); rec.Code != http.StatusForbidden {
+			t.Errorf("status = %d %s, want 403", rec.Code, rec.Body)
+		}
+	}
+	if m := e.get(e.Super, "hosts/"+host+"/"); m["enabled"] != true {
+		t.Errorf("host = %v", m)
+	}
+}
+
+// 指派團隊的角色時先鎖團隊、再鎖 inventory，與刪除組織的順序相同。
+func TestTeamGrantLockOrder(t *testing.T) {
+	e := newInvEnv(t)
+	inv, _ := e.post(e.Super, "inventories/", obj{"name": "inv", "organization": e.OrgA.ID})
+	team := e.Team("T", e.OrgA)
+	roles := e.get(e.Super, "role_definitions/?name=Inventory+Read")
+	tx, err := e.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM teams FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	done := e.Async(&e.Super, http.MethodPost, v2+"role_team_assignments/", obj{
+		"role_definition": roles["results"].([]any)[0].(obj)["id"], "team": team.ID, "object_id": inv,
+	})
+	e.WaitForLockWaiters(1)
+	if _, err := tx.Exec(t.Context(), "SELECT 1 FROM inventories FOR UPDATE NOWAIT"); err != nil {
+		t.Fatalf("the inventory is locked before the team: %v", err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want(t, e.Await(done), http.StatusCreated)
 }
