@@ -90,7 +90,7 @@ type services struct {
 func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc, s services) (stop func(), err error) {
 	w := &worker.Worker{Conn: s.pool, Logger: s.logger, Name: s.node}
 	if !c.Mesh.enabled() {
-		s.logger.WarnContext(ctx, "the receptor options are not set; this worker does not run jobs")
+		s.logger.WarnContext(ctx, "the receptor options are not set; this worker does not run jobs, and no jobs are scheduled while it is the leader")
 		ctx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
 		wg.Go(func() { w.Run(ctx) })
@@ -131,6 +131,11 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 			return mesh.Executor(receptor.Target{Node: node, WorkType: c.Mesh.WorkType})
 		},
 	}
+	names := make([]string, len(nodes))
+	for i, n := range nodes {
+		names[i] = n.Name
+	}
+	jobs.Reachable = mesh.Watch(names)
 	w.Session = jobs.Session
 	sched := &scheduler.Scheduler{
 		Conn: s.pool, Logger: s.logger, Wake: b.Subscribe(job.ChannelSchedule),
@@ -158,7 +163,10 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 // runLeader 參加負責者選舉，成為負責者時執行同一時間只需要一個副本做的工作（ADR 0042）與 extra，直到 ctx 取消。
 func (s services) runLeader(ctx context.Context, extra []func(context.Context)) {
 	reaper := &worker.Reaper{Conn: s.pool, Logger: s.logger, OnLost: func(ctx context.Context, tx pgx.Tx, w worker.Lost) error {
-		_, _, err := job.Lost(ctx, tx, w.ID)
+		returned, failed, err := job.Lost(ctx, tx, w.ID)
+		if err == nil && len(returned)+len(failed) > 0 {
+			s.logger.WarnContext(ctx, "jobs lost their worker", "worker", w.Name, "returned", returned, "failed", failed)
+		}
 		return err
 	}}
 	cleaner := &audit.Cleaner{Conn: s.pool, Logger: s.logger, Retention: func(ctx context.Context) (int64, error) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,8 @@ const (
 	lockID int64 = 0x706c617973 // "plays"
 	// workerMaxAge 是心跳多久沒更新就不再指派工作；判定失聯需要 60 秒，在那之前就避開它。
 	workerMaxAge = 30 * time.Second
+	// timeout 是一次排程的時間上限，資料庫連線沒有回應時不會一直卡住。
+	timeout = 30 * time.Second
 )
 
 // 等待排程的說明。第一個同 AWX。
@@ -85,6 +88,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 // schedule 在一個交易中處理失去控制者的工作並指派等待中的工作。
 func (s *Scheduler) schedule(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	limit, err := s.Limit(ctx) // 在交易外讀取，避免多用一條連線
 	if err != nil {
 		return err
@@ -133,9 +138,6 @@ func (s *Scheduler) assign(ctx context.Context, tx pgx.Tx, limit int) ([]assignm
 	if err != nil {
 		return nil, fmt.Errorf("list workers: %w", err)
 	}
-	if len(workers) == 0 {
-		return nil, q.ExplainPendingJobs(ctx, NoWorker)
-	}
 	active, err := q.ListAssignedJobs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list running jobs: %w", err)
@@ -152,24 +154,32 @@ func (s *Scheduler) assign(ctx context.Context, tx pgx.Tx, limit int) ([]assignm
 		return nil, fmt.Errorf("list pending jobs: %w", err)
 	}
 	var out []assignment
-	explanation := NoCapacity
+	// 不是因為容量而等待的工作，依原因分組。
+	waiting := map[string][]int64{NoNode: {}, NoWorker: {}}
 	for _, j := range pending {
 		if free <= 0 {
 			break
 		}
 		nodes := s.Nodes(j)
 		if len(nodes) == 0 {
-			explanation = NoNode
+			waiting[NoNode] = append(waiting[NoNode], j.ID)
+			continue
+		}
+		nodes = slices.DeleteFunc(slices.Clone(nodes), func(n Node) bool {
+			return !slices.ContainsFunc(workers, func(w db.ListSchedulableWorkersRow) bool { return slices.Contains(w.ExecutionNodes, n.Name) })
+		})
+		if len(nodes) == 0 {
+			waiting[NoWorker] = append(waiting[NoWorker], j.ID)
 			continue
 		}
 		node, ok := pickNode(nodes, onNode, limit)
 		if !ok {
 			continue
 		}
-		w := workers[0]
-		for _, c := range workers[1:] {
-			if onWorker[c.ID] < onWorker[w.ID] {
-				w = c
+		var w *db.ListSchedulableWorkersRow // 至少有一個 worker 連得到 node
+		for i, c := range workers {
+			if slices.Contains(c.ExecutionNodes, node) && (w == nil || onWorker[c.ID] < onWorker[w.ID]) {
+				w = &workers[i]
 			}
 		}
 		if err := job.Assign(ctx, tx, j, node, w.ID, w.Name); err != nil {
@@ -180,7 +190,14 @@ func (s *Scheduler) assign(ctx context.Context, tx pgx.Tx, limit int) ([]assignm
 		free--
 		out = append(out, assignment{j.ID, node, w.Name})
 	}
-	return out, q.ExplainPendingJobs(ctx, explanation)
+	other := []int64{}
+	for reason, ids := range waiting {
+		if err := q.ExplainPendingJobs(ctx, db.ExplainPendingJobsParams{Explanation: reason, JobIds: ids, Listed: true}); err != nil {
+			return nil, err
+		}
+		other = append(other, ids...)
+	}
+	return out, q.ExplainPendingJobs(ctx, db.ExplainPendingJobsParams{Explanation: NoCapacity, JobIds: other, Listed: false})
 }
 
 // pickNode 選擇剩餘容量最多的節點，相同時選前面的。

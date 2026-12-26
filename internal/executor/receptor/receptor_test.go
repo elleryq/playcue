@@ -1,6 +1,7 @@
 package receptor
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -385,5 +386,32 @@ func TestReleaseAbandonedUnreachable(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(cfg.DataDir, cfg.NodeID))
 	if err != nil || len(entries) != 0 {
 		t.Errorf("data dir = %v, %v", entries, err)
+	}
+}
+
+// 只有執行節點明確回報已釋放，或沒有這個 unit 時才算成功。
+func TestRequestRelease(t *testing.T) {
+	n := startNode(t, testConfig(t))
+	for reply, want := range map[string]string{
+		`{"released": "job1abc"}`:           "",
+		"ERROR: unknown work unit job1abc":  "",
+		"ERROR: could not verify signature": "could not verify signature",
+		`{"release pending": "job1abc"}`:    "unexpected reply",
+		"":                                  "unexpected reply",
+	} {
+		t.Run(reply, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			go func() {
+				defer func() { _ = server.Close() }()
+				_, _ = io.WriteString(server, "Receptor Control, node exec\n")
+				_, _ = bufio.NewReader(server).ReadString('\n')
+				_, _ = io.WriteString(server, reply+"\n")
+			}()
+			err := n.requestRelease(client, "exec", "job1abc")
+			if (want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), want)) {
+				t.Errorf("err = %v, want %q", err, want)
+			}
+		})
 	}
 }

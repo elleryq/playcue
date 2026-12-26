@@ -26,6 +26,9 @@ func validID(id string) bool {
 	}) < 0
 }
 
+// isUnknownUnit 回報 err 是不是 receptor 找不到 unit 的錯誤（上游沒有匯出可以比對的錯誤）。
+func isUnknownUnit(err error) bool { return strings.Contains(err.Error(), "unknown work unit") }
+
 // ReleaseAbandoned 停止並釋放執行節點 node 上、由已經失效的行程送出的 unit（ADR 0048）。unit 已不存在時也視為
 // 成功；連不上執行節點或它拒絕時回傳錯誤，由呼叫端稍後再試。
 //
@@ -96,10 +99,15 @@ func (n *Node) requestRelease(conn net.Conn, node, unitID string) error {
 		return err
 	}
 	if msg, ok := strings.CutPrefix(reply, "ERROR:"); ok {
-		if strings.Contains(msg, "unknown work unit") {
-			return nil
+		if err := errors.New(strings.TrimSpace(msg)); !isUnknownUnit(err) {
+			return err
 		}
-		return errors.New(strings.TrimSpace(msg))
+		return nil
+	}
+	// {"released": "<unit ID>"}；"release pending" 等其他回應不算確認。
+	var result map[string]any
+	if err := json.Unmarshal([]byte(reply), &result); err != nil || result["released"] == nil {
+		return errors.New("unexpected reply from the control service")
 	}
 	return nil
 }

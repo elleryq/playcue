@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -105,17 +107,19 @@ type env struct {
 	pool     *pgxpool.Pool
 	workerID int64
 	stop     func()
+	nodes    atomic.Pointer[[]string] // 目前連得到的執行節點
 }
 
 func startSession(t *testing.T, ex executor.Executor, h Handler) *env {
 	t.Helper()
-	return startSessionWith(t, ex, h, timeouts{cancel: time.Second, stop: time.Second, release: 5 * time.Second, retry: 20 * time.Millisecond})
+	return startSessionWith(t, ex, h, timeouts{cancel: time.Second, stop: time.Second, release: 5 * time.Second, retry: 20 * time.Millisecond, unreachable: 200 * time.Millisecond, check: 10 * time.Millisecond})
 }
 
 func startSessionWith(t *testing.T, ex executor.Executor, h Handler, limits timeouts) *env {
 	t.Helper()
 	pool := migrated.NewPool(t)
 	e := &env{t: t, pool: pool}
+	e.nodes.Store(&[]string{"exec"})
 	must(t, pool.QueryRow(t.Context(), "INSERT INTO workers (name) VALUES ('w') RETURNING id").Scan(&e.workerID))
 	b := bus.New(pool, slog.New(slog.DiscardHandler))
 	c := &Controller{
@@ -126,8 +130,9 @@ func startSessionWith(t *testing.T, ex executor.Executor, h Handler, limits time
 			}
 			return ex, nil
 		},
-		Handlers: map[job.Type]Handler{job.TypeJob: h},
-		timeouts: &limits,
+		Reachable: func() []string { return *e.nodes.Load() },
+		Handlers:  map[job.Type]Handler{job.TypeJob: h},
+		timeouts:  &limits,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	busCtx, stopBus := context.WithCancel(context.Background())
@@ -353,11 +358,7 @@ func TestStop(t *testing.T) {
 	e := startSession(t, ex, handlerFunc(prepared))
 	id := e.assign(job.TypeJob)
 	w := recv(t, ex.works)
-	var accepts bool
-	must(t, e.pool.QueryRow(t.Context(), "SELECT accepts_jobs FROM workers WHERE id = $1", e.workerID).Scan(&accepts))
-	if !accepts {
-		t.Error("running worker does not accept jobs")
-	}
+	e.waitNodes("exec")
 	e.stop()
 	if j := e.wait(id, done); j.Status != job.Failed || j.Explanation != explainStopped {
 		t.Errorf("job = %s, %q", j.Status, j.Explanation)
@@ -366,10 +367,7 @@ func TestStop(t *testing.T) {
 	if !w.released {
 		t.Error("work was not released")
 	}
-	must(t, e.pool.QueryRow(t.Context(), "SELECT accepts_jobs FROM workers WHERE id = $1", e.workerID).Scan(&accepts))
-	if accepts {
-		t.Error("stopped worker still accepts jobs")
-	}
+	e.waitNodes()
 }
 
 // 已被判定失聯時，結果不會覆蓋負責者寫入的狀態；沒有釋放的工作留給 Sweeper。
@@ -403,23 +401,109 @@ func TestLostWorkerDoesNotOverwrite(t *testing.T) {
 	}
 }
 
+// waitNodes 等到 worker 登記的執行節點是 want。
+func (e *env) waitNodes(want ...string) {
+	e.t.Helper()
+	var got []string
+	for deadline := time.Now().Add(testTimeout); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		must(e.t, e.pool.QueryRow(e.t.Context(), "SELECT execution_nodes FROM workers WHERE id = $1", e.workerID).Scan(&got))
+		if slices.Equal(got, want) {
+			return
+		}
+	}
+	e.t.Fatalf("execution nodes = %v, want %v", got, want)
+}
+
+// 使用者取消之後才停止時，不等完取消的時限，狀態仍是 canceled。
+func TestStopAfterCancel(t *testing.T) {
+	ex := newFake()
+	asked := make(chan struct{}, 1)
+	ex.onCancel = func(*fakeWork) { asked <- struct{}{} }
+	e := startSessionWith(t, ex, handlerFunc(prepared), timeouts{
+		cancel: time.Minute, stop: 200 * time.Millisecond, release: time.Second, retry: 20 * time.Millisecond, unreachable: time.Minute, check: time.Second,
+	})
+	id := e.assign(job.TypeJob)
+	recv(t, ex.works)
+	e.cancel(id)
+	recv(t, asked)
+	begin := time.Now()
+	e.stop()
+	if d := time.Since(begin); d > 10*time.Second {
+		t.Errorf("stopped after %s", d)
+	}
+	if j := e.wait(id, done); j.Status != job.Canceled || j.Explanation != explainUnended {
+		t.Errorf("job = %s, %q", j.Status, j.Explanation)
+	}
+}
+
+// 執行節點消失時，執行中的工作以 error 結束，交給 Sweeper 清除；短暫斷線不影響。
+func TestNodeLost(t *testing.T) {
+	ex := newFake()
+	ex.releaseErr = errors.New("not confirmed")
+	e := startSession(t, ex, handlerFunc(prepared))
+	none, exec := []string{}, []string{"exec"}
+	id := e.assign(job.TypeJob)
+	w := recv(t, ex.works)
+	e.nodes.Store(&none)
+	time.Sleep(50 * time.Millisecond)
+	e.nodes.Store(&exec)
+	time.Sleep(300 * time.Millisecond)
+	if j, err := job.Get(t.Context(), e.pool, id); err != nil || j.Status != job.Running {
+		t.Errorf("job after a short interruption = %s, %v", j.Status, err)
+	}
+	w.send(status("successful"), eof)
+	e.wait(id, done)
+
+	id = e.assign(job.TypeJob)
+	recv(t, ex.works)
+	e.nodes.Store(&none)
+	if j := e.wait(id, done); j.Status != job.Error || j.Explanation != explainUnreachable {
+		t.Errorf("job = %s, %q", j.Status, j.Explanation)
+	}
+	e.waitUnits(2, 2)
+}
+
+// 登記的更新暫時失敗時重試，不必等 worker 結束才清除。
+func TestAbandonRetries(t *testing.T) {
+	ex := newFake()
+	ex.releaseErr = errors.New("not confirmed")
+	e := startSession(t, ex, handlerFunc(prepared))
+	id := e.assign(job.TypeJob)
+	w := recv(t, ex.works)
+	e.failUpdates("work_units", func() {
+		w.send(status("successful"), eof)
+		e.wait(id, done)
+		time.Sleep(100 * time.Millisecond)
+		e.waitUnits(1, 0)
+	})
+	e.waitUnits(1, 1)
+}
+
+// failUpdates 在執行 f 期間讓 table 的修改都失敗。
+func (e *env) failUpdates(table string, f func()) {
+	e.t.Helper()
+	for _, sql := range []string{
+		"CREATE FUNCTION fail_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write failed'; END $$",
+		"CREATE TRIGGER fail_write BEFORE UPDATE ON " + table + " FOR EACH ROW EXECUTE FUNCTION fail_write()",
+	} {
+		_, err := e.pool.Exec(e.t.Context(), sql)
+		must(e.t, err)
+	}
+	f()
+	_, err := e.pool.Exec(e.t.Context(), "DROP TRIGGER fail_write ON "+table)
+	must(e.t, err)
+}
+
 // 結果暫時寫不進資料庫時重試。
 func TestFinishRetries(t *testing.T) {
 	ex := newFake()
 	e := startSession(t, ex, handlerFunc(prepared))
 	id := e.assign(job.TypeJob)
 	w := recv(t, ex.works)
-	for _, sql := range []string{
-		"CREATE FUNCTION fail_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write failed'; END $$",
-		"CREATE TRIGGER fail_write BEFORE UPDATE ON unified_jobs FOR EACH ROW EXECUTE FUNCTION fail_write()",
-	} {
-		_, err := e.pool.Exec(t.Context(), sql)
-		must(t, err)
-	}
-	w.send(status("successful"), eof)
-	time.Sleep(200 * time.Millisecond)
-	_, err := e.pool.Exec(t.Context(), "DROP TRIGGER fail_write ON unified_jobs")
-	must(t, err)
+	e.failUpdates("unified_jobs", func() {
+		w.send(status("successful"), eof)
+		time.Sleep(200 * time.Millisecond)
+	})
 	if j := e.wait(id, done); j.Status != job.Successful {
 		t.Errorf("job = %s, %q", j.Status, j.Explanation)
 	}
@@ -427,6 +511,12 @@ func TestFinishRetries(t *testing.T) {
 
 // 開始執行的回應遺失時，沒有人在執行的工作要結束，不會一直停在 running。
 func TestUnknownRunningJob(t *testing.T) {
+	for want, cancel := range map[job.Status]bool{job.Error: false, job.Canceled: true} {
+		t.Run(string(want), func(t *testing.T) { testUnknownRunningJob(t, cancel, want) })
+	}
+}
+
+func testUnknownRunningJob(t *testing.T, cancel bool, want job.Status) {
 	ex := newFake()
 	e := startSession(t, ex, handlerFunc(prepared))
 	var id int64
@@ -440,9 +530,12 @@ func TestUnknownRunningJob(t *testing.T) {
 			return err
 		}
 		_, err = job.Claim(ctx, tx, id, e.workerID, "lostunit")
+		if err == nil && cancel {
+			_, err = job.Cancel(ctx, tx, id)
+		}
 		return err
 	})
-	if j := e.wait(id, done); j.Status != job.Error {
+	if j := e.wait(id, done); j.Status != want {
 		t.Errorf("job = %s, %q", j.Status, j.Explanation)
 	}
 	e.waitUnits(1, 1)
@@ -462,6 +555,14 @@ func TestMasker(t *testing.T) {
 			t.Errorf("text(%q) = %q, want %q", in, got, want)
 		}
 	}
+	// JSON 字串中的寫法（-e 的變數）。
+	m = newMasker([]string{`a"b\c<é😀`})
+	for _, in := range []string{`{"p": "a\"b\\c<é😀"}`, `{"p": "a\"b\\c\u003cé😀"}`, `{"p": "a\"b\\c<\u00e9\ud83d\ude00"}`} {
+		if got := m.text(in); got != `{"p": "`+masked+`"}` {
+			t.Errorf("text(%q) = %q", in, got)
+		}
+	}
+	m = newMasker(nil)
 	env := m.env(map[string]string{"AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "s", "ANSIBLE_NET_PASSWORD": "s", "MY_API": "", "ANSIBLE_FORCE_COLOR": "1"})
 	if env["AWS_ACCESS_KEY_ID"] != "id" || env["AWS_SECRET_ACCESS_KEY"] != masked || env["ANSIBLE_NET_PASSWORD"] != masked ||
 		env["MY_API"] != "" || env["ANSIBLE_FORCE_COLOR"] != "1" {

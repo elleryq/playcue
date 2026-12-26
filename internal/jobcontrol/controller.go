@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -19,7 +20,7 @@ import (
 const (
 	// DefaultInterval 是沒有收到通知時重新檢查的間隔。
 	DefaultInterval = 10 * time.Second
-	// dbTimeout 是停止期間每次寫入資料庫的時間上限。
+	// dbTimeout 是每次存取資料庫的時間上限，連線沒有回應時不會一直卡住。
 	dbTimeout = 10 * time.Second
 )
 
@@ -33,9 +34,14 @@ type timeouts struct {
 	release time.Duration
 	// retry 是寫入結果失敗時重試的間隔。
 	retry time.Duration
+	// unreachable 是執行節點連續無法連線多久之後放棄執行中的工作，每隔 check 檢查一次。
+	unreachable, check time.Duration
 }
 
-var defaultTimeouts = timeouts{cancel: 2 * time.Minute, stop: 10 * time.Second, release: 5 * time.Minute, retry: 5 * time.Second}
+var defaultTimeouts = timeouts{
+	cancel: 2 * time.Minute, stop: 10 * time.Second, release: 5 * time.Minute, retry: 5 * time.Second,
+	unreachable: 5 * time.Minute, check: 10 * time.Second,
+}
 
 // Controller 執行指派給這個 worker 的工作。
 type Controller struct {
@@ -43,7 +49,9 @@ type Controller struct {
 	Logger *slog.Logger
 	// Executor 回傳送到執行節點 node 的執行器。
 	Executor func(node string) (executor.Executor, error)
-	Handlers map[job.Type]Handler
+	// Reachable 回傳目前連得到的執行節點，只有這些節點的工作會指派給這個 worker。
+	Reachable func() []string
+	Handlers  map[job.Type]Handler
 	// Wake 訂閱 job.ChannelWorker。
 	Wake *bus.Subscription
 	// Interval 為 0 時使用 DefaultInterval。
@@ -59,25 +67,30 @@ func (c *Controller) Session(ctx context.Context, workerID int64) {
 		Controller: c, workerID: workerID, limits: *cmp.Or(c.timeouts, &defaultTimeouts),
 		ended: ctx.Done(), running: map[int64]context.CancelCauseFunc{},
 	}
-	accepting := false
+	accepted := []string{}
 	for ctx.Err() == nil {
 		// 設定失敗時，下一輪再試。
-		if !accepting {
-			if err := s.accept(ctx, true); err != nil {
+		if nodes := c.Reachable(); !slices.Equal(nodes, accepted) {
+			if err := s.accept(ctx, nodes); err != nil {
 				c.logError(ctx, "accept jobs", err)
 			} else {
-				accepting = true
+				c.Logger.InfoContext(ctx, "reachable execution nodes changed", "execution_nodes", nodes)
+				accepted = nodes
 			}
 		}
 		if err := s.poll(ctx); err != nil {
 			c.logError(ctx, "check assigned jobs", err)
 		}
-		s.wait(ctx)
+		interval := cmp.Or(c.Interval, DefaultInterval)
+		if len(accepted) == 0 {
+			interval = min(interval, time.Second) // 剛啟動，還沒連上 mesh
+		}
+		s.wait(ctx, interval)
 	}
 	// 先不再接受工作，再退回還沒開始的，最後等執行中的工作結束。失敗時由排程處理（job.Lost）。
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbTimeout)
 	defer cancel()
-	if err := errors.Join(s.accept(stopCtx, false), job.Return(stopCtx, c.Conn, workerID)); err != nil {
+	if err := errors.Join(s.accept(stopCtx, []string{}), job.Return(stopCtx, c.Conn, workerID)); err != nil {
 		c.logError(stopCtx, "stop accepting jobs", err)
 	}
 	s.wg.Wait()
@@ -101,13 +114,16 @@ type session struct {
 	running map[int64]context.CancelCauseFunc // 執行中的工作
 }
 
-func (s *session) accept(ctx context.Context, ok bool) error {
-	return db.New(s.Conn).SetWorkerAcceptsJobs(ctx, db.SetWorkerAcceptsJobsParams{ID: s.workerID, Accepts: ok})
+// accept 登記可以指派給這個 worker 的執行節點。
+func (s *session) accept(ctx context.Context, nodes []string) error {
+	ctx, cancel := context.WithTimeout(ctx, dbTimeout)
+	defer cancel()
+	return db.New(s.Conn).SetWorkerExecutionNodes(ctx, db.SetWorkerExecutionNodesParams{ID: s.workerID, ExecutionNodes: nodes})
 }
 
-// wait 等到有給這個 worker 的通知，或經過 Interval。
-func (s *session) wait(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, cmp.Or(s.Interval, DefaultInterval))
+// wait 等到有給這個 worker 的通知，或經過 interval。
+func (s *session) wait(ctx context.Context, interval time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, interval)
 	defer cancel()
 	id := strconv.FormatInt(s.workerID, 10)
 	for {
@@ -122,7 +138,9 @@ var errCanceled = errors.New("job was canceled")
 
 // poll 開始執行新指派的工作，並取消使用者要求取消的。
 func (s *session) poll(ctx context.Context) error {
-	rows, err := db.New(s.Conn).ListWorkerJobs(ctx, s.workerID)
+	dbCtx, cancelDB := context.WithTimeout(ctx, dbTimeout)
+	defer cancelDB()
+	rows, err := db.New(s.Conn).ListWorkerJobs(dbCtx, s.workerID)
 	if err != nil {
 		return err
 	}
@@ -137,9 +155,13 @@ func (s *session) poll(ctx context.Context) error {
 			s.start(ctx, row.ID)
 		case !ok:
 			// Claim 的 commit 成功但沒有收到回應，沒有送出。剛結束的工作也會到這裡，此時 Finish 回傳 ErrState。
-			err := job.Finish(ctx, s.Conn, row.ID, s.workerID, job.Outcome{Status: job.Error, Explanation: explainInternal})
+			o := job.Outcome{Status: job.Error, Explanation: explainInternal}
+			if row.CancelFlag {
+				o = job.Outcome{Status: job.Canceled}
+			}
+			err := job.Finish(dbCtx, s.Conn, row.ID, s.workerID, o)
 			if err == nil {
-				err = db.New(s.Conn).AbandonWorkUnit(ctx, row.WorkUnitID)
+				err = db.New(s.Conn).AbandonWorkUnit(dbCtx, row.WorkUnitID)
 			}
 			if err != nil && !errors.Is(err, job.ErrState) {
 				return err

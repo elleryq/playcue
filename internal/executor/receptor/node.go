@@ -31,6 +31,14 @@ const tlsClientName = "playcue"
 // DefaultSigningExpiration 是工作簽章（JWT）的預設有效期，與 receptor 相同。
 const DefaultSigningExpiration = 5 * time.Minute
 
+const (
+	// pingInterval 是 Watch 檢查執行節點的間隔。
+	pingInterval = 2 * time.Second
+	pingTimeout  = 5 * time.Second
+	// pingMaxAge 是多久沒有回應就視為連不到，容許遺失幾次。
+	pingMaxAge = 20 * time.Second
+)
+
 // Config 是 mesh 節點的設定。檔案路徑都由呼叫端提供，Start 不會修改它們。
 type Config struct {
 	// NodeID 是本節點在 mesh 上的 node ID，必須唯一（見 ADR 0021），
@@ -49,8 +57,9 @@ type Config struct {
 	// SigningExpiration 是簽章的有效期；零值表示 DefaultSigningExpiration。
 	SigningExpiration time.Duration
 	// DataDir 是 workceptor 的 data dir。unit 存放在 <DataDir>/<NodeID>/，
-	// 其中的 stdin 含有注入的憑證，該目錄以 0700 建立。要讓重新啟動的行程
-	// 接續 unit，DataDir 必須持久化，NodeID 也不能改變。
+	// 其中的 stdin 含有注入的憑證，該目錄以 0700 建立。使用每個行程各自
+	// 的暫存目錄，結束後刪除：workceptor 會自動接續目錄中之前的 unit，與資料庫的
+	// 狀態無關（ADR 0048）。
 	DataDir string
 	// Logger 接收 receptor 的 log；nil 表示不輸出。
 	Logger *slog.Logger
@@ -227,8 +236,7 @@ func (n *Node) Err() error {
 
 // Close 等待進行中的 Release 完成（或 ctx 結束）後停止 mesh 節點。Close
 // 開始後，Submit、Release 等都回傳 ErrClosed。還沒 Release 的 unit 留在
-// data dir，以同一個 node ID 與 data dir 重新 Start 時，workceptor 會在
-// 背景接續。
+// data dir，由呼叫端刪除；執行節點上的以 ReleaseAbandoned 清除。
 func (n *Node) Close(ctx context.Context) error {
 	n.mu.Lock()
 	already := n.closing
@@ -295,6 +303,44 @@ func (n *Node) WaitRoute(ctx context.Context, node string) error {
 		_, err := n.nc.PathCost(node)
 		return err == nil, nil
 	})
+}
+
+// Watch 開始定期 ping nodes，直到 mesh 節點停止。回傳的函式列出目前連得到的，依 nodes 的順序。
+//
+// 不只看路由：主機直接消失（沒有關閉連線）時，路由會一直留著。
+func (n *Node) Watch(nodes []string) (reachable func() []string) {
+	replied := make([]atomic.Pointer[time.Time], len(nodes)) // 最近一次收到回應的時間
+	for i, node := range nodes {
+		// 各節點分開，其中一個卡住時不影響其他的。
+		go func() {
+			_ = poll(n.ctx, pingInterval, func() (bool, error) {
+				if n.ping(node) {
+					replied[i].Store(new(time.Now()))
+				}
+				return false, nil
+			})
+		}()
+	}
+	return func() []string {
+		out := []string{}
+		for i, node := range nodes {
+			if t := replied[i].Load(); t != nil && time.Since(*t) < pingMaxAge && n.stopErr() == nil {
+				out = append(out, node)
+			}
+		}
+		return out
+	}
+}
+
+func (n *Node) ping(node string) bool {
+	if _, err := n.nc.PathCost(node); err != nil {
+		return false // 沒有路由
+	}
+	// 上游的 goroutine 在 ctx 結束時才全部返回，所以每次使用自己的 ctx。
+	ctx, cancel := context.WithTimeout(n.ctx, pingTimeout)
+	defer cancel()
+	_, _, err := n.nc.Ping(ctx, node, n.nc.MaxForwardingHops())
+	return err == nil
 }
 
 func loadClientTLS(cfg Config) (*tls.Config, error) {

@@ -1,9 +1,12 @@
 package jobcontrol
 
 import (
+	"encoding/json"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf16"
 )
 
 // masked 取代機密的值，同 AWX。
@@ -20,16 +23,13 @@ var (
 type masker struct{ r *strings.Replacer }
 
 func newMasker(secrets []string) masker {
-	// 較長的先比對，避免其中一個是另一個的開頭時留下後半段。
-	s := slices.Clone(secrets)
-	slices.SortFunc(s, func(a, b string) int { return len(b) - len(a) })
-	var pairs []string
+	var values []string
 	add := func(v string) {
 		if strings.TrimSpace(v) != "" {
-			pairs = append(pairs, v, masked)
+			values = append(append(values, v), jsonForms(v)...)
 		}
 	}
-	for _, v := range s {
+	for _, v := range secrets {
 		add(v)
 		// 多行的機密（私鑰）可能只出現其中一行，或換行被改寫。
 		if strings.Contains(v, "\n") {
@@ -40,7 +40,37 @@ func newMasker(secrets []string) masker {
 			}
 		}
 	}
+	// 較長的先比對，避免其中一個是另一個的開頭時留下後半段。
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	pairs := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		pairs = append(pairs, v, masked)
+	}
 	return masker{strings.NewReplacer(pairs...)}
+}
+
+// jsonForms 是 v 在 JSON 字串中的寫法（例如 -e 的變數）：Go 的兩種，以及 Python 預設把非 ASCII 字元跳脫的。
+func jsonForms(v string) []string {
+	var plain strings.Builder
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return nil // 字串不會失敗
+	}
+	html, _ := json.Marshal(v)
+	unquote := func(s string) string { return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), `"`), `"`) }
+	raw := unquote(plain.String())
+	var ascii strings.Builder
+	for _, c := range raw {
+		if c < 0x7f {
+			ascii.WriteRune(c)
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{c}) {
+			fmt.Fprintf(&ascii, `\u%04x`, u)
+		}
+	}
+	return []string{raw, unquote(string(html)), ascii.String()}
 }
 
 func (m masker) text(s string) string {

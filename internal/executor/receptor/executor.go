@@ -163,13 +163,14 @@ type work struct {
 	dir string // 本機的 unit 目錄
 
 	mu      sync.Mutex
-	release *release // Release 開始後不為 nil
+	release *release       // Release 開始後不為 nil
+	cancels sync.WaitGroup // 進行中的 CancelUnit，在 release 為 nil 時加入；release 要等它們結束
 }
 
 // release 是進行中或已完成的 Release。
 type release struct {
 	done chan struct{} // 結束後關閉
-	err  error         // done 關閉後才可讀；nil 表示本機 unit 目錄已刪除
+	err  error         // done 關閉後才可讀；nil 表示執行節點已釋放，本機的 unit 目錄也已刪除
 }
 
 var _ executor.Work = (*work)(nil)
@@ -300,7 +301,7 @@ func (r *results) Close() error {
 	return r.PipeReader.Close()
 }
 
-func (w *work) Cancel(context.Context) error {
+func (w *work) Cancel(ctx context.Context) error {
 	if w.isReleased() {
 		return executor.ErrReleased
 	}
@@ -316,7 +317,21 @@ func (w *work) Cancel(context.Context) error {
 	if state(st.State).Done() {
 		return nil
 	}
-	if err := accepted(w.n.w.CancelUnit(w.id)); err != nil {
+	// CancelUnit 不接受 ctx，連線沒有回應時可能等很久。
+	result := make(chan error, 1)
+	w.mu.Lock()
+	if w.release != nil {
+		w.mu.Unlock()
+		return executor.ErrReleased
+	}
+	w.cancels.Go(func() { result <- accepted(w.n.w.CancelUnit(w.id)) })
+	w.mu.Unlock()
+	select {
+	case err = <-result:
+	case <-ctx.Done():
+		err = context.Cause(ctx)
+	}
+	if err != nil {
 		return fmt.Errorf("receptor: cancel unit %s: %w", w.id, err)
 	}
 	return nil
@@ -328,8 +343,9 @@ func (w *work) Cancel(context.Context) error {
 // remote unit 的 release 是非同步的：執行節點上的 unit 釋放後，receptor 才在
 // 背景刪除本機目錄。執行節點連不上時，receptor 會持續重試；ctx 結束時回傳
 // 錯誤，但 release 仍在背景進行，Node.Close 會等它完成，再呼叫 Release 也會
-// 繼續等待。節點在完成前停止時回傳 ErrClosed 或 ErrNodeStopped，unit 留在
-// data dir，下次以同一個 data dir 啟動時由 receptor 接續。
+// 繼續等待。節點在完成前停止時回傳 ErrClosed 或 ErrNodeStopped。執行節點沒有
+// 確認釋放時，仍會刪除本機目錄，但回傳錯誤：執行節點上的工作可能還在執行，要以
+// Node.ReleaseAbandoned 清除。
 func (w *work) Release(ctx context.Context) error {
 	w.mu.Lock()
 	r := w.release
@@ -356,12 +372,17 @@ func (w *work) doRelease(r *release) {
 	defer w.n.releases.Done()
 	defer close(r.done)
 
+	w.cancels.Wait()
 	err := accepted(w.n.w.ReleaseUnit(w.id, false))
+	unconfirmed := err
+	if err != nil && isUnknownUnit(err) {
+		unconfirmed = nil // 已經不存在
+	}
 	if err != nil {
 		// 本機已經沒有這個 unit（例如已被其他人 release）時，目錄也不在了。
-		// 其他錯誤通常是執行節點拒絕 release，例如執行節點重建後 unit 已不
-		// 存在：receptor 這時不會刪除本機目錄，改用 force release（嘗試一次
-		// 執行節點，然後一定刪除本機目錄）。
+		// 其他錯誤是執行節點拒絕，或送出後沒有收到回應：receptor 這時不會刪除
+		// 本機目錄，改用 force release（嘗試一次執行節點，然後一定刪除本機目錄）。
+		// force release 不回報執行節點的結果，所以保留原本的錯誤。
 		if exists, _ := dirExists(w.dir); exists {
 			currentLogger().Warn("releasing unit on the execution node failed; removing it locally",
 				"unit", w.id, "err", err)
@@ -371,7 +392,7 @@ func (w *work) doRelease(r *release) {
 		}
 	}
 
-	// 節點停止後 receptor 不會再刪除目錄，留給下次以同一個 data dir 啟動。
+	// 節點停止後 receptor 不會再刪除目錄，由呼叫端刪除整個 data dir。
 	err = poll(w.n.ctx, 100*time.Millisecond, func() (bool, error) {
 		exists, err := dirExists(w.dir)
 		return !exists, err
@@ -381,5 +402,9 @@ func (w *work) doRelease(r *release) {
 			err = stop
 		}
 		r.err = fmt.Errorf("receptor: release unit %s: still on disk: %w", w.id, err)
+		return
+	}
+	if unconfirmed != nil {
+		r.err = fmt.Errorf("receptor: release unit %s: not confirmed by the execution node: %w", w.id, unconfirmed)
 	}
 }

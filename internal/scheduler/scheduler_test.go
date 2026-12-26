@@ -36,10 +36,13 @@ func newJob(t *testing.T, pool *pgxpool.Pool, typ job.Type) (id int64) {
 	return id
 }
 
-func newWorker(t *testing.T, pool *pgxpool.Pool, name string, accepts bool, age time.Duration) (id int64) {
+// both 是兩個執行節點都連得到。
+var both = []string{"a", "b"}
+
+func newWorker(t *testing.T, pool *pgxpool.Pool, name string, nodes []string, age time.Duration) (id int64) {
 	t.Helper()
-	must(t, pool.QueryRow(t.Context(), `INSERT INTO workers (name, accepts_jobs, last_heartbeat)
-		VALUES ($1, $2, now() - make_interval(secs => $3)) RETURNING id`, name, accepts, age.Seconds()).Scan(&id))
+	must(t, pool.QueryRow(t.Context(), `INSERT INTO workers (name, execution_nodes, last_heartbeat)
+		VALUES ($1, $2, now() - make_interval(secs => $3)) RETURNING id`, name, nodes, age.Seconds()).Scan(&id))
 	return id
 }
 
@@ -75,10 +78,10 @@ func placement(t *testing.T, pool *pgxpool.Pool, ids []int64) (nodes, workers ma
 // 依建立的順序指派，受節點與合計的上限限制，平均分給可用的 worker。
 func TestSchedule(t *testing.T) {
 	pool := migrated.NewPool(t)
-	w1 := newWorker(t, pool, "w1", true, 0)
-	newWorker(t, pool, "w2", true, 0)
-	newWorker(t, pool, "stopping", false, 0)
-	newWorker(t, pool, "silent", true, 45*time.Second)
+	w1 := newWorker(t, pool, "w1", both, 0)
+	newWorker(t, pool, "w2", both, 0)
+	newWorker(t, pool, "stopping", []string{}, 0)
+	newWorker(t, pool, "silent", both, 45*time.Second)
 	var ids []int64
 	for range 8 {
 		ids = append(ids, newJob(t, pool, job.TypeJob))
@@ -110,7 +113,7 @@ func TestSchedule(t *testing.T) {
 // 前面的工作因為節點已滿而等待時，不擋住可以在其他節點執行的。
 func TestScheduleSkipsBlocked(t *testing.T) {
 	pool := migrated.NewPool(t)
-	newWorker(t, pool, "w", true, 0)
+	newWorker(t, pool, "w", both, 0)
 	first, second, third := newJob(t, pool, job.TypeJob), newJob(t, pool, job.TypeJob), newJob(t, pool, job.TypeAdHocCommand)
 	s := newScheduler(pool, 10)
 	s.Nodes = func(j job.Job) []Node {
@@ -141,7 +144,7 @@ func TestExplanation(t *testing.T) {
 		}
 	}
 	check(newScheduler(pool, 10, Node{Name: "a"}), NoWorker)
-	newWorker(t, pool, "w", true, 0)
+	newWorker(t, pool, "w", both, 0)
 	check(newScheduler(pool, 10), NoNode)
 	check(newScheduler(pool, 0, Node{Name: "a"}), NoCapacity)
 	check(newScheduler(pool, 1, Node{Name: "a"}), "") // 指派後清除
@@ -150,7 +153,7 @@ func TestExplanation(t *testing.T) {
 // 兩個負責者短暫重疊時不超過上限，也不重複指派。
 func TestScheduleConcurrently(t *testing.T) {
 	pool := migrated.NewPool(t)
-	newWorker(t, pool, "w", true, 0)
+	newWorker(t, pool, "w", both, 0)
 	var ids []int64
 	for range 20 {
 		ids = append(ids, newJob(t, pool, job.TypeJob))
@@ -172,7 +175,7 @@ func TestScheduleConcurrently(t *testing.T) {
 // 收到通知就立即排程，不等定期檢查。
 func TestRunWakes(t *testing.T) {
 	pool := migrated.NewPool(t)
-	newWorker(t, pool, "w", true, 0)
+	newWorker(t, pool, "w", both, 0)
 	b := bus.New(pool, slog.New(slog.DiscardHandler))
 	s := newScheduler(pool, 1, Node{Name: "a"})
 	s.Wake, s.Interval = b.Subscribe(job.ChannelSchedule), time.Hour
@@ -204,5 +207,44 @@ func TestParseNode(t *testing.T) {
 		if _, err := ParseNode(in); err == nil {
 			t.Errorf("ParseNode(%q) succeeded", in)
 		}
+	}
+}
+
+// 只指派到有 worker 連得到的執行節點，由連得到的 worker 控制；各工作說明自己等待的原因。
+func TestScheduleReachable(t *testing.T) {
+	pool := migrated.NewPool(t)
+	w1 := newWorker(t, pool, "w1", []string{"b"}, 0)
+	newWorker(t, pool, "w2", []string{}, 0)
+	ids := []int64{newJob(t, pool, job.TypeJob), newJob(t, pool, job.TypeJob), newJob(t, pool, job.TypeJob)}
+	command, update := newJob(t, pool, job.TypeAdHocCommand), newJob(t, pool, job.TypeProjectUpdate)
+	_, err := pool.Exec(t.Context(), "UPDATE unified_jobs SET created = now() - interval '1 minute'")
+	must(t, err)
+	s := newScheduler(pool, 10)
+	s.Nodes = func(j job.Job) []Node {
+		switch j.Type {
+		case job.TypeAdHocCommand:
+			return []Node{{Name: "a"}}
+		case job.TypeProjectUpdate:
+			return nil
+		default:
+			return []Node{{Name: "a"}, {Name: "b", Capacity: 2}}
+		}
+	}
+	must(t, s.schedule(t.Context()))
+	nodes, workers, pending := placement(t, pool, ids)
+	if nodes["b"] != 2 || workers["w1"] != 2 || !slices.Equal(pending, ids[2:]) {
+		t.Errorf("nodes = %v, workers = %v, pending = %v", nodes, workers, pending)
+	}
+	for id, want := range map[int64]string{ids[2]: NoCapacity, command: NoWorker, update: NoNode} {
+		if got := get(t, pool, id).Explanation; got != want {
+			t.Errorf("explanation of job %d = %q, want %q", id, got, want)
+		}
+	}
+	// 連上另一個節點之後指派其他的。
+	_, err = pool.Exec(t.Context(), "UPDATE workers SET execution_nodes = '{a,b}' WHERE id = $1", w1)
+	must(t, err)
+	must(t, s.schedule(t.Context()))
+	if a, b := get(t, pool, ids[2]), get(t, pool, command); a.ExecutionNode != "a" || b.ExecutionNode != "a" {
+		t.Errorf("execution nodes = %q, %q", a.ExecutionNode, b.ExecutionNode)
 	}
 }

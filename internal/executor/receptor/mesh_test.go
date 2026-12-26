@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -121,9 +122,18 @@ func TestMesh(t *testing.T) {
 	cfg := meshConfig(t)
 	n, e := meshExecutor(t, cfg)
 	t.Run("successful", func(t *testing.T) { testMeshSuccessful(t, e) })
+	t.Run("watch", func(t *testing.T) {
+		reachable := n.Watch([]string{"nosuchnode", meshTarget})
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if err := poll(ctx, pollInterval, func() (bool, error) { return slices.Equal(reachable(), []string{meshTarget}), nil }); err != nil {
+			t.Errorf("reachable = %v, %v", reachable(), err)
+		}
+	})
 	t.Run("failed playbook", func(t *testing.T) { testMeshFailed(t, e) })
 	t.Run("cancel", func(t *testing.T) { testMeshCancel(t, e) })
 	t.Run("abandoned", func(t *testing.T) { testMeshAbandoned(t, n, e) })
+	t.Run("unconfirmed release", func(t *testing.T) { testMeshUnconfirmed(t, n, e) })
 	t.Run("remote unit gone", func(t *testing.T) { testMeshRemoteGone(t, cfg, n, e) })
 }
 
@@ -258,22 +268,30 @@ func testMeshCancel(t *testing.T, e *Executor) {
 func testMeshAbandoned(t *testing.T, n *Node, e *Executor) {
 	w := submitMesh(t, e, eeJob("mesh-abandoned", "slow.yml"))
 	started := false
-	_, err := processMesh(t, w, runner.Handler{Event: func(ev runner.Event) error {
+	res, err := processMesh(t, w, runner.Handler{Event: func(ev runner.Event) error {
 		if !started && strings.Contains(ev.Stdout, "started") {
 			started = true
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			begin := time.Now()
-			err := n.ReleaseAbandoned(ctx, meshTarget, w.id)
+			if err := n.ReleaseAbandoned(ctx, meshTarget, w.id); err != nil {
+				t.Errorf("release a running unit: %v", err)
+			}
 			t.Logf("released a running unit in %s", time.Since(begin))
-			return err
 		}
 		return nil
 	}})
 	if !started {
 		t.Fatalf("playbook did not start: %v", err)
 	}
-	t.Logf("result after release: %v", err)
+	// 執行節點上的 ansible-runner 被中止，它的 unit 已經不在。結果可能來不及送回。
+	if err == nil && res.Status.Status != "canceled" {
+		t.Errorf("result after release = %+v, want canceled", res.Status)
+	}
+	t.Logf("result after release: status %q, err %v", res.Status.Status, err)
+	if st := waitState(t, w); st.State != executor.Failed || !strings.Contains(st.Detail, "gone") {
+		t.Errorf("state after release = %+v", st)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	if err := n.ReleaseAbandoned(ctx, meshTarget, w.id); err != nil {
@@ -281,6 +299,34 @@ func testMeshAbandoned(t *testing.T, n *Node, e *Executor) {
 	}
 	if err := n.ReleaseAbandoned(ctx, "nosuchnode", w.id); err == nil {
 		t.Error("release on an unknown node succeeded")
+	}
+}
+
+// 執行節點拒絕 release 時，本機的目錄仍會刪除，但 Release 要回傳錯誤，讓呼叫端保留登記（ADR 0048）。
+func testMeshUnconfirmed(t *testing.T, n *Node, e *Executor) {
+	submitted, err := e.Submit(t.Context(), executor.NewID(1), eeJob("mesh-unconfirmed", "hello.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := submitted.(*work)
+	if _, err := processMesh(t, w, runner.Handler{}); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, w)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	signingKey := n.w.SigningKey
+	n.w.SigningKey = testConfig(t).SigningKey // 執行節點不信任的金鑰
+	err = w.Release(ctx)
+	n.w.SigningKey = signingKey
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Errorf("release = %v, want an unconfirmed release", err)
+	}
+	if exists, _ := dirExists(w.dir); exists {
+		t.Error("unit dir still exists")
+	}
+	if err := n.ReleaseAbandoned(ctx, meshTarget, w.id); err != nil {
+		t.Error(err)
 	}
 }
 

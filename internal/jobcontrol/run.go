@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/elleryq/playcue/internal/core/job"
@@ -18,9 +19,10 @@ const (
 	explainInternal = "The job could not be started because of an internal error. See the worker log for details."
 	explainStopped  = "The job was stopped because the worker that controlled it was shutting down."
 	// 沒有人要求取消，ansible-runner 卻回報被取消，同 AWX。
-	explainSignal   = "The running ansible process received a shutdown signal."
-	explainUnended  = "The job was canceled, but the execution node did not confirm that it stopped."
-	explainNoResult = "The execution node did not return a complete result."
+	explainSignal      = "The running ansible process received a shutdown signal."
+	explainUnended     = "The job was canceled, but the execution node did not confirm that it stopped."
+	explainUnreachable = "The connection to the execution node was lost and did not recover in time."
+	explainNoResult    = "The execution node did not return a complete result."
 )
 
 // run 是一個執行中的工作。
@@ -37,12 +39,14 @@ type run struct {
 // do 執行工作並寫入結果，再釋放執行端的資源。done 在結果寫入之後呼叫，可能呼叫兩次。
 func (r *run) do(ctx context.Context, done func()) {
 	defer done()
-	j, err := job.Claim(ctx, r.Conn, r.id, r.workerID, r.unitID)
+	claimCtx, cancel := context.WithTimeout(ctx, dbTimeout)
+	j, err := job.Claim(claimCtx, r.Conn, r.id, r.workerID, r.unitID)
+	cancel()
 	if errors.Is(err, job.ErrState) {
 		return // 已被取消或退回
 	}
 	if err != nil {
-		r.logError(ctx, "claim job", err) // 還是 waiting，下一輪再試
+		r.logError(ctx, "claim job", err) // 還是 waiting，或結果不明，由下一輪的 poll 處理
 		return
 	}
 	r.logger.InfoContext(ctx, "started job", "type", j.Type, "execution_node", j.ExecutionNode, "unit_id", r.unitID)
@@ -64,7 +68,7 @@ func (r *run) do(ctx context.Context, done func()) {
 func (r *run) execute(ctx context.Context, j job.Job) (work executor.Work, _ job.Outcome) {
 	work, err := r.submit(ctx, j)
 	if err == nil {
-		return work, r.follow(ctx, work)
+		return work, r.follow(ctx, j.ExecutionNode, work)
 	}
 	if ctx.Err() != nil {
 		return nil, interrupted(ctx, job.Outcome{})
@@ -105,8 +109,9 @@ func (r *run) submit(ctx context.Context, j job.Job) (work executor.Work, err er
 	return work, nil
 }
 
-// follow 讀取結果直到工作結束。ctx 取消時要求停止，並在時限內繼續讀取，讓已經產生的結果保留下來。
-func (r *run) follow(ctx context.Context, work executor.Work) job.Outcome {
+// follow 讀取結果直到工作結束。ctx 取消時要求停止，並在時限內繼續讀取，讓已經產生的結果保留下來。執行節點消失時
+// receptor 會無限重試，所以另外檢查能不能連線。
+func (r *run) follow(ctx context.Context, node string, work executor.Work) job.Outcome {
 	readCtx, stopReading := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopReading()
 	type result struct {
@@ -119,10 +124,19 @@ func (r *run) follow(ctx context.Context, work executor.Work) job.Outcome {
 		results <- result{res, err}
 	}()
 
+	lost, stopWatch := r.watchNode(node)
+	defer stopWatch()
+	unreachable := false
 	var res result
 	select {
 	case res = <-results:
+	case <-lost:
+		unreachable = true
+		stopReading()
+		res = <-results
 	case <-ctx.Done():
+		// 使用者取消之後 worker 才停止時，不等完取消的時限。
+		defer r.afterEnd(stopReading)()
 		limit := r.limits.stop
 		if errors.Is(context.Cause(ctx), errCanceled) {
 			limit = r.limits.cancel
@@ -140,6 +154,9 @@ func (r *run) follow(ctx context.Context, work executor.Work) job.Outcome {
 		return r.outcome(ctx, res.Result)
 	}
 	r.logger.WarnContext(ctx, "job ended without a complete result", "error", r.mask.text(res.err.Error()))
+	if unreachable {
+		return job.Outcome{Status: job.Error, Explanation: explainUnreachable}
+	}
 	if ctx.Err() != nil {
 		o := interrupted(ctx, job.Outcome{})
 		if readCtx.Err() != nil && o.Status == job.Canceled {
@@ -154,6 +171,30 @@ func (r *run) follow(ctx context.Context, work executor.Work) job.Outcome {
 	return o
 }
 
+// watchNode 在 node 連續無法連線超過 limits.unreachable 時關閉 lost。
+func (r *run) watchNode(node string) (lost <-chan struct{}, stop func()) {
+	ch, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		t := time.NewTicker(r.limits.check)
+		defer t.Stop()
+		reached := time.Now()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+			}
+			if slices.Contains(r.Reachable(), node) {
+				reached = time.Now()
+			} else if time.Since(reached) >= r.limits.unreachable {
+				close(ch)
+				return
+			}
+		}
+	}()
+	return ch, func() { close(done) }
+}
+
 func (r *run) process(ctx context.Context, work executor.Work) (runner.Result, error) {
 	stream, err := work.Results(ctx)
 	if err != nil {
@@ -164,6 +205,8 @@ func (r *run) process(ctx context.Context, work executor.Work) (runner.Result, e
 		if st.Status != "starting" {
 			return nil
 		}
+		ctx, cancel := context.WithTimeout(ctx, dbTimeout) // 不能擋住結果的讀取
+		defer cancel()
 		err := job.SetRuntime(ctx, r.Conn, r.id, r.workerID, job.Runtime{
 			Args: r.mask.args(st.Command), Cwd: r.mask.text(st.Cwd), Env: r.mask.env(st.Env),
 		})
@@ -249,15 +292,23 @@ func (r *run) release(ctx context.Context, work executor.Work) {
 			r.logger.WarnContext(ctx, "release work; the leader will clean it up", "unit_id", r.unitID, "error", err)
 		}
 	}
-	dbCtx, cancel := context.WithTimeout(base, dbTimeout)
-	defer cancel()
 	q := db.New(r.Conn)
 	update := q.AbandonWorkUnit
 	if released {
 		update = q.DeleteWorkUnit
 	}
-	if err := update(dbCtx, r.unitID); err != nil {
-		// 登記留到這個 worker 結束之後，由 Sweeper 處理。
+	for {
+		dbCtx, cancel := context.WithTimeout(base, dbTimeout)
+		err := update(dbCtx, r.unitID)
+		cancel()
+		if err == nil {
+			return
+		}
 		r.logger.WarnContext(ctx, "update work unit", "unit_id", r.unitID, "error", err)
+		select {
+		case <-r.ended:
+			return // 登記期間結束之後，Sweeper 也會處理還屬於這個 worker 的
+		case <-time.After(r.limits.retry):
+		}
 	}
 }

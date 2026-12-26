@@ -272,11 +272,11 @@ type WorkUnit struct {
 }
 
 type Worker struct {
-	ID            int64
-	Name          string
-	Started       time.Time
-	LastHeartbeat time.Time
-	AcceptsJobs   bool
+	ID             int64
+	Name           string
+	Started        time.Time
+	LastHeartbeat  time.Time
+	ExecutionNodes []string
 }
 
 type WorkerCheck struct {

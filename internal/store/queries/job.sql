@@ -35,8 +35,8 @@ SELECT execution_node, worker_id::bigint AS worker_id FROM unified_jobs WHERE st
 
 -- name: ListSchedulableWorkers :many
 -- FOR KEY SHARE 讓登記在指派完成之前不會被刪除。
-SELECT id, name FROM workers
-WHERE accepts_jobs AND last_heartbeat > now() - make_interval(secs => @max_age_seconds::double precision)
+SELECT id, name, execution_nodes FROM workers
+WHERE execution_nodes <> '{}' AND last_heartbeat > now() - make_interval(secs => @max_age_seconds::double precision)
 ORDER BY id FOR KEY SHARE;
 
 -- name: LockPendingJobs :many
@@ -48,12 +48,14 @@ UPDATE unified_jobs SET status = 'waiting', worker_id = @worker_id::bigint, cont
 WHERE id = @id;
 
 -- name: ExplainPendingJobs :exec
--- 等待超過 30 秒才說明原因，避免每個工作都多寫入一次（同 AWX）。
+-- 等待超過 30 秒才說明原因，避免每個工作都多寫入一次（同 AWX）。listed 為 true 時是 job_ids 中的工作，false 時是
+-- 其他的工作。
 UPDATE unified_jobs SET job_explanation = @explanation, modified = now()
-WHERE status = 'pending' AND created < now() - interval '30 seconds' AND job_explanation <> @explanation;
+WHERE status = 'pending' AND created < now() - interval '30 seconds' AND job_explanation <> @explanation
+    AND (id = ANY(@job_ids::bigint[])) = @listed::boolean;
 
--- name: SetWorkerAcceptsJobs :exec
-UPDATE workers SET accepts_jobs = @accepts WHERE id = @id;
+-- name: SetWorkerExecutionNodes :exec
+UPDATE workers SET execution_nodes = @execution_nodes WHERE id = @id;
 
 -- name: ListWorkerJobs :many
 SELECT id, status, cancel_flag, work_unit_id FROM unified_jobs

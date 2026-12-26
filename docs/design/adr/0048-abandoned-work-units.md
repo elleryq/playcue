@@ -27,7 +27,7 @@ worker 失效時，資料庫把它控制中的工作標為失敗（ADR 0042、00
 採用 C。
 
 - `executor.Submit` 使用呼叫端指定的 ID。worker 在工作變成 `running` 的同一個交易中，把 ID 與執行節點寫入 `work_units`，之後才送出。
-- 工作結束並確認釋放之後刪除登記。釋放失敗，或送出失敗而不知道執行節點有沒有收到時，解除登記與 worker 的關聯。
+- 工作結束並確認釋放之後刪除登記。只有執行節點回報已釋放，或沒有這個 unit 時才算確認：連線中斷或被拒絕時，`receptor` 執行器仍以 force release 刪除本機的檔案，但回傳錯誤。釋放失敗，或送出失敗而不知道執行節點有沒有收到時，解除登記與 worker 的關聯。
 - 負責者每分鐘檢查一次，對沒有 worker 的登記，直接以 control service 要求執行節點釋放（`receptor.Node.ReleaseAbandoned`）。成功或執行節點沒有這個 unit 時刪除登記，連不上或被拒絕時保留，下一輪再試。
 - 不使用 `workceptor` 的 `ReleaseUnit`：連不上時它在背景無限重試，重複呼叫會累積；force release 則無法得知執行節點是否真的釋放了。
 - receptor 的 data dir 改為每個行程各自的暫存目錄（`internal/tempdir`），結束時刪除；行程異常結束留下的，由之後在同一台主機啟動的 worker 刪除。不接續之前的 unit。

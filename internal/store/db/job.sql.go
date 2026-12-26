@@ -221,11 +221,19 @@ func (q *Queries) DeleteWorkUnit(ctx context.Context, id string) error {
 const explainPendingJobs = `-- name: ExplainPendingJobs :exec
 UPDATE unified_jobs SET job_explanation = $1, modified = now()
 WHERE status = 'pending' AND created < now() - interval '30 seconds' AND job_explanation <> $1
+    AND (id = ANY($2::bigint[])) = $3::boolean
 `
 
-// 等待超過 30 秒才說明原因，避免每個工作都多寫入一次（同 AWX）。
-func (q *Queries) ExplainPendingJobs(ctx context.Context, explanation string) error {
-	_, err := q.db.Exec(ctx, explainPendingJobs, explanation)
+type ExplainPendingJobsParams struct {
+	Explanation string
+	JobIds      []int64
+	Listed      bool
+}
+
+// 等待超過 30 秒才說明原因，避免每個工作都多寫入一次（同 AWX）。listed 為 true 時是 job_ids 中的工作，false 時是
+// 其他的工作。
+func (q *Queries) ExplainPendingJobs(ctx context.Context, arg ExplainPendingJobsParams) error {
+	_, err := q.db.Exec(ctx, explainPendingJobs, arg.Explanation, arg.JobIds, arg.Listed)
 	return err
 }
 
@@ -388,14 +396,15 @@ func (q *Queries) ListAssignedJobs(ctx context.Context) ([]ListAssignedJobsRow, 
 }
 
 const listSchedulableWorkers = `-- name: ListSchedulableWorkers :many
-SELECT id, name FROM workers
-WHERE accepts_jobs AND last_heartbeat > now() - make_interval(secs => $1::double precision)
+SELECT id, name, execution_nodes FROM workers
+WHERE execution_nodes <> '{}' AND last_heartbeat > now() - make_interval(secs => $1::double precision)
 ORDER BY id FOR KEY SHARE
 `
 
 type ListSchedulableWorkersRow struct {
-	ID   int64
-	Name string
+	ID             int64
+	Name           string
+	ExecutionNodes []string
 }
 
 // FOR KEY SHARE 讓登記在指派完成之前不會被刪除。
@@ -408,7 +417,7 @@ func (q *Queries) ListSchedulableWorkers(ctx context.Context, maxAgeSeconds floa
 	var items []ListSchedulableWorkersRow
 	for rows.Next() {
 		var i ListSchedulableWorkersRow
-		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+		if err := rows.Scan(&i.ID, &i.Name, &i.ExecutionNodes); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -675,16 +684,16 @@ func (q *Queries) SetJobRuntime(ctx context.Context, arg SetJobRuntimeParams) (i
 	return result.RowsAffected(), nil
 }
 
-const setWorkerAcceptsJobs = `-- name: SetWorkerAcceptsJobs :exec
-UPDATE workers SET accepts_jobs = $1 WHERE id = $2
+const setWorkerExecutionNodes = `-- name: SetWorkerExecutionNodes :exec
+UPDATE workers SET execution_nodes = $1 WHERE id = $2
 `
 
-type SetWorkerAcceptsJobsParams struct {
-	Accepts bool
-	ID      int64
+type SetWorkerExecutionNodesParams struct {
+	ExecutionNodes []string
+	ID             int64
 }
 
-func (q *Queries) SetWorkerAcceptsJobs(ctx context.Context, arg SetWorkerAcceptsJobsParams) error {
-	_, err := q.db.Exec(ctx, setWorkerAcceptsJobs, arg.Accepts, arg.ID)
+func (q *Queries) SetWorkerExecutionNodes(ctx context.Context, arg SetWorkerExecutionNodesParams) error {
+	_, err := q.db.Exec(ctx, setWorkerExecutionNodes, arg.ExecutionNodes, arg.ID)
 	return err
 }

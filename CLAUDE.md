@@ -168,7 +168,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `Leader.Run` 成為負責者時執行傳入的函式，失去身分時取消它的 ctx。可能短暫有兩個負責者，寫入要以資料列的鎖與狀態條件保護。
 - `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（`jobcontrol.Controller.Session`），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
 - `internal/scheduler/`：排程（ADR 0047），由負責者執行，在一個交易中把 `pending` 的工作指派到執行節點與 worker。某個工作可以使用哪些節點由 `Scheduler.Nodes` 決定（之後的 instance group）。
-- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。
+- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。worker 目前連得到的執行節點（`receptor.Node.Watch` 以 ping 判斷）登記在 `workers.execution_nodes`，排程只指派到這些節點。
 - `internal/secret/`：機密欄位的加密（ADR 0043）。`Keyring.Encrypt`／`Decrypt` 以 `Ref`（物件類型、id、欄位）綁定密文，所以要先有物件的 id 才能加密，並在寫入密文的交易中呼叫 `Encrypt`（在鎖住存放密文的資料列之前；金鑰已沒有登記時失敗），複製物件時要解密後重新加密。API 輸出機密欄位一律是 `secret.Placeholder`（`$encrypted$`），寫入這個值表示不變。明文與金鑰不可記錄，也不可放進錯誤訊息。
 - `internal/snapshot/`：project 快照（ADR 0007、0046）。`Store` 是共用的儲存（`Postgres`：gzip 壓縮的 tar 存成 large object，刪除資料列時由 trigger 一併刪除），`Cache` 是每個副本在本機磁碟的讀取快取。`Cache.Open` 回傳的 `Dir` 用完要 `Close`，內容只能經由 `Dir.FS()` 讀取：快照中的 symlink 來自使用者的 repo，以 `os.DirFS` 或路徑開啟會讀到控制平面的檔案。舊的快照由負責者刪除（設定 `PROJECT_SNAPSHOT_RETENTION`）。
 - `internal/tempdir/`：以檔案鎖標示使用中的暫存目錄，行程異常結束留下的由之後的 `New` 刪除。需要暫存檔時使用它，不要直接使用 `os.MkdirTemp`。

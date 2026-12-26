@@ -49,10 +49,10 @@ CREATE TABLE work_units (
     created        timestamptz NOT NULL DEFAULT now()
 );
 
--- 可以控制 job 的 worker：已加入 mesh，而且不在停止中。
-ALTER TABLE workers ADD COLUMN accepts_jobs boolean NOT NULL DEFAULT false;
+-- worker 目前經由 mesh 連得到的執行節點，只有這些節點的 job 可以交給它控制。沒有加入 mesh 或停止中時是空的。
+ALTER TABLE workers ADD COLUMN execution_nodes text[] NOT NULL DEFAULT '{}';
 
 -- +goose Down
-ALTER TABLE workers DROP COLUMN accepts_jobs;
+ALTER TABLE workers DROP COLUMN execution_nodes;
 DROP TABLE work_units;
 DROP TABLE unified_jobs;
