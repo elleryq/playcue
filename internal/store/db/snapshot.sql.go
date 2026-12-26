@@ -42,14 +42,8 @@ func (q *Queries) CreateSnapshot(ctx context.Context, arg CreateSnapshotParams) 
 }
 
 const getSnapshot = `-- name: GetSnapshot :one
-SELECT data, size, digest FROM project_snapshots WHERE project_id = $1 AND revision = $2 AND requirements = $3
+SELECT data, size, digest FROM project_snapshots WHERE id = $1
 `
-
-type GetSnapshotParams struct {
-	ProjectID    int64
-	Revision     string
-	Requirements string
-}
 
 type GetSnapshotRow struct {
 	Data   pgtype.Uint32
@@ -57,8 +51,8 @@ type GetSnapshotRow struct {
 	Digest []byte
 }
 
-func (q *Queries) GetSnapshot(ctx context.Context, arg GetSnapshotParams) (GetSnapshotRow, error) {
-	row := q.db.QueryRow(ctx, getSnapshot, arg.ProjectID, arg.Revision, arg.Requirements)
+func (q *Queries) GetSnapshot(ctx context.Context, id int64) (GetSnapshotRow, error) {
+	row := q.db.QueryRow(ctx, getSnapshot, id)
 	var i GetSnapshotRow
 	err := row.Scan(&i.Data, &i.Size, &i.Digest)
 	return i, err
@@ -71,12 +65,18 @@ DELETE FROM project_snapshots WHERE id IN (
         FROM project_snapshots p
     ) s
     WHERE s.n > $1::bigint AND s.last_used < now() - interval '1 day'
+    ORDER BY s.id LIMIT $2::bigint
 ) AND last_used < now() - interval '1 day'
 `
 
-// 每個 project 保留最近使用的 @keep 個，以及最近一天內使用過的。
-func (q *Queries) PruneSnapshots(ctx context.Context, keep int64) (int64, error) {
-	result, err := q.db.Exec(ctx, pruneSnapshots, keep)
+type PruneSnapshotsParams struct {
+	Keep  int64
+	Batch int64
+}
+
+// 每個 project 保留最近使用的 @keep 個，以及最近一天內使用過的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
+func (q *Queries) PruneSnapshots(ctx context.Context, arg PruneSnapshotsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, pruneSnapshots, arg.Keep, arg.Batch)
 	if err != nil {
 		return 0, err
 	}
@@ -85,11 +85,13 @@ func (q *Queries) PruneSnapshots(ctx context.Context, keep int64) (int64, error)
 
 const useSnapshot = `-- name: UseSnapshot :one
 
-WITH used AS (
-    UPDATE project_snapshots u SET last_used = now()
-    WHERE u.project_id = $1 AND u.revision = $2 AND u.requirements = $3 AND u.last_used < now() - interval '1 hour'
+WITH found AS (
+    SELECT s.id FROM project_snapshots s WHERE s.project_id = $1 AND s.revision = $2 AND s.requirements = $3 FOR KEY SHARE
+), used AS (
+    UPDATE project_snapshots u SET last_used = now() FROM found
+    WHERE u.id = found.id AND u.last_used < now() - interval '1 hour'
 )
-SELECT EXISTS (SELECT 1 FROM project_snapshots s WHERE s.project_id = $1 AND s.revision = $2 AND s.requirements = $3)
+SELECT id FROM found
 `
 
 type UseSnapshotParams struct {
@@ -99,10 +101,11 @@ type UseSnapshotParams struct {
 }
 
 // project 快照（internal/snapshot、ADR 0046）。
-// 確認快照存在，並更新最後使用的時間（最多每小時一次，避免每個 job 都寫入）。
-func (q *Queries) UseSnapshot(ctx context.Context, arg UseSnapshotParams) (bool, error) {
+// 回傳快照的 id，並更新最後使用的時間（最多每小時一次，避免每個 job 都改寫）。先鎖住資料列：正在刪除時等它結束，不會回傳
+// 已經刪除的快照。
+func (q *Queries) UseSnapshot(ctx context.Context, arg UseSnapshotParams) (int64, error) {
 	row := q.db.QueryRow(ctx, useSnapshot, arg.ProjectID, arg.Revision, arg.Requirements)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }

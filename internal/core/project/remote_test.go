@@ -24,7 +24,7 @@ func TestParseRemote(t *testing.T) {
 	}
 	for _, raw := range []string{
 		"", "/srv/repo", "./repo", "../a:b", "repo", "file:///srv/repo", "FILE:///srv/repo", "ftp://example.com/a", "git+ssh://example.com/a",
-		"https:///a", "https://u:hunter2@exa mple.com/", "https://u:hunter2@example.com:port/", "a@b@c:d", "[fd00::1]:a", "ext::sh -c id", "ext::id", "git@ext::id", "x:", "a\nb:c",
+		"https:///a", "https://u:hunter2@exa mple.com/", "https://u:hunter2@example.com:port/", "a@b@c:d", "[fd00::1]:a", "ext::sh -c id", "ext::id", "git@ext::id", "git:hunter2@127.0.0.1:1:a/b.git", "x:", "a\nb:c",
 	} {
 		if err := CheckURL(raw); err == nil || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("%q: err = %v", raw, err)

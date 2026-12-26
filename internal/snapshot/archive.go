@@ -59,7 +59,10 @@ func packEntry(tw *tar.Writer, fsys fs.FS, path string, d fs.DirEntry) (err erro
 	return err
 }
 
-// unpack 把 pack 的結果解開到 root，回傳檔案的總大小。
+// blockSize 是估計佔用的磁碟空間的單位。
+const blockSize = 4096
+
+// unpack 把 pack 的結果解開到 root，回傳估計佔用的磁碟空間：每個項目（包含空檔案與目錄）至少一個區塊。
 func unpack(root *os.Root, r io.Reader) (int64, error) {
 	zr, err := gzip.NewReader(r)
 	if err != nil {
@@ -77,13 +80,13 @@ func unpack(root *os.Root, r io.Reader) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		size += blockSize + (h.Size+blockSize-1)/blockSize*blockSize
 		switch h.Typeflag {
 		case tar.TypeDir:
 			err = root.Mkdir(h.Name, 0o755)
 		case tar.TypeSymlink:
 			err = root.Symlink(h.Linkname, h.Name)
 		case tar.TypeReg:
-			size += h.Size
 			err = unpackFile(root, h, tr)
 		default:
 			err = fmt.Errorf("%s: unsupported entry type %q", h.Name, h.Typeflag)

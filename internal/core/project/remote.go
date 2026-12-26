@@ -113,6 +113,10 @@ func parseSCP(raw string) (remote, error) {
 	if !ok || strings.Contains(hostPart, "/") {
 		return remote{}, errors.New("local paths are not supported as a git URL")
 	}
+	// go-git 以第一個 @ 分開帳號與主機；user:password@host:path 會與這裡的解析不同，而且密碼會出現在訊息中。
+	if !strings.Contains(hostPart, "@") && strings.Contains(path, "@") {
+		return remote{}, errors.New("invalid git URL: passwords are not supported in this form")
+	}
 	user, host, ok := strings.Cut(hostPart, "@")
 	if !ok {
 		user, host = "", hostPart

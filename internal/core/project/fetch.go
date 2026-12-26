@@ -1,7 +1,6 @@
 package project
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,8 +9,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
@@ -35,11 +36,15 @@ type Source struct {
 
 // 沒有設定時的上限。
 const (
-	defaultMaxSize  = 1 << 30
-	defaultMaxFiles = 500_000
+	defaultMaxSize     = 1 << 30
+	defaultMaxFiles    = 500_000
+	defaultMaxDownload = 2 << 30
+	defaultMaxMemory   = 1 << 30
 )
 
-// Fetcher 取得 git 的原始碼，可以同時在多個 goroutine 中使用。零值可以直接使用。
+// Fetcher 取得 git 的原始碼，可以同時在多個 goroutine 中使用。零值可以直接使用。每次操作是一個子行程，見 HelperCommand。
+//
+// 沒有內建的總時間上限，遠端可以一直不回應，所以呼叫端要給有期限的 context。
 type Fetcher struct {
 	// TempDir 是暫存 git 物件的目錄，空字串時是 os.TempDir。
 	TempDir string
@@ -48,6 +53,18 @@ type Fetcher struct {
 	// MaxSize 與 MaxFiles 是檔案的總大小（位元組）與數量的上限，包含 submodule；0 時是 1 GiB 與 50 萬。
 	MaxSize  int64
 	MaxFiles int
+	// MaxDownload 是下載到暫存目錄的上限（位元組），包含 submodule；0 時是 2 GiB。
+	MaxDownload int64
+	// MaxMemory 是子行程的記憶體上限（位元組），0 時是 1 GiB。go-git 把每個檔案完整讀進記憶體，所以也限制了單一檔案的大小。
+	MaxMemory int64
+	// AllowLocal 允許連線到本機與 link-local 的位址，只用於測試與開發。
+	AllowLocal bool
+}
+
+// worker 在子行程中執行 Fetcher 的操作。
+type worker struct {
+	*Fetcher
+	download atomic.Int64 // 剩下可以下載的大小
 }
 
 // ErrRefNotFound 表示遠端沒有指定的 branch、tag 或 commit。
@@ -69,19 +86,19 @@ var (
 
 // session 是一次操作：遠端、憑證與暫存目錄。
 type session struct {
-	*Fetcher
+	*worker
 	remote remote
 	auth   transport.AuthMethod
 	dir    string
 }
 
 // open 建立憑證與暫存目錄；結束後要呼叫 close。
-func (f *Fetcher) open(r remote, a Auth) (*session, error) {
+func (f *worker) open(r remote, a Auth) (*session, error) {
 	dir, err := os.MkdirTemp(f.TempDir, "playcue-git-*")
 	if err != nil {
 		return nil, err
 	}
-	s := &session{Fetcher: f, remote: r, dir: dir}
+	s := &session{worker: f, remote: r, dir: dir}
 	knownHosts, err := writeKnownHosts(dir, f.KnownHosts)
 	if err == nil {
 		s.auth, err = authMethod(r, a, knownHosts)
@@ -95,8 +112,15 @@ func (f *Fetcher) open(r remote, a Auth) (*session, error) {
 func (s *session) close() error { return os.RemoveAll(s.dir) }
 
 // Resolve 查詢遠端，回傳 src 目前的 commit SHA，不下載內容，用來判斷是否已經有這個 revision 的快照。Branch 是完整的
-// SHA 時直接回傳，不確認它存在；無法只以查詢判斷（縮寫的 SHA）時回傳空字串。
+// SHA 時直接回傳，不查詢也不確認它存在；無法只以查詢判斷（縮寫的 SHA）時回傳空字串。
 func (f *Fetcher) Resolve(ctx context.Context, src Source) (revision string, err error) {
+	return f.run(ctx, "", src)
+}
+
+func (f *worker) resolve(ctx context.Context, src Source) (revision string, err error) {
+	if reCommit.MatchString(src.Branch) {
+		return strings.ToLower(src.Branch), CheckURL(src.URL)
+	}
 	r, err := parseRemote(src.URL)
 	if err != nil {
 		return "", err
@@ -115,8 +139,6 @@ func (f *Fetcher) Resolve(ctx context.Context, src Source) (revision string, err
 		return "", err
 	case t != nil:
 		return t.hash.String(), nil
-	case reCommit.MatchString(src.Branch):
-		return strings.ToLower(src.Branch), nil
 	case reShortCommit.MatchString(src.Branch):
 		return "", nil
 	}
@@ -128,6 +150,14 @@ func (f *Fetcher) Resolve(ctx context.Context, src Source) (revision string, err
 //
 // 內容可能有指向 dir 之外的 symlink，讀取時要以 os.Root 開啟。
 func (f *Fetcher) Checkout(ctx context.Context, src Source, dir string) (revision string, err error) {
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	return f.run(ctx, dir, src)
+}
+
+func (f *worker) checkout(ctx context.Context, src Source, dir string) (revision string, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return "", err
@@ -147,8 +177,7 @@ func (f *Fetcher) Checkout(ctx context.Context, src Source, dir string) (revisio
 		return "", err
 	}
 	w := &writer{
-		fetcher: f, root: root, mtime: c.Committer.When,
-		size: cmp.Or(f.MaxSize, defaultMaxSize), files: cmp.Or(f.MaxFiles, defaultMaxFiles),
+		fetcher: f, root: root, mtime: c.Committer.When, size: f.MaxSize, files: f.MaxFiles,
 	}
 	if err := w.commit(ctx, s.remote, src.Auth, c, ".", 0); err != nil {
 		return "", err
@@ -162,15 +191,16 @@ func (s *session) fetch(ctx context.Context, branch, refspec string) (*object.Co
 	if err != nil {
 		return nil, err
 	}
+	// 完整的 SHA 一律是 commit，同 git：遠端可以有名稱是 SHA 的 branch，不能讓它取代指定的版本。
+	if reCommit.MatchString(branch) {
+		return s.fetchCommit(ctx, refs, plumbing.NewHash(branch), refspec)
+	}
 	t, err := find(refs, branch, refspec)
 	if err != nil {
 		return nil, err
 	}
 	if t != nil {
 		return s.shallow(ctx, t.ref.String())
-	}
-	if reCommit.MatchString(branch) {
-		return s.fetchCommit(ctx, refs, plumbing.NewHash(branch), refspec)
 	}
 	if !reShortCommit.MatchString(branch) {
 		return nil, fmt.Errorf("%w: %q", ErrRefNotFound, branch)
@@ -254,15 +284,15 @@ func (s *session) pull(ctx context.Context, depth int, specs ...config.RefSpec) 
 	if err != nil {
 		return nil, err
 	}
-	// 大的檔案直接從磁碟讀取，不放進記憶體。
-	st := filesystem.NewStorageWithOptions(osfs.New(dir, osfs.WithBoundOS()), cache.NewObjectLRU(32*cache.MiByte),
+	// 寫出檔案時，大的檔案直接從磁碟讀取。取得時 go-git 仍會把每個物件讀進記憶體，由 MaxMemory 限制。
+	st := filesystem.NewStorageWithOptions(budgetFS{osfs.New(dir, osfs.WithBoundOS()), &s.download}, cache.NewObjectLRU(32*cache.MiByte),
 		filesystem.Options{LargeObjectThreshold: 4 << 20})
 	if _, err := git.Init(st, nil); err != nil {
 		return nil, fmt.Errorf("create temporary repository in %s: %w", filepath.Base(dir), err)
 	}
 	err = s.origin(st).FetchContext(ctx, &git.FetchOptions{RefSpecs: specs, Depth: depth, Auth: s.auth, Tags: git.NoTags, Force: true})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return nil, s.wrap(ctx, "fetch", err)
+		return nil, s.wrap("fetch", err)
 	}
 	return st, nil
 }
@@ -275,20 +305,63 @@ func (s *session) origin(st *filesystem.Storage) *git.Remote {
 	return git.NewRemote(st, c)
 }
 
+var errDownload = errors.New("the repository is too large: the download exceeds the limit")
+
+// budgetFS 限制寫入的總大小。
+type budgetFS struct {
+	billy.Filesystem
+	left *atomic.Int64
+}
+
+func (f budgetFS) wrap(file billy.File, err error) (billy.File, error) {
+	if err != nil {
+		return nil, err
+	}
+	return budgetFile{file, f.left}, nil
+}
+
+func (f budgetFS) Create(name string) (billy.File, error) { return f.wrap(f.Filesystem.Create(name)) }
+
+func (f budgetFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
+	return f.wrap(f.Filesystem.OpenFile(name, flag, perm))
+}
+
+func (f budgetFS) TempFile(dir, prefix string) (billy.File, error) {
+	return f.wrap(f.Filesystem.TempFile(dir, prefix))
+}
+
+type budgetFile struct {
+	billy.File
+	left *atomic.Int64
+}
+
+func (f budgetFile) Write(p []byte) (int, error) {
+	if f.left.Add(-int64(len(p))) < 0 {
+		return 0, errDownload
+	}
+	return f.File.Write(p)
+}
+
 // peeled 是 annotated tag 指向的 commit 在 ref 列表中的後綴。
 const peeled = "^{}"
 
 func (s *session) list(ctx context.Context) ([]*plumbing.Reference, error) {
 	refs, err := s.origin(nil).ListContext(ctx, &git.ListOptions{Auth: s.auth, PeelingOption: git.AppendPeeled})
 	if err != nil {
-		return nil, s.wrap(ctx, "list references of", err)
+		return nil, s.wrap("list references of", err)
 	}
 	return refs, nil
 }
 
-func (s *session) wrap(ctx context.Context, op string, err error) error {
-	if ctx.Err() != nil {
-		err = ctx.Err()
+func (s *session) wrap(op string, err error) error {
+	if s.download.Load() < 0 {
+		return errDownload
+	}
+	// 這些錯誤附有遠端回應的內容，只留下原因。
+	for _, known := range []error{transport.ErrAuthenticationRequired, transport.ErrAuthorizationFailed, transport.ErrRepositoryNotFound} {
+		if errors.Is(err, known) {
+			err = known
+		}
 	}
 	return fmt.Errorf("%s %s: %w", op, s.remote.url, err)
 }

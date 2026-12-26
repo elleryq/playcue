@@ -2,9 +2,18 @@ package project
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
+	"slices"
+	"strconv"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
@@ -14,48 +23,120 @@ import (
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/net/proxy"
 )
 
-// connectTimeout 是 ssh 與 git 協定建立連線（包含 ssh 的交握與登入）的時間上限。
+// connectTimeout 是建立連線的時間上限。之後的等待由呼叫端的 context 限制。
 const connectTimeout = 30 * time.Second
 
-// go-git 的傳輸設定是全域的，只有這個套件可以 import go-git（.golangci.yml 的 depguard）。
-func init() {
+// installTransports 設定 go-git 的傳輸。設定是全域的，只在子行程中使用；只有這個套件可以 import go-git
+// （.golangci.yml 的 depguard）。
+func installTransports(allowLocal bool) {
+	d := &net.Dialer{Timeout: connectTimeout}
+	if !allowLocal {
+		d.Control = func(_, address string, _ syscall.RawConn) error { return checkAddress(address) }
+	}
 	// file 會執行本機的 git-upload-pack，讀取控制平面的檔案。
 	delete(client.Protocols, "file")
-	client.InstallProtocol("ssh", timeoutTransport{gitssh.NewClient(nil)})
-	client.InstallProtocol("git", timeoutTransport{gitproto.DefaultClient})
+	h := githttp.NewClient(&http.Client{Transport: newHTTPTransport(d)})
+	client.InstallProtocol("http", h)
+	client.InstallProtocol("https", h)
+	proxy.RegisterDialerType(dialerScheme, func(*url.URL, proxy.Dialer) (proxy.Dialer, error) { return d, nil })
+	client.InstallProtocol("ssh", sshTransport{gitssh.NewClient(nil)})
+	client.InstallProtocol("git", gitTransport{gitproto.DefaultClient, d})
 	// 不讀取執行 playcue 的使用者的 ~/.ssh/config。
 	gitssh.DefaultSSHConfig = nil
 	// Azure DevOps 要求 multi_ack。go-git 只在本機已有 commit 時不支援它；這裡每次都是空的 repo。
 	transport.UnsupportedCapabilities = []capability.Capability{capability.ThinPack}
 }
 
-// timeoutTransport 限制建立連線的時間：go-git 的 ssh 與 git 傳輸在這個階段不看 context，主機接受連線後不回應時
-// 會一直等待。逾時後連線在背景等到對方回應或中斷才關閉。
-type timeoutTransport struct{ transport.Transport }
+// metadata 是不在 link-local 範圍內的雲端 metadata 服務（AWS 的 IPv6、Alibaba Cloud）。
+var metadata = []netip.Addr{netip.MustParseAddr("fd00:ec2::254"), netip.MustParseAddr("100.100.100.200")}
 
-func (t timeoutTransport) NewUploadPackSession(ep *transport.Endpoint, auth transport.AuthMethod) (transport.UploadPackSession, error) {
-	type result struct {
-		s   transport.UploadPackSession
-		err error
+// checkAddress 拒絕控制平面本機與 link-local 的位址（包含雲端的 metadata 服務）。網址由使用者提供，submodule 的網址來自
+// repo 的內容。在建立連線時檢查實際的 IP，所以也包含轉址與 DNS 的結果。內網的位址可以使用，自架的 git 伺服器通常在內網。
+func checkAddress(address string) error {
+	a, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return err
 	}
-	done := make(chan result, 1)
-	go func() {
-		s, err := t.Transport.NewUploadPackSession(ep, auth)
-		done <- result{s, err}
-	}()
-	select {
-	case r := <-done:
-		return r.s, r.err
-	case <-time.After(connectTimeout):
-		go func() {
-			if r := <-done; r.err == nil {
-				_ = r.s.Close()
+	ip := a.Addr().Unmap().WithZone("")
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || slices.Contains(metadata, ip) {
+		return errors.New("connections to this address are not allowed")
+	}
+	return nil
+}
+
+// httpTransport 不讀取錯誤回應的內容：go-git 會全部放進錯誤訊息。
+type httpTransport struct{ *http.Transport }
+
+func newHTTPTransport(d *net.Dialer) httpTransport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	// proxy 由管理者設定，可以在本機；經過 proxy 時由它連線，無法檢查目的地的 IP，只檢查直接寫在網址中的。
+	var proxies sync.Map
+	t.Proxy = func(r *http.Request) (*url.URL, error) {
+		u, err := http.ProxyFromEnvironment(r)
+		if u == nil || err != nil {
+			return nil, err
+		}
+		if _, err := netip.ParseAddr(r.URL.Hostname()); err == nil && d.Control != nil {
+			if err := checkAddress(net.JoinHostPort(r.URL.Hostname(), "0")); err != nil {
+				return nil, err
 			}
-		}()
-		return nil, fmt.Errorf("connect to %s: timed out after %s", ep.Host, connectTimeout)
+		}
+		port := cmp.Or(u.Port(), map[string]string{"https": "443", "socks5": "1080", "socks5h": "1080"}[u.Scheme], "80")
+		proxies.Store(net.JoinHostPort(u.Hostname(), port), true)
+		return u, nil
 	}
+	direct := &net.Dialer{Timeout: connectTimeout}
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if _, ok := proxies.Load(addr); ok {
+			return direct.DialContext(ctx, network, addr)
+		}
+		return d.DialContext(ctx, network, addr)
+	}
+	return httpTransport{t}
+}
+
+func (t httpTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.Transport.RoundTrip(r)
+	if err == nil && resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		resp.Body, resp.ContentLength = http.NoBody, 0
+	}
+	return resp, err
+}
+
+// dialerScheme 讓 go-git 的 ssh 使用 installTransports 的 dialer，它只能以 proxy 的形式指定。
+const dialerScheme = "playcue-dialer"
+
+type sshTransport struct{ transport.Transport }
+
+func (t sshTransport) NewUploadPackSession(ep *transport.Endpoint, auth transport.AuthMethod) (transport.UploadPackSession, error) {
+	e := *ep
+	e.Proxy = transport.ProxyOptions{URL: dialerScheme + "://dialer"}
+	return t.Transport.NewUploadPackSession(&e, auth)
+}
+
+// gitTransport 先連線確認位址，再以 IP 交給 go-git，它不能指定 dialer。
+type gitTransport struct {
+	transport.Transport
+	dialer *net.Dialer
+}
+
+func (t gitTransport) NewUploadPackSession(ep *transport.Endpoint, auth transport.AuthMethod) (transport.UploadPackSession, error) {
+	port := cmp.Or(ep.Port, gitproto.DefaultPort)
+	c, err := t.dialer.Dial("tcp", net.JoinHostPort(ep.Host, strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	host, _, err := net.SplitHostPort(c.RemoteAddr().String())
+	if err := errors.Join(err, c.Close()); err != nil {
+		return nil, err
+	}
+	e := *ep
+	e.Host = host
+	return t.Transport.NewUploadPackSession(&e, auth)
 }
 
 // authMethod 把 a 轉成 go-git 的格式。knownHosts 是 known_hosts 檔案的路徑，空字串時接受任何主機金鑰。

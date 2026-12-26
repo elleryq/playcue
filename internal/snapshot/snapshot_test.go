@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -134,7 +133,7 @@ func TestCorrupted(t *testing.T) {
 			t.Errorf("a corrupted snapshot was accepted after %s", sql)
 		}
 	}
-	if left, _ := filepath.Glob(filepath.Join(c.dir, "[0-9]*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(c.dir.Path(), "[0-9]*")); len(left) != 0 {
 		t.Errorf("left %v", left)
 	}
 }
@@ -158,12 +157,12 @@ func TestPrune(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), "UPDATE project_snapshots SET last_used = now() - interval '2 days' + id * interval '1 minute'"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Use(t.Context(), Key{1, "a", ""}); err != nil { // 最舊的，但又使用了
+	if _, err := s.Use(t.Context(), Key{1, "a", ""}); err != nil { // 最舊的，但又使用了
 		t.Fatal(err)
 	}
 	prune(2) // 保留 a 與 c（req）
 	for k, want := range map[Key]error{{1, "a", ""}: nil, {1, "c", "req"}: nil, {2, "a", ""}: nil, {1, "b", ""}: core.ErrNotFound, {1, "c", ""}: core.ErrNotFound} {
-		if err := s.Use(t.Context(), k); !errors.Is(err, want) {
+		if _, err := s.Use(t.Context(), k); !errors.Is(err, want) {
 			t.Errorf("%v = %v, want %v", k, err, want)
 		}
 	}
@@ -178,10 +177,10 @@ type memory struct {
 	block chan struct{}
 }
 
-func (*memory) Use(context.Context, Key) error              { return nil }
+func (*memory) Use(_ context.Context, k Key) (int64, error) { return int64(k.Revision[0]), nil }
 func (*memory) Put(context.Context, Key, fs.FS) error       { return nil }
 func (*memory) Prune(context.Context, int64) (int64, error) { return 0, nil }
-func (m *memory) Get(ctx context.Context, k Key, read func(io.Reader) error) error {
+func (m *memory) Get(ctx context.Context, id int64, read func(io.Reader) error) error {
 	m.gets.Add(1)
 	if m.block != nil {
 		select {
@@ -191,7 +190,7 @@ func (m *memory) Get(ctx context.Context, k Key, read func(io.Reader) error) err
 		}
 	}
 	var b bytes.Buffer
-	if err := pack(&b, fstest.MapFS{"f": {Data: []byte(strings.Repeat(k.Revision, 100))}}); err != nil {
+	if err := pack(&b, fstest.MapFS{"f": {Data: []byte(strings.Repeat(string(rune(id)), 100))}}); err != nil {
 		return err
 	}
 	return read(&b)
@@ -211,7 +210,7 @@ func open(t *testing.T, c *Cache, rev string) *Dir {
 
 func TestCacheEviction(t *testing.T) {
 	m := &memory{}
-	c := newCache(t, m, 350) // 每個快照 100
+	c := newCache(t, m, 7*blockSize) // 每個快照 2 個區塊
 	a := open(t, c, "a")
 	for _, rev := range []string{"b", "c", "b"} {
 		_ = open(t, c, rev).Close()
@@ -223,13 +222,13 @@ func TestCacheEviction(t *testing.T) {
 	if _, err := fs.ReadFile(a.FS(), "f"); err != nil {
 		t.Errorf("a snapshot in use was deleted: %v", err)
 	}
-	if _, ok := c.entries[Key{Revision: "c"}]; ok {
+	if _, ok := c.entries['c']; ok {
 		t.Error("c was not evicted")
 	}
 	if err := errors.Join(a.Close(), a.Close()); err != nil {
 		t.Errorf("close twice: %v", err)
 	}
-	if left, _ := filepath.Glob(filepath.Join(c.dir, "[0-9]*")); len(left) != 3 {
+	if left, _ := filepath.Glob(filepath.Join(c.dir.Path(), "[0-9]*")); len(left) != 3 {
 		t.Errorf("directories = %v", left)
 	}
 }
@@ -269,34 +268,69 @@ func TestCacheConcurrentOpen(t *testing.T) {
 	}
 }
 
-func TestStaleCache(t *testing.T) {
-	dir := t.TempDir()
-	stale, empty := filepath.Join(dir, cachePrefix+"stale"), filepath.Join(dir, cachePrefix+"new")
-	for _, d := range []string{stale, empty} {
-		if err := os.MkdirAll(filepath.Join(d, "1"), 0o700); err != nil {
+// 等待刪除結束，不回傳已經刪除的快照；重新產生的快照不使用舊的快取。
+func TestReplaced(t *testing.T) {
+	pool := migrated.NewPool(t)
+	s := NewPostgres(pool)
+	k := Key{ProjectID: 1, Revision: "r"}
+	put := func(text string) {
+		t.Helper()
+		if err := s.Put(t.Context(), k, fstest.MapFS{"f": {Data: []byte(text)}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(stale, lockName), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	a, err := NewCache(&memory{}, dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := NewCache(&memory{}, dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for path, want := range map[string]bool{stale: false, empty: true, a.dir: true, b.dir: true} {
-		if _, err := os.Stat(path); (err == nil) != want {
-			t.Errorf("%s exists = %v, want %v", path, err == nil, want)
+	c := newCache(t, s, 0)
+	check := func(want string) {
+		t.Helper()
+		d, err := c.Open(t.Context(), k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = d.Close() }()
+		if b, err := fs.ReadFile(d.FS(), "f"); err != nil || string(b) != want {
+			t.Errorf("content = %q, %v, want %q", b, err, want)
 		}
 	}
-	if err := errors.Join(a.Close(), b.Close()); err != nil {
-		t.Error(err)
+	put("old")
+	check("old")
+	old, err := s.Use(t.Context(), k)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(a.dir); err == nil {
-		t.Error("the cache was not deleted")
+
+	tx, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(t.Context(), "DELETE FROM project_snapshots"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { put("new") })
+	for count(t, pool, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'") == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	check("new")
+	if err := s.Get(t.Context(), old, func(io.Reader) error { return nil }); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("deleted snapshot: %v", err)
+	}
+}
+
+func TestPruneBatches(t *testing.T) {
+	pool := migrated.NewPool(t)
+	const n = 2*pruneBatch + 5
+	if _, err := pool.Exec(t.Context(), `INSERT INTO project_snapshots (project_id, revision, requirements, data, size, digest, last_used)
+		SELECT 1, g::text, '', lo_from_bytea(0, 'x'), 1, 'x', now() - interval '2 days' FROM generate_series(1, $1::int) g`, n); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NewPostgres(pool).Prune(t.Context(), 1); err != nil || got != n-1 {
+		t.Errorf("prune = %d, %v", got, err)
+	}
+	if left := count(t, pool, largeObjects); left != 1 {
+		t.Errorf("%d large objects are left", left)
 	}
 }

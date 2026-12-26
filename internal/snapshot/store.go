@@ -11,14 +11,17 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/store/db"
+	"github.com/elleryq/playcue/internal/tempdir"
 )
 
 // Key 是快照的識別。相同的 Key 內容相同，只產生一次。
@@ -32,18 +35,23 @@ type Key struct {
 
 // Store 是各副本共用的快照儲存。快照不存在時回傳 core.ErrNotFound。
 type Store interface {
-	// Use 確認快照存在，並記下它正在使用，讓 Prune 保留它。
-	Use(ctx context.Context, k Key) error
+	// Use 回傳快照的 id，並記下它正在使用，讓 Prune 保留它。刪除後重新產生的快照 id 不同，內容也可能不同（例如沒有
+	// 固定版本的 collection）。
+	Use(ctx context.Context, k Key) (id int64, err error)
 	// Put 儲存 fsys 的內容，呼叫期間 fsys 不可以改變。相同的快照已經存在時保留原本的。
 	Put(ctx context.Context, k Key, fsys fs.FS) error
 	// Get 把快照的封存檔交給 read，read 要讀到結尾。內容與儲存時不同時回傳錯誤，此時不可使用 read 的結果。
-	Get(ctx context.Context, k Key, read func(io.Reader) error) error
+	Get(ctx context.Context, id int64, read func(io.Reader) error) error
 	// Prune 刪除舊的快照，每個 project 保留最近使用的 keep 個，回傳刪除的數量。最近一天內使用過的一律保留。
 	Prune(ctx context.Context, keep int64) (int64, error)
 }
 
 // Postgres 把快照存成 PostgreSQL 的 large object。
-type Postgres struct{ conn store.Conn }
+type Postgres struct {
+	conn store.Conn
+	// TempDir 是 Put 暫存封存檔的目錄，空字串時是 os.TempDir。
+	TempDir string
+}
 
 // NewPostgres 建立 Postgres。
 func NewPostgres(conn store.Conn) *Postgres { return &Postgres{conn: conn} }
@@ -54,24 +62,29 @@ var _ Store = (*Postgres)(nil)
 const chunk = 1 << 20
 
 // Use 實作 Store。
-func (s *Postgres) Use(ctx context.Context, k Key) error {
-	ok, err := db.New(s.conn).UseSnapshot(ctx, db.UseSnapshotParams(k))
-	if err == nil && !ok {
+func (s *Postgres) Use(ctx context.Context, k Key) (int64, error) {
+	id, err := db.New(s.conn).UseSnapshot(ctx, db.UseSnapshotParams(k))
+	if errors.Is(err, pgx.ErrNoRows) {
 		err = core.ErrNotFound
 	}
-	return err
+	return id, err
 }
 
 // Put 實作 Store。先在本機寫好封存檔再上傳，避免打包期間佔用交易。
 func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) (err error) {
-	if err := s.Use(ctx, k); !errors.Is(err, core.ErrNotFound) {
+	if _, err := s.Use(ctx, k); !errors.Is(err, core.ErrNotFound) {
 		return err
 	}
-	f, err := os.CreateTemp("", "playcue-snapshot-*.tar.gz")
+	tmp, err := tempdir.New(s.TempDir)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, f.Close(), os.Remove(f.Name())) }()
+	defer func() { err = errors.Join(err, tmp.Close()) }()
+	f, err := os.Create(filepath.Join(tmp.Path(), "snapshot.tar.gz"))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
 	sum := sha256.New()
 	if err := pack(io.MultiWriter(f, sum), fsys); err != nil {
 		return fmt.Errorf("pack snapshot: %w", err)
@@ -117,9 +130,9 @@ func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) (err error) {
 var errExists = errors.New("snapshot already exists")
 
 // Get 實作 Store。讀取期間佔用一個交易。
-func (s *Postgres) Get(ctx context.Context, k Key, read func(io.Reader) error) error {
+func (s *Postgres) Get(ctx context.Context, id int64, read func(io.Reader) error) error {
 	return pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
-		row, err := db.New(tx).GetSnapshot(ctx, db.GetSnapshotParams(k))
+		row, err := db.New(tx).GetSnapshot(ctx, id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return core.ErrNotFound
 		}
@@ -128,6 +141,9 @@ func (s *Postgres) Get(ctx context.Context, k Key, read func(io.Reader) error) e
 		}
 		objects := tx.LargeObjects()
 		o, err := objects.Open(ctx, row.Data.Uint32, pgx.LargeObjectModeRead)
+		if e, ok := errors.AsType[*pgconn.PgError](err); ok && e.Code == "42704" { // undefined_object
+			return core.ErrNotFound // 查詢之後剛被刪除
+		}
 		if err != nil {
 			return fmt.Errorf("open snapshot: %w", err)
 		}
@@ -145,9 +161,19 @@ func (s *Postgres) Get(ctx context.Context, k Key, read func(io.Reader) error) e
 	})
 }
 
+// pruneBatch 是每個交易刪除的數量。
+const pruneBatch = 100
+
 // Prune 實作 Store。
 func (s *Postgres) Prune(ctx context.Context, keep int64) (int64, error) {
-	return db.New(s.conn).PruneSnapshots(ctx, keep)
+	var total int64
+	for {
+		n, err := db.New(s.conn).PruneSnapshots(ctx, db.PruneSnapshotsParams{Keep: keep, Batch: pruneBatch})
+		total += n
+		if err != nil || n < pruneBatch {
+			return total, err
+		}
+	}
 }
 
 // verifier 累計讀過的內容的大小與雜湊。

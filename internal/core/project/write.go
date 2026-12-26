@@ -30,7 +30,7 @@ const (
 // writer 把 git 的 tree 寫到目錄。直接從 git 物件寫出，不使用 go-git 的 worktree：不需要 index 與 .git，並限制大小。
 // tree 的內容不可信任，以 os.Root 確保不會寫到目錄之外。
 type writer struct {
-	fetcher *Fetcher
+	fetcher *worker
 	root    *os.Root
 	mtime   time.Time
 	// size 與 files 是剩下可以寫入的大小與數量。

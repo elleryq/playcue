@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -17,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +29,15 @@ import (
 )
 
 // repo 是以 git 指令建立的測試 repo，放在 root 下的 <name>.git。
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == HelperCommand {
+		os.Exit(Helper(os.Stdin, os.Stdout))
+	}
+	// race detector 結束前預設等待 1 秒，每個子行程都要等。
+	_ = os.Setenv("GORACE", "atexit_sleep_ms=0")
+	os.Exit(m.Run())
+}
+
 type repo struct {
 	*testing.T
 	root, name, work string
@@ -134,8 +147,9 @@ func TestCheckoutRefs(t *testing.T) {
 	r.git("checkout", "-q", "main")
 	r.git("branch", "-q", "-D", "tmp")
 	r.git("tag", "-a", "-m", "x", "v2", second)
+	r.git("update-ref", "refs/heads/"+first, third) // 名稱是 SHA 的 branch 不能取代那個 commit
 
-	f := &Fetcher{TempDir: t.TempDir()}
+	f := &Fetcher{AllowLocal: true, TempDir: t.TempDir()}
 	url := serve(t, root, "") + "/p.git"
 	const refspec = "refs/pull/*:refs/remotes/origin/pull/*"
 	for _, c := range []struct{ branch, refspec, want, content string }{
@@ -154,6 +168,7 @@ func TestCheckoutRefs(t *testing.T) {
 		{first[:9], "", first, "1"},
 		{"pull/7/head", refspec, pull, "pull"},
 		{"main", "+" + refspec, third, "3"},
+		{"pr/7", "refs/pull/*/head:refs/remotes/origin/pr/*", pull, "pull"},
 		{pull[:10], refspec, pull, "pull"},
 	} {
 		src := Source{URL: url, Branch: c.branch, Refspec: c.refspec}
@@ -206,7 +221,7 @@ func TestCheckoutFiles(t *testing.T) {
 	}
 	r.commit("site.yml", "1")
 	url := serve(t, root, "") + "/p.git"
-	_, dir, err := checkout(t, &Fetcher{}, Source{URL: url})
+	_, dir, err := checkout(t, &Fetcher{AllowLocal: true}, Source{URL: url})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,15 +238,15 @@ func TestCheckoutFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, ".git")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf(".git exists: %v", err)
 	}
-	if _, _, err := checkout(t, &Fetcher{MaxSize: 1000}, Source{URL: url}); err == nil || !strings.Contains(err.Error(), "too large") {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true, MaxSize: 1000}, Source{URL: url}); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Errorf("size limit: %v", err)
 	}
-	if _, _, err := checkout(t, &Fetcher{MaxFiles: 3}, Source{URL: url}); err == nil || !strings.Contains(err.Error(), "too many files") {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true, MaxFiles: 3}, Source{URL: url}); err == nil || !strings.Contains(err.Error(), "too many files") {
 		t.Errorf("file limit: %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := (&Fetcher{}).Checkout(ctx, Source{URL: url}, t.TempDir()); !errors.Is(err, context.Canceled) {
+	if _, err := (&Fetcher{AllowLocal: true}).Checkout(ctx, Source{URL: url}, t.TempDir()); !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled: %v", err)
 	}
 }
@@ -262,7 +277,7 @@ func TestCheckoutMaliciousTree(t *testing.T) {
 	mktree("twice", "100644 a\x00"+raw+"100644 a\x00"+raw)
 	url := serve(t, root, "") + "/p.git"
 	for _, branch := range []string{"dotdot", "slash", "git", "gitcase", "utf8", "twice"} {
-		if _, dir, err := checkout(t, &Fetcher{}, Source{URL: url, Branch: branch}); err == nil {
+		if _, dir, err := checkout(t, &Fetcher{AllowLocal: true}, Source{URL: url, Branch: branch}); err == nil {
 			left, _ := os.ReadDir(dir)
 			t.Errorf("%s was accepted: %v", branch, left)
 		}
@@ -290,7 +305,7 @@ func TestSubmodules(t *testing.T) {
 	lib.commit("lib.yml", "new") // p 指定的是之前的 commit，不是 branch 的最新內容
 
 	auth := Auth{Username: "u", Password: "s3cret"}
-	_, dir, err := checkout(t, &Fetcher{}, Source{URL: url + "/p.git", Auth: auth})
+	_, dir, err := checkout(t, &Fetcher{AllowLocal: true}, Source{URL: url + "/p.git", Auth: auth})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,13 +322,13 @@ func TestSubmodules(t *testing.T) {
 	defer other.Close()
 	r.git("config", "-f", ".gitmodules", "submodule.libs/lib.url", other.URL+"/lib.git")
 	r.git("commit", "-q", "-am", "other")
-	if _, _, err := checkout(t, &Fetcher{}, Source{URL: url + "/p.git", Auth: auth}); err == nil || leaked {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true}, Source{URL: url + "/p.git", Auth: auth}); err == nil || leaked {
 		t.Errorf("err = %v, leaked = %v", err, leaked)
 	}
 	// 不能以 submodule 讀取本機的檔案。
 	r.git("config", "-f", ".gitmodules", "submodule.libs/lib.url", lib.work)
 	r.git("commit", "-q", "-am", "local")
-	if _, _, err := checkout(t, &Fetcher{}, Source{URL: url + "/p.git", Auth: auth}); err == nil || !strings.Contains(err.Error(), "local paths") {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true}, Source{URL: url + "/p.git", Auth: auth}); err == nil || !strings.Contains(err.Error(), "local paths") {
 		t.Errorf("local submodule: %v", err)
 	}
 }
@@ -328,7 +343,7 @@ func TestHTTPAuth(t *testing.T) {
 		"url":        {URL: strings.Replace(url, "://", "://u:p%40ss%3Aw@", 1) + "/p.git"},
 		"override":   {URL: strings.Replace(url, "://", "://u:wrong@", 1) + "/p.git", Auth: Auth{Password: "p@ss:w"}},
 	} {
-		if got, _, err := checkout(t, &Fetcher{}, src); err != nil || got != rev {
+		if got, _, err := checkout(t, &Fetcher{AllowLocal: true}, src); err != nil || got != rev {
 			t.Errorf("%s: %s, %v", name, got, err)
 		}
 	}
@@ -338,7 +353,7 @@ func TestHTTPAuth(t *testing.T) {
 		{URL: url + "/p.git", Auth: Auth{Username: "u", Password: "hunter2"}},
 		{URL: strings.Replace(url, "://", "://u:hunter2@", 1) + "/missing.git", Auth: Auth{Username: "u", Password: "p@ss:w"}},
 	} {
-		if _, _, err := checkout(t, &Fetcher{}, src); err == nil || strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "p@ss") {
+		if _, _, err := checkout(t, &Fetcher{AllowLocal: true}, src); err == nil || strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "p@ss") {
 			t.Errorf("err = %v", err)
 		}
 	}
@@ -368,25 +383,25 @@ func TestSSH(t *testing.T) {
 	good := knownhosts.Line([]string{knownhosts.Normalize(addr)}, host.PublicKey())
 	bad := knownhosts.Line([]string{knownhosts.Normalize(addr)}, client.PublicKey())
 	for name, known := range map[string]string{"any host key": "", "known host": good} {
-		if got, dir, err := checkout(t, &Fetcher{KnownHosts: known}, src); err != nil || got != rev || read(t, dir, "site.yml") != "1" {
+		if got, dir, err := checkout(t, &Fetcher{AllowLocal: true, KnownHosts: known}, src); err != nil || got != rev || read(t, dir, "site.yml") != "1" {
 			t.Errorf("%s: %s, %v", name, got, err)
 		}
 	}
-	if got, err := (&Fetcher{}).Resolve(t.Context(), src); err != nil || got != rev {
+	if got, err := (&Fetcher{AllowLocal: true}).Resolve(t.Context(), src); err != nil || got != rev {
 		t.Errorf("resolve = %s, %v", got, err)
 	}
-	if _, _, err := checkout(t, &Fetcher{KnownHosts: bad}, src); err == nil {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true, KnownHosts: bad}, src); err == nil {
 		t.Error("a changed host key was accepted")
 	}
-	if _, _, err := checkout(t, &Fetcher{KnownHosts: "example.com " + strings.SplitN(good, " ", 2)[1]}, src); err == nil {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true, KnownHosts: "example.com " + strings.SplitN(good, " ", 2)[1]}, src); err == nil {
 		t.Error("an unknown host was accepted")
 	}
 	src.Auth.SSHKeyPassphrase = "wrong"
-	if _, _, err := checkout(t, &Fetcher{}, src); err == nil || strings.Contains(err.Error(), "wrong") {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true}, src); err == nil || strings.Contains(err.Error(), "wrong") {
 		t.Errorf("wrong passphrase: %v", err)
 	}
 	src.Auth = Auth{Username: "git", Password: "x"}
-	if _, _, err := checkout(t, &Fetcher{}, src); err == nil || !strings.Contains(err.Error(), "private key is required") {
+	if _, _, err := checkout(t, &Fetcher{AllowLocal: true}, src); err == nil || !strings.Contains(err.Error(), "private key is required") {
 		t.Errorf("no key: %v", err)
 	}
 }
@@ -445,5 +460,185 @@ func handleSSH(c net.Conn, cfg *ssh.ServerConfig, root string) {
 				_ = ch.Close()
 			}
 		}()
+	}
+}
+
+// 伺服器允許直接要求 SHA 時不下載全部的歷史。
+func TestFetchExactCommit(t *testing.T) {
+	root := newRoot(t)
+	r := newRepo(t, root, "p")
+	r.commit("junk", rand.Text()+strings.Repeat(rand.Text(), 20_000))
+	r.git("rm", "-q", "junk")
+	want := r.commit("site.yml", "1")
+	r.commit("site.yml", "2")
+	src := Source{URL: serve(t, root, "") + "/p.git", Branch: want}
+	f := &Fetcher{AllowLocal: true, MaxDownload: 100_000}
+	r.write("incompressible", "")
+	if err := os.WriteFile(filepath.Join(r.work, "incompressible"), randomBytes(300_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", "big")
+	if _, _, err := checkout(t, f, src); err == nil || !strings.Contains(err.Error(), "download exceeds") {
+		t.Errorf("download limit: %v", err)
+	}
+	r.git("config", "uploadpack.allowReachableSHA1InWant", "true")
+	if got, dir, err := checkout(t, f, src); err != nil || got != want || read(t, dir, "site.yml") != "1" {
+		t.Errorf("%s, %v", got, err)
+	}
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
+}
+
+func TestAmbiguousCommit(t *testing.T) {
+	root := newRoot(t)
+	r := newRepo(t, root, "p")
+	r.commit("site.yml", "1")
+	// 直接寫入大量的 commit，直到有兩個 SHA 的前 7 位相同。
+	tree := r.git("rev-parse", "HEAD^{tree}")
+	seen := map[string]string{}
+	for i := 0; ; i++ {
+		body := fmt.Sprintf("tree %s\nauthor a <a@example.com> 1 +0000\ncommitter a <a@example.com> 1 +0000\n\n%d\n", tree, i)
+		sum := sha1.Sum(fmt.Appendf(nil, "commit %d\x00%s", len(body), body))
+		short := hex.EncodeToString(sum[:])[:7]
+		other, ok := seen[short]
+		seen[short] = body
+		if !ok {
+			continue
+		}
+		for j, b := range []string{body, other} {
+			cmd := exec.CommandContext(t.Context(), "git", "hash-object", "-t", "commit", "-w", "--stdin")
+			cmd.Dir, cmd.Stdin = r.work, strings.NewReader(b)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.git("update-ref", fmt.Sprintf("refs/heads/b%d", j), strings.TrimSpace(string(out)))
+		}
+		src := Source{URL: serve(t, root, "") + "/p.git", Branch: short}
+		if _, _, err := checkout(t, &Fetcher{AllowLocal: true}, src); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Errorf("err = %v", err)
+		}
+		return
+	}
+}
+
+// 很小的 pack 可以解壓縮成很大的物件。
+func TestMemoryLimit(t *testing.T) {
+	root := newRoot(t)
+	r := newRepo(t, root, "p")
+	if err := errors.Join(os.WriteFile(filepath.Join(r.work, "zero"), nil, 0o600), os.Truncate(filepath.Join(r.work, "zero"), 256<<20)); err != nil {
+		t.Fatal(err)
+	}
+	r.commit("site.yml", "1")
+	src := Source{URL: serve(t, root, "") + "/p.git"}
+	f := &Fetcher{AllowLocal: true, MaxMemory: 160 << 20, TempDir: t.TempDir()}
+	if _, _, err := checkout(t, f, src); err == nil || !strings.Contains(err.Error(), "MiB of memory") {
+		t.Errorf("err = %v", err)
+	}
+	if left, _ := os.ReadDir(f.TempDir); len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
+	}
+}
+
+// 遠端不回應時，取消要立即生效。
+func TestCancel(t *testing.T) {
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	block, err := ssh.MarshalPrivateKey(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scheme := range []string{"http", "ssh", "git"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		start := time.Now()
+		src := Source{URL: scheme + "://" + ln.Addr().String() + "/p.git", Auth: Auth{SSHKey: string(pem.EncodeToMemory(block))}}
+		_, err := (&Fetcher{AllowLocal: true}).Resolve(ctx, src)
+		cancel()
+		if d := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || d > 5*time.Second {
+			t.Errorf("%s: %v after %s", scheme, err, d)
+		}
+	}
+}
+
+func TestErrorBody(t *testing.T) {
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		_, _ = io.WriteString(w, strings.Repeat("INTERNAL-SECRET", 100_000))
+	}))
+	defer srv.Close()
+	for _, code := range []int32{200, 401, 403, 404, 500} {
+		status.Store(code)
+		_, err := (&Fetcher{AllowLocal: true}).Resolve(t.Context(), Source{URL: srv.URL + "/p.git"})
+		if err == nil || strings.Contains(err.Error(), "INTERNAL") || len(err.Error()) > 300 {
+			t.Errorf("%d: %.300v", code, err)
+		}
+	}
+}
+
+// 轉址到其他來源時不帶帳號密碼。
+func TestRedirect(t *testing.T) {
+	root := newRoot(t)
+	rev := newRepo(t, root, "p").commit("site.yml", "1")
+	url := serve(t, root, "")
+	var leaked, authorized atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leaked.Store(true)
+		}
+		http.Redirect(w, r, url+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer target.Close()
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			authorized.Store(true)
+		}
+		http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+	src := Source{URL: first.URL + "/p.git", Auth: Auth{Username: "u", Password: "s3cret"}}
+	got, err := (&Fetcher{AllowLocal: true}).Resolve(t.Context(), src)
+	if err != nil || got != rev || leaked.Load() || !authorized.Load() {
+		t.Errorf("%s, %v, leaked = %v, authorized = %v", got, err, leaked.Load(), authorized.Load())
+	}
+}
+
+func TestLocalAddresses(t *testing.T) {
+	var hit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit.Store(true) }))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	block, err := ssh.MarshalPrivateKey(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := Auth{SSHKey: string(pem.EncodeToMemory(block))}
+	for _, url := range []string{"http://" + addr, "http://localhost:" + port, "ssh://" + addr, "git://" + addr, "http://169.254.169.254", "http://0.0.0.0:" + port} {
+		_, err := (&Fetcher{}).Resolve(t.Context(), Source{URL: url + "/p.git", Auth: auth})
+		if err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Errorf("%s: %v", url, err)
+		}
+	}
+	if hit.Load() {
+		t.Error("the local server was reached")
+	}
+	for address, ok := range map[string]bool{
+		"10.0.0.1:22": true, "192.168.1.1:443": true, "[fd00::1]:22": true, "203.0.113.1:443": true,
+		"[::1]:22": false, "[::ffff:127.0.0.1]:22": false, "[fe80::1%eth0]:22": false, "[fd00:ec2::254]:80": false, "127.8.8.8:1": false,
+	} {
+		if err := checkAddress(address); (err == nil) != ok {
+			t.Errorf("%s: %v", address, err)
+		}
 	}
 }
