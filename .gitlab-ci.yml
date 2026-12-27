@@ -163,6 +163,8 @@ collection-compat:
         prefix: collections
       paths:
         - .cache/collections/
+      # 測試失敗時也保存；安裝沒有完成時沒有標記，run.sh 會重新安裝。
+      when: always
   script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
     - python3 -m venv .venv

@@ -35,9 +35,10 @@ if cmp -s "$dir/requirements.yml" "$installed"; then
 	echo "collection 已安裝，略過：$collections"
 else
 	rm -f "$installed"
-	# 共嘗試 5 次，間隔 15、30、60、120 秒。
+	# 共嘗試 5 次，間隔 15、30、60、120 秒。--force：ansible-galaxy 只看版本決定是否略過，
+	# 中斷的安裝留下的不完整內容也會被略過。
 	delay=15
-	until ansible-galaxy collection install -r "$dir/requirements.yml" -p "$collections"; do
+	until ansible-galaxy collection install --force -r "$dir/requirements.yml" -p "$collections"; do
 		if [ "$delay" -gt 120 ]; then
 			echo "無法安裝 collection，請確認 galaxy.ansible.com 與 github.com 的狀態" >&2
 			exit 1
