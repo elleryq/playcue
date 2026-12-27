@@ -229,7 +229,7 @@ func (s *Store) Reencrypt(ctx context.Context, tx pgx.Tx) (int, error) {
 }
 
 // List 依註冊順序回傳設定目前的值；category 為空字串時回傳全部。加密的設定有值時是
-// secret.Placeholder，不解密。
+// secret.Placeholder，不解密。NoFallback 的設定不合格時是資料庫中原本的內容，型別不一定符合定義。
 func (s *Store) List(ctx context.Context, category string) ([]Value, error) {
 	rows, err := db.New(s.pool).ListSettings(ctx)
 	if err != nil {
@@ -299,8 +299,8 @@ func (s *Store) prepare(values map[string]json.RawMessage) (map[string]any, erro
 // Update 在交易 tx 中修改多個設定。任一個設定驗證失敗時，全部都不修改，並回傳列出所有錯誤的
 // ValidationError。加密的設定是 secret.Placeholder 時不修改它。
 //
-// 與目前的值相同的設定不寫入，所以把 List 的結果原樣送回不會讓使用預設值的設定變成修改過的。每個改變的設定
-// 各有一筆稽核紀錄；actor 是操作者，nil 表示系統。
+// 與目前的值相同的設定不寫入，改為預設值的設定則刪除資料列，所以資料庫中只有與預設值不同的設定。每個改變的
+// 設定各有一筆稽核紀錄；actor 是操作者，nil 表示系統。
 func (s *Store) Update(ctx context.Context, tx pgx.Tx, actor *int64, values map[string]json.RawMessage) error {
 	next, err := s.prepare(values)
 	if err != nil || len(next) == 0 {
@@ -329,11 +329,22 @@ func (s *Store) Update(ctx context.Context, tx pgx.Tx, actor *int64, values map[
 	}
 	for _, key := range slices.Sorted(maps.Keys(next)) {
 		cur, v := current[key], next[key]
-		if cur.valid && reflect.DeepEqual(cur.value, v) {
-			continue
+		same := cur.valid && reflect.DeepEqual(cur.value, v)
+		var err error
+		switch {
+		case reflect.DeepEqual(v, s.reg.byKey[key].Default):
+			// 改為預設值與恢復預設值相同：不保存，不列為修改過的。
+			if cur.stored {
+				err = q.DeleteSetting(ctx, key)
+			}
+		case !same:
+			err = q.UpsertSetting(ctx, db.UpsertSettingParams{Key: key, Value: encoded[key]})
 		}
-		if err := q.UpsertSetting(ctx, db.UpsertSettingParams{Key: key, Value: encoded[key]}); err != nil {
+		if err != nil {
 			return fmt.Errorf("set setting %s: %w", key, err)
+		}
+		if same {
+			continue
 		}
 		if err := s.record(ctx, tx, actor, key, cur.value, v); err != nil {
 			return err
@@ -485,7 +496,7 @@ func get[T any](ctx context.Context, s *Store, key string, want Type) (T, error)
 }
 
 // value 解析資料庫中的值。值不符合目前的定義時（例如升級後定義改變），
-// 改用預設值，避免一筆舊資料讓整個功能無法運作；同一筆值只警告一次。
+// 改用預設值，避免一筆舊資料讓整個功能無法運作；同一筆值只警告一次。NoFallback 的設定見 List。
 //
 // 加密的設定不解密，有值時是 secret.Placeholder。
 func (s *Store) value(d *Definition, row db.Setting) Value {
@@ -500,6 +511,10 @@ func (s *Store) value(d *Definition, row db.Setting) Value {
 	v, err := d.decode(row.Value)
 	if err != nil {
 		s.warnInvalid(d, row.Value, err)
+		var stored any
+		if d.NoFallback && json.Unmarshal(row.Value, &stored) == nil {
+			return Value{Key: d.Key, Value: stored, Modified: &row.Modified}
+		}
 		return Value{Key: d.Key, Value: cloneValue(d.Default)}
 	}
 	return Value{Key: d.Key, Value: v, Modified: &row.Modified}

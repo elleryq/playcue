@@ -804,19 +804,26 @@
               awx.awx.settings:
                 settings: "{{ r.old_values }}"
               register: r3
-            - name: 不存在的設定（失敗）
-              awx.awx.settings:
-                settings:
-                  NO_SUCH_SETTING: 1
+            # 模組不會送出不存在的設定，直接呼叫 API。
+            - name: 不存在的設定（400）
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/settings/all/"
+                method: PATCH
+                body_format: json
+                body: {NO_SUCH_SETTING: 1}
+                status_code: 400
+                headers: "{{ {'Authorization': 'Bearer ' + admin_auth.controller_oauthtoken} if auth == 'token' else {} }}"
+                force_basic_auth: "{{ auth == 'basic' }}"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password if auth == 'basic' else omit }}"
               register: r4
-              ignore_errors: true
             - name: 檢查設定
               ansible.builtin.assert:
                 that:
                   - r is changed
                   - r2 is not changed
                   - r3 is changed
-                  - r4 is failed
+                  - r4.json.NO_SUCH_SETTING is defined
 
         - name: 清除
           module_defaults: *admin

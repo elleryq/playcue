@@ -361,6 +361,11 @@ func TestStoreRecordsChanges(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- set("2") }()
 	for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("the second transaction did not wait: %v", err)
+		default:
+		}
 		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
 			t.Fatal(err)

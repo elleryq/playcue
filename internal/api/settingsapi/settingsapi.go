@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -130,6 +131,21 @@ func (l values) MarshalJSON() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// has 回傳請求中 name 的值是否與 l 中的相同。
+func (l values) has(p *resource.Payload, name string) bool {
+	i := slices.IndexFunc(l, func(v settings.Value) bool { return v.Key == name })
+	if i < 0 {
+		return false
+	}
+	shown, err := json.Marshal(l[i].Value)
+	if err != nil {
+		return false
+	}
+	raw, _ := p.Raw(name)
+	var a, b any
+	return json.Unmarshal(raw, &a) == nil && json.Unmarshal(shown, &b) == nil && reflect.DeepEqual(a, b)
+}
+
 func (s *Server) get(r *http.Request) (any, error) {
 	defs, err := s.definitions(r, false)
 	if err != nil {
@@ -154,10 +170,14 @@ func (s *Server) list(r *http.Request, defs []settings.Definition) (values, erro
 	}), nil
 }
 
-// update 處理 PUT 與 PATCH，兩者相同：沒有送出的設定不變。唯讀的設定會被忽略（同 DRF），讓 GET 的內容可以原樣
-// 送回；不在這個分類的名稱是錯誤，避免拼錯的設定看起來有生效。
+// update 處理 PUT 與 PATCH，兩者相同：沒有送出的設定不變。唯讀的設定會被忽略（同 DRF），與 GET 的內容相同的設定
+// 不變也不檢查，讓 GET 的內容可以原樣送回，即使資料庫中的值不合格，或是由較新的版本寫入。不在這個分類的名稱是錯誤，避免拼錯的設定看起來有生效。
 func (s *Server) update(r *http.Request, p *resource.Payload) (any, error) {
 	defs, err := s.definitions(r, true)
+	if err != nil {
+		return nil, err
+	}
+	before, err := s.list(r, defs)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +186,7 @@ func (s *Server) update(r *http.Request, p *resource.Payload) (any, error) {
 		i := slices.IndexFunc(defs, func(d settings.Definition) bool { return d.Key == name })
 		if i < 0 {
 			p.AddError(name, "This setting does not exist in this category.")
-		} else if d := defs[i]; !d.ReadOnly {
+		} else if d := defs[i]; !d.ReadOnly && !before.has(p, name) {
 			if raw, ok := value(p, d); ok {
 				in[name] = raw
 			}

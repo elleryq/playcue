@@ -324,7 +324,40 @@ func TestActorIsRechecked(t *testing.T) {
 	}
 }
 
-// 內建的設定還沒有加密的，以另外的註冊表檢查明文不會出現在回應、稽核紀錄與資料庫。
+// 資料庫中的值不合格時顯示原本的內容，原樣送回不會改成預設值；較新的版本寫入的內容也可以原樣送回。
+func TestRoundTripKeepsStoredValues(t *testing.T) {
+	e := apitest.New(t)
+	if _, err := e.Pool.Exec(t.Context(), `INSERT INTO settings (key, value) VALUES
+		('ACTIVITY_STREAM_RETENTION_DAYS', '99999'),
+		('OAUTH2_PROVIDER', '{"ACCESS_TOKEN_EXPIRE_SECONDS": 3600, "FUTURE": 1}'),
+		('MAX_CONCURRENT_JOBS', '0')`); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (s string) {
+		t.Helper()
+		if err := e.Pool.QueryRow(t.Context(), "SELECT string_agg(key || value::text, ' ' ORDER BY key) FROM settings").Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const all = "/api/v2/settings/all/"
+	before, m := stored(), get(e, all)
+	// MAX_CONCURRENT_JOBS 不合格時實際使用預設值。
+	if m["ACTIVITY_STREAM_RETENTION_DAYS"] != 99999.0 || m["MAX_CONCURRENT_JOBS"] != 10.0 {
+		t.Errorf("values = %v", m)
+	}
+	apitest.Want(t, e.Do(&e.Super, http.MethodPut, all, m), http.StatusOK)
+	if after := stored(); after != before {
+		t.Errorf("round trip changed\n%s\nto\n%s", before, after)
+	}
+	// 可以修正，改為預設值時不再列為修改過的。
+	apitest.Want(t, e.Do(&e.Super, http.MethodPatch, all, obj{"ACTIVITY_STREAM_RETENTION_DAYS": 365}), http.StatusOK)
+	if got := get(e, "/api/v2/settings/changed/"); got["ACTIVITY_STREAM_RETENTION_DAYS"] != nil || got["OAUTH2_PROVIDER"] == nil {
+		t.Errorf("changed = %v", got)
+	}
+}
+
+// 內建的設定還沒有加密的，以另外的註冊表檢查明文不會出現在回應、log、稽核紀錄與資料庫。
 func TestEncryptedSetting(t *testing.T) {
 	e := apitest.New(t)
 	k, err := secret.ParseKeys(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32)))
@@ -333,12 +366,14 @@ func TestEncryptedSetting(t *testing.T) {
 	}
 	reg := settings.NewDefaultRegistry()
 	reg.MustRegister(settings.Definition{Key: "BIND_PASSWORD", Category: settings.CategorySystem, Type: settings.String, Default: "", Encrypted: true})
-	st := settings.NewStore(reg, e.Pool, k, slog.New(slog.DiscardHandler))
+	var log bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	st := settings.NewStore(reg, e.Pool, k, logger)
 	mux := http.NewServeMux()
-	api := resource.ControllerAPI(slog.New(slog.DiscardHandler))
+	api := resource.ControllerAPI(logger)
 	ops := &identityapi.Service{DB: e.Pool, Users: e.IDs, RBAC: e.RBAC}
 	(&settingsapi.Server{API: api, Ops: ops, Settings: st}).Register(mux, "/x/")
-	do := func(method string, body any) obj {
+	do := func(method string, body any, code int) obj {
 		t.Helper()
 		r := httptest.NewRequestWithContext(t.Context(), method, "/x/settings/all/", bytes.NewReader(apitest.MustJSON(t, body)))
 		r.Header.Set("Content-Type", "application/json")
@@ -347,18 +382,21 @@ func TestEncryptedSetting(t *testing.T) {
 		if strings.Contains(rec.Body.String(), "s3cret") {
 			t.Errorf("%s returns the plain value: %s", method, rec.Body)
 		}
-		return apitest.Want(t, rec, http.StatusOK)
+		return apitest.Want(t, rec, code)
 	}
-	if v := do(http.MethodGet, nil)["BIND_PASSWORD"]; v != "" {
+	const ok = http.StatusOK
+	if v := do(http.MethodGet, nil, ok)["BIND_PASSWORD"]; v != "" {
 		t.Errorf("empty value = %v", v)
 	}
 	const plain = " s3cret "
-	if v := do(http.MethodPatch, obj{"BIND_PASSWORD": plain})["BIND_PASSWORD"]; v != secret.Placeholder {
+	if v := do(http.MethodPatch, obj{"BIND_PASSWORD": plain}, ok)["BIND_PASSWORD"]; v != secret.Placeholder {
 		t.Errorf("value = %v", v)
 	}
 	// 送回 $encrypted$ 或相同的值都不改變。
-	do(http.MethodPut, obj{"BIND_PASSWORD": secret.Placeholder})
-	do(http.MethodPut, obj{"BIND_PASSWORD": plain})
+	do(http.MethodPut, obj{"BIND_PASSWORD": secret.Placeholder}, ok)
+	do(http.MethodPut, obj{"BIND_PASSWORD": plain}, ok)
+	do(http.MethodPut, obj{"BIND_PASSWORD": []string{plain}}, http.StatusBadRequest)
+	do(http.MethodPut, obj{"BIND_PASSWORD": plain + "\x00"}, http.StatusBadRequest)
 	if v, err := st.String(t.Context(), "BIND_PASSWORD"); err != nil || v != plain {
 		t.Errorf("stored value is wrong (err %v)", err)
 	}
@@ -377,5 +415,18 @@ func TestEncryptedSetting(t *testing.T) {
 	}
 	if want := []string{`{"BIND_PASSWORD": ["", "$encrypted$"]}`}; !slices.Equal(changes, want) {
 		t.Errorf("activity = %q", changes)
+	}
+	// 無法解密時仍能讀取、送回 $encrypted$ 與清除。
+	if _, err := e.Pool.Exec(t.Context(), `UPDATE settings SET value = '"enc:v1:bad:s3cret"' WHERE key = 'BIND_PASSWORD'`); err != nil {
+		t.Fatal(err)
+	}
+	if v := do(http.MethodPut, obj{"BIND_PASSWORD": secret.Placeholder}, ok)["BIND_PASSWORD"]; v != secret.Placeholder {
+		t.Errorf("undecryptable value = %v", v)
+	}
+	if v := do(http.MethodPut, obj{"BIND_PASSWORD": ""}, ok)["BIND_PASSWORD"]; v != "" {
+		t.Errorf("cleared value = %v", v)
+	}
+	if strings.Contains(log.String(), "s3cret") {
+		t.Errorf("log leaks the value: %s", log.String())
 	}
 }

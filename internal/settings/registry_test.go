@@ -180,3 +180,13 @@ func TestNewDefaultRegistry(t *testing.T) {
 		t.Errorf("INSTALL_UUID = %+v, %v", d, ok)
 	}
 }
+
+func TestStringListRejectsNull(t *testing.T) {
+	d := Definition{Type: StringList}
+	if _, err := d.decode(raw(`["a", null]`)); err == nil {
+		t.Error("null item accepted")
+	}
+	if v, err := d.decode(raw(`["a", ""]`)); err != nil || !reflect.DeepEqual(v, []string{"a", ""}) {
+		t.Errorf("decode = %v, %v", v, err)
+	}
+}

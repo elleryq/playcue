@@ -70,7 +70,7 @@ type Definition struct {
 	// CheckSet 只在 Store.Set 時、Check 之後檢查，例如拒絕不認得的 key；nil 表示不檢查。
 	CheckSet func(v any) error
 	// NoFallback 為 true 時，資料庫中的值不合格時 Store.Get 回傳錯誤，不改用預設值：給預設值是最寬鬆的
-	// 安全設定使用，避免管理者設定的限制失效後自動放寬。Store.List 仍顯示預設值。
+	// 安全設定使用，避免管理者設定的限制失效後自動放寬。Store.List 顯示資料庫中原本的值，讓人看得出需要修正。
 	NoFallback bool
 	// Encrypted 的設定加密後存入資料庫（ADR 0043）。只能是 String，預設值必須是空字串或 nil。
 	// 無法解密時 Store.Get 回傳錯誤，不改用預設值；Store.List 只回傳 secret.Placeholder。
@@ -252,12 +252,13 @@ func (d *Definition) decodeValue(raw json.RawMessage) (any, error) {
 		}
 		return v, nil
 	case StringList:
-		var v []string
-		if err := json.Unmarshal(raw, &v); err != nil {
+		var items []*string
+		if err := json.Unmarshal(raw, &items); err != nil || slices.Contains(items, nil) {
 			return nil, message("Expected a list of strings.")
 		}
-		if v == nil {
-			v = []string{}
+		v := make([]string, len(items))
+		for i, s := range items {
+			v[i] = *s
 		}
 		return v, nil
 	case Object:
