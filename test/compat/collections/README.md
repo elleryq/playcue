@@ -20,7 +20,9 @@
 ## collection
 
 - 兩個 collection 都是 GPL-3.0，只在測試時安裝到 `.cache/collections`，不放進 repo。
-- `ansible.platform` 不在公開的 Galaxy 上，從 GitHub 以 commit 安裝（tag 可以被移動），每次執行都重新安裝；它需要 Python 的 `requests`。
+- `ansible.platform` 不在公開的 Galaxy 上，從 GitHub 以 commit 安裝（tag 可以被移動）；它需要 Python 的 `requests`。
+- `run.sh` 安裝失敗時會重試（共 5 次，約 4 分鐘）。安裝完成後，`requirements.yml` 沒有改變就不再安裝，也不連線到 Galaxy 與 GitHub；要重新安裝時刪除 `.cache/collections`。
+- CI 以 `requirements.yml` 為 key cache 安裝好的 collection。沒有 cache 時（例如升級版本之後）仍然需要 Galaxy；GitLab 預設把 protected 分支與其他分支的 cache 分開，兩邊各自要有一次成功的安裝。
 - 版本固定在 `requirements.yml`。升級時重新執行這裡的測試，模組的參數或行為有變化時一併修改 playbook；ansible-core 與 `requests` 的版本在 `.gitlab-ci.yml`。
 
 ## 在本機執行

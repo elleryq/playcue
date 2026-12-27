@@ -156,6 +156,13 @@ collection-compat:
       paths:
         - .cache/pip/
         - .cache/go-build/
+    # 安裝好的 collection；requirements.yml 沒有改變時 run.sh 不再連線到 Galaxy（#89）。
+    - key:
+        files:
+          - test/compat/collections/requirements.yml
+        prefix: collections
+      paths:
+        - .cache/collections/
   script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
     - python3 -m venv .venv
