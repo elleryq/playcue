@@ -9,6 +9,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/rbacapi"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/api/settingsapi"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -66,6 +67,7 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	activity := s.registerActivity(mux, prefix, orgs, teams, users, creds)
 	s.registerInventories(mux, prefix, orgs, activity)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
+	(&settingsapi.Server{API: s.api, Ops: s.ops, Settings: s.Settings}).Register(mux, prefix)
 
 	orgObject := func(o organization) rbac.Object { return rbac.Object{Type: rbac.TypeOrganization, ID: o.ID} }
 	resource.RegisterSubList(mux, s.api, prefix,

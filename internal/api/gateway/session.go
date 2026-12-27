@@ -75,7 +75,7 @@ func (s *Server) registerMe(mux *http.ServeMux, users *resource.Resource[user]) 
 
 // rootPaths 是根路徑列出的端點（key 依字母排序）。
 var rootPaths = []string{"activitystream", "login", "logout", "me", "organizations", "role_definitions", "role_team_assignments",
-	"role_user_assignments", "session", "teams", "tokens", "users"}
+	"role_user_assignments", "session", "settings", "teams", "tokens", "users"}
 
 // registerRoot 掛上 /api/gateway/v1/：匿名，回已提供的端點。
 func (s *Server) registerRoot(mux *http.ServeMux) {

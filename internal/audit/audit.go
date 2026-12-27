@@ -43,12 +43,13 @@ const (
 	TypeInventory      = "inventory"
 	TypeHost           = "host"
 	TypeGroup          = "group"
+	TypeSetting        = "setting" // 沒有 id，Name 是設定的名稱
 )
 
 // Object 是紀錄中的物件與它當時的名稱。
 type Object struct {
 	Type string
-	ID   int64 // 0 表示沒有 id（session）
+	ID   int64 // 0 表示沒有 id（session、設定）
 	Name string
 }
 

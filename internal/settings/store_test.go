@@ -2,12 +2,16 @@ package settings
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elleryq/playcue/internal/store/storetest/migrated"
 )
@@ -318,5 +322,74 @@ func TestStoreBools(t *testing.T) {
 	}
 	if _, err := s.Bools(ctx, "N"); err == nil {
 		t.Error("type mismatch accepted")
+	}
+}
+
+// 與目前的值相同時不寫入也不記錄；同時修改同一個設定時，紀錄的舊值是前一個交易寫入的值。
+func TestStoreRecordsChanges(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	set := func(v string) error { return s.Set(ctx, map[string]json.RawMessage{"DEFAULT_JOB_TIMEOUT": raw(v)}) }
+	changes := func() []string {
+		t.Helper()
+		rows, err := s.pool.Query(ctx, "SELECT operation || changes::text FROM activity_stream WHERE object_name = 'DEFAULT_JOB_TIMEOUT' ORDER BY id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if err := set("0"); err != nil { // 預設值
+		t.Fatal(err)
+	}
+	if v, err := s.Get(ctx, "DEFAULT_JOB_TIMEOUT"); err != nil || !v.IsDefault() || len(changes()) != 0 {
+		t.Errorf("setting the default value: %+v, %v, %v", v, err, changes())
+	}
+
+	// 還沒有資料列時同時修改：第二個交易等第一個結束。
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := s.Update(ctx, tx, nil, map[string]json.RawMessage{"DEFAULT_JOB_TIMEOUT": raw("1")}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- set("2") }()
+	for waiting := false; !waiting; time.Sleep(5 * time.Millisecond) {
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reset(ctx, "DEFAULT_JOB_TIMEOUT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reset(ctx, "DEFAULT_JOB_TIMEOUT"); err != nil { // 已經是預設值
+		t.Fatal(err)
+	}
+	// 資料庫中的值不合格時，可以改成預設值，紀錄中是原本的內容。
+	if _, err := s.pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('DEFAULT_JOB_TIMEOUT', '"bad"')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := set("0"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"0, 1", "1, 2", "2, 0", `"bad", 0`}
+	for i, w := range want {
+		want[i] = `update{"DEFAULT_JOB_TIMEOUT": [` + w + `]}`
+	}
+	if got := changes(); !reflect.DeepEqual(got, want) {
+		t.Errorf("changes = %q, want %q", got, want)
 	}
 }

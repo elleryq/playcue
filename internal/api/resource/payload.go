@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -47,6 +49,9 @@ func (p *Payload) Has(name string) bool {
 	_, ok := p.raw[name]
 	return ok
 }
+
+// Names 依名稱的順序回傳請求中所有的欄位。
+func (p *Payload) Names() []string { return slices.Sorted(maps.Keys(p.raw)) }
 
 // Empty 回傳請求內容是否沒有任何欄位（DRF 的 not request.data）。
 func (p *Payload) Empty() bool { return len(p.raw) == 0 }

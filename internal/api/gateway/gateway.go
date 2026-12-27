@@ -11,6 +11,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/rbacapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/api/settingsapi"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
@@ -49,6 +50,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	})
 	s.registerMembers(mux, orgs, teams, users)
 	(&rbacapi.Server{API: s.api, Ops: s.ops}).Register(mux, Prefix)
+	(&settingsapi.Server{API: s.api, Ops: s.ops, Settings: s.Settings}).Register(mux, Prefix)
 	s.registerTokens(mux, users)
 	s.registerActivity(mux)
 	s.registerMe(mux, users)

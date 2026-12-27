@@ -128,6 +128,20 @@ func (f *fixture) host() hostKeys {
 
 func num(id string) int64 { n, _ := strconv.ParseInt(id, 10, 64); return n }
 
+// setting 回傳 settings/<分類>/ 的分類與改變設定的內容，每次的值都不同。
+func (f *fixture) setting() (string, any) {
+	f.n++
+	return "jobs", obj{"MAX_CONCURRENT_JOBS": 100 + f.n}
+}
+
+// changedSetting 先修改設定，讓恢復預設值有改變。
+func (f *fixture) changedSetting() (string, any) {
+	f.T.Helper()
+	category, body := f.setting()
+	apitest.Want(f.T, f.Do(&f.Super, http.MethodPatch, "/api/v2/settings/"+category+"/", body), http.StatusOK)
+	return category, nil
+}
+
 func (f *fixture) lastID(table string) string {
 	f.T.Helper()
 	var id int64
@@ -168,6 +182,10 @@ var writes = map[string]write{
 		return apitest.ID(f.user().ID), obj{"last_name": "Y", "password": "new"}
 	}, []string{"update user"}},
 	"DELETE users/{key}/": {deleted(userID), []string{"delete user"}},
+
+	"PUT settings/{category}/":    {(*fixture).setting, []string{"update setting"}},
+	"PATCH settings/{category}/":  {(*fixture).setting, []string{"update setting"}},
+	"DELETE settings/{category}/": {(*fixture).changedSetting, []string{"update setting"}},
 
 	"POST organizations/":         {noKey(func(f *fixture) any { return obj{"name": f.name()} }), []string{"create organization"}},
 	"PUT organizations/{key}/":    {renamed(orgID), []string{"update organization"}},
@@ -446,7 +464,7 @@ func checkWrite(t *testing.T, f *fixture, prefix, endpoint string, w write) {
 	key, body := w.prepare(f)
 	method, path, _ := strings.Cut(endpoint, " ")
 	after := f.maxID()
-	rec := f.Do(&f.Super, method, prefix+strings.ReplaceAll(path, "{key}", key), body)
+	rec := f.Do(&f.Super, method, prefix+strings.NewReplacer("{key}", key, "{category}", key).Replace(path), body)
 	if rec.Code >= 300 {
 		t.Fatalf("status = %d; body = %s", rec.Code, rec.Body)
 	}
@@ -598,7 +616,7 @@ func TestWriteFailsWithoutActivity(t *testing.T) {
 	f, found := writeEndpoints(t)
 	tables := []string{
 		"users", "organizations", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
-		"role_team_assignments", "tokens", "sessions", "credentials",
+		"role_team_assignments", "tokens", "sessions", "credentials", "settings",
 	}
 	snapshot := func() string {
 		t.Helper()
@@ -640,7 +658,7 @@ func TestWriteFailsWithoutActivity(t *testing.T) {
 		key, body := writes[name].prepare(f)
 		for _, prefix := range found[base] {
 			check(name+" "+prefix, func() *httptest.ResponseRecorder {
-				return f.Do(&f.Super, method, prefix+strings.ReplaceAll(path, "{key}", key), body)
+				return f.Do(&f.Super, method, prefix+strings.NewReplacer("{key}", key, "{category}", key).Replace(path), body)
 			})
 		}
 	}

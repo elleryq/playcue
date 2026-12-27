@@ -122,6 +122,7 @@ func TestEncryptedSetting(t *testing.T) {
 	}
 
 	// 沒有值時不加密。
+	set("OTHER_PASSWORD", `"x"`)
 	set("OTHER_PASSWORD", `null`)
 	if v := listed(t, s, "OTHER_PASSWORD"); v.Value != nil || v.IsDefault() {
 		t.Errorf("listed null = %+v", v)

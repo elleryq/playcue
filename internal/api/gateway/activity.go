@@ -14,7 +14,7 @@ import (
 )
 
 // activitySlugs 是紀錄的物件類型在 gateway API 的 content_type（slug，ADR 0030、0033）。後半是
-// django-ansible-base 的 model 名稱；session 沒有對應的 model。
+// django-ansible-base 的 model 名稱；session 與設定沒有對應的 model。
 var activitySlugs = [][2]string{
 	{audit.TypeUser, "shared.user"},
 	{audit.TypeOrganization, "shared.organization"},
@@ -26,6 +26,7 @@ var activitySlugs = [][2]string{
 	{audit.TypeInventory, "awx.inventory"},
 	{audit.TypeHost, "awx.host"},
 	{audit.TypeGroup, "awx.group"},
+	{audit.TypeSetting, "shared.setting"},
 }
 
 // activitySlug 回傳物件類型的 slug；不認得的類型（較新的版本寫入）原樣回傳。
@@ -174,7 +175,7 @@ func changesJSON(e activityapi.Entry) *activityChanges {
 	return out
 }
 
-// objectSummary 是紀錄當時的物件摘要；沒有 id 的物件（session）為 nil。
+// objectSummary 是紀錄當時的物件摘要；沒有 id 的物件（session、設定）為 nil。
 func objectSummary(typ string, id *int64, name string) any {
 	switch {
 	case id == nil:

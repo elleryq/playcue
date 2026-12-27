@@ -48,6 +48,8 @@ type activityRelated struct {
 	Inventory      []string `json:"inventory,omitempty"`
 	Host           []string `json:"host,omitempty"`
 	Group          []string `json:"group,omitempty"`
+	// Setting 是設定所屬的分類的網址，同 AWX 不是陣列。
+	Setting string `json:"setting,omitempty"`
 }
 
 type activitySummary struct {
@@ -61,6 +63,7 @@ type activitySummary struct {
 	Inventory      []activityObject   `json:"inventory,omitempty"`
 	Host           []activityObject   `json:"host,omitempty"`
 	Group          []activityObject   `json:"group,omitempty"`
+	Setting        []activitySetting  `json:"setting,omitempty"`
 	Actor          *activityapi.Actor `json:"actor,omitempty"`
 }
 
@@ -73,6 +76,12 @@ type activityObject struct {
 type activityUser struct {
 	ID       int64  `json:"id"`
 	Username string `json:"username"`
+}
+
+// activitySetting 的 category 是設定目前所屬的分類；設定已經不存在時是空字串。
+type activitySetting struct {
+	Name     string `json:"name"`
+	Category string `json:"category"`
 }
 
 type activityToken struct {
@@ -146,6 +155,7 @@ var activitySchema = &query.Schema{
 		activityObjectField("group", audit.TypeGroup, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
+		{Name: "setting", Column: "(CASE WHEN {t}.object_type = '" + audit.TypeSetting + "' THEN {t}.object_name ELSE '' END)", Type: query.String},
 	},
 	Search: []string{"changes"},
 	Order:  []string{"id"},
@@ -184,7 +194,7 @@ func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resou
 	activity := (&activityapi.Server{
 		DB: s.DB, RBAC: s.RBAC, Path: "activity_stream",
 		ListName: "Activity Stream List", DetailName: "Activity Stream Detail",
-		Schema: activitySchema, Fields: activityFields(), Render: renderActivity,
+		Schema: activitySchema, Fields: activityFields(), Render: s.renderActivity,
 	}).Resource()
 	resource.Register(mux, s.api, prefix, activity)
 	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[organization, activityapi.Entry]{
@@ -206,13 +216,20 @@ func (s *Server) registerActivity(mux *http.ServeMux, prefix string, orgs *resou
 	return activity
 }
 
-func renderActivity(c *resource.Context, e activityapi.Entry) any {
+func (s *Server) renderActivity(c *resource.Context, e activityapi.Entry) any {
 	out := activityJSON{
 		ID: e.ID, Type: "activity_stream", URL: c.URL("activity_stream", e.ID),
 		Related:       activityRelated{Actor: e.URL(c, audit.TypeUser, e.ActorID)},
 		SummaryFields: activitySummary{Actor: e.ActorSummary()},
 		Timestamp:     e.Timestamp, Operation: e.Operation, Changes: e.MaskedChanges(hidden),
 		Object1: activityType(&e.ObjectType), Object2: activityType(e.RelatedType), ActionNode: e.Node,
+	}
+	if e.ObjectType == audit.TypeSetting {
+		d, _ := s.Settings.Registry().Lookup(e.ObjectName)
+		out.SummaryFields.Setting = []activitySetting{{Name: e.ObjectName, Category: d.Category}}
+		if d.Category != "" {
+			out.Related.Setting = c.Prefix + "settings/" + d.Category + "/"
+		}
 	}
 	out.add(e.ObjectType, e.ObjectID, e.ObjectName, e.URL(c, e.ObjectType, e.ObjectID))
 	if e.RelatedType != nil && e.RelatedName != nil {
@@ -248,7 +265,7 @@ func renderActivity(c *resource.Context, e activityapi.Entry) any {
 // add 把一個物件加進 related（url 不是空字串時）與 summary_fields。
 func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	if id == nil {
-		return // session
+		return // session、設定
 	}
 	rel, sum := &a.Related, &a.SummaryFields
 	object := activityObject{*id, name}
