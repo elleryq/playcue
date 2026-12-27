@@ -1,0 +1,107 @@
+package jobcontrol
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf16"
+)
+
+// masked 取代機密的值，同 AWX。
+const masked = "**********"
+
+var (
+	// 名稱含有這些字的環境變數視為機密，同 AWX 的 build_safe_env。
+	secretName = regexp.MustCompile(`(?i)API|TOKEN|KEY|SECRET|PASS`)
+	// 網址中的密碼。AWX 只檢查整個值是一個網址的情況，這裡也遮蔽出現在中間的。
+	urlPassword = regexp.MustCompile(`(://[^:/?#\s]*:)[^/?#\s]*@`)
+)
+
+// masker 遮蔽一個工作的機密。
+type masker struct{ r *strings.Replacer }
+
+func newMasker(secrets []string) masker {
+	var values []string
+	add := func(v string) {
+		if strings.TrimSpace(v) != "" {
+			values = append(append(values, v), jsonForms(v)...)
+		}
+	}
+	for _, v := range secrets {
+		add(v)
+		// 多行的機密（私鑰）可能只出現其中一行，或換行被改寫。
+		if strings.Contains(v, "\n") {
+			for line := range strings.Lines(v) {
+				if line = strings.TrimSpace(line); len(line) >= 16 {
+					add(line)
+				}
+			}
+		}
+	}
+	// 較長的先比對，避免其中一個是另一個的開頭時留下後半段。
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	pairs := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		pairs = append(pairs, v, masked)
+	}
+	return masker{strings.NewReplacer(pairs...)}
+}
+
+// jsonForms 是 v 在 JSON 字串中的寫法（例如 -e 的變數）：Go 的兩種，以及 Python 預設把非 ASCII 字元跳脫的。
+func jsonForms(v string) []string {
+	var plain strings.Builder
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return nil // 字串不會失敗
+	}
+	html, _ := json.Marshal(v)
+	unquote := func(s string) string { return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), `"`), `"`) }
+	raw := unquote(plain.String())
+	var ascii strings.Builder
+	for _, c := range raw {
+		if c < 0x7f {
+			ascii.WriteRune(c)
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{c}) {
+			fmt.Fprintf(&ascii, `\u%04x`, u)
+		}
+	}
+	return []string{raw, unquote(string(html)), ascii.String()}
+}
+
+func (m masker) text(s string) string {
+	return urlPassword.ReplaceAllString(m.r.Replace(s), "${1}"+masked+"@")
+}
+
+func (m masker) args(args []string) []string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = m.text(a)
+	}
+	return out
+}
+
+func (m masker) env(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		if v != "" && hiddenName(k) {
+			v = masked
+		}
+		out[k] = m.text(v)
+	}
+	return out
+}
+
+func hiddenName(name string) bool {
+	if name == "AWS_ACCESS_KEY_ID" {
+		return false
+	}
+	if strings.HasPrefix(name, "ANSIBLE_") && !strings.HasPrefix(name, "ANSIBLE_NET") && !strings.HasPrefix(name, "ANSIBLE_GALAXY_SERVER") {
+		return false // ansible 的設定，例如 ANSIBLE_HOST_KEY_CHECKING
+	}
+	return secretName.MatchString(name)
+}

@@ -1,6 +1,7 @@
 package receptor
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -190,7 +191,7 @@ func TestSubmitUnreachableCleansUp(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err = e.Submit(ctx, runner.Job{
+	_, err = e.Submit(ctx, executor.NewID(1), runner.Job{
 		Kwargs:         map[string]any{"ident": "1", "playbook": "site.yml"},
 		PrivateDataDir: fstest.MapFS{"project/site.yml": {Data: []byte("- hosts: all\n")}},
 	})
@@ -214,7 +215,7 @@ func TestSubmitInvalidJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Submit(t.Context(), runner.Job{}); err == nil {
+	if _, err := e.Submit(t.Context(), executor.NewID(1), runner.Job{}); err == nil {
 		t.Fatal("expected error")
 	}
 	entries, err := os.ReadDir(filepath.Join(cfg.DataDir, cfg.NodeID))
@@ -310,7 +311,7 @@ func TestNodeStoppedUnexpectedly(t *testing.T) {
 	}
 
 	start := time.Now()
-	if _, err := e.Submit(t.Context(), runner.Job{PrivateDataDir: fstest.MapFS{}}); !errors.Is(err, ErrNodeStopped) {
+	if _, err := e.Submit(t.Context(), executor.NewID(1), runner.Job{PrivateDataDir: fstest.MapFS{}}); !errors.Is(err, ErrNodeStopped) {
 		t.Errorf("Submit = %v, want ErrNodeStopped", err)
 	}
 	if _, err := io.ReadAll(r); !errors.Is(err, ErrNodeStopped) {
@@ -340,7 +341,7 @@ func TestSubmitDuringClose(t *testing.T) {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		_, err := e.Submit(t.Context(), runner.Job{
+		_, err := e.Submit(t.Context(), executor.NewID(1), runner.Job{
 			Kwargs:         map[string]any{"ident": "1", "playbook": "site.yml"},
 			PrivateDataDir: fstest.MapFS{"project/site.yml": {Data: []byte("- hosts: all\n")}},
 		})
@@ -365,5 +366,52 @@ func TestSubmitDuringClose(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("units left in data dir: %v", entries)
+	}
+}
+
+// 連不上執行節點時回傳錯誤（由呼叫端再試），不在本機留下 unit。
+func TestReleaseAbandonedUnreachable(t *testing.T) {
+	cfg := testConfig(t)
+	n := startNode(t, cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := n.ReleaseAbandoned(ctx, "exec", "job1abc"); err == nil {
+		t.Error("release succeeded without an execution node")
+	}
+	for _, id := range []string{"", "../x", "a b", "a.b"} {
+		if err := n.ReleaseAbandoned(t.Context(), "exec", id); err == nil || !strings.Contains(err.Error(), "invalid unit id") {
+			t.Errorf("release %q = %v", id, err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(cfg.DataDir, cfg.NodeID))
+	if err != nil || len(entries) != 0 {
+		t.Errorf("data dir = %v, %v", entries, err)
+	}
+}
+
+// 只有執行節點明確回報已釋放，或沒有這個 unit 時才算成功。
+func TestRequestRelease(t *testing.T) {
+	n := startNode(t, testConfig(t))
+	for reply, want := range map[string]string{
+		`{"released": "job1abc"}`:           "",
+		"ERROR: unknown work unit job1abc":  "",
+		"ERROR: could not verify signature": "could not verify signature",
+		`{"release pending": "job1abc"}`:    "unexpected reply",
+		"":                                  "unexpected reply",
+	} {
+		t.Run(reply, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = client.Close() }()
+			go func() {
+				defer func() { _ = server.Close() }()
+				_, _ = io.WriteString(server, "Receptor Control, node exec\n")
+				_, _ = bufio.NewReader(server).ReadString('\n')
+				_, _ = io.WriteString(server, reply+"\n")
+			}()
+			err := n.requestRelease(client, "exec", "job1abc")
+			if (want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), want)) {
+				t.Errorf("err = %v, want %q", err, want)
+			}
+		})
 	}
 }

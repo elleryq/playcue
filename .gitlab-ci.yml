@@ -93,11 +93,17 @@ test:
   script:
     - make test
 
-# 與實際的 ansible-runner worker 做相容測試（internal/runner 與 executortest，見 ADR 0006）。
+# 與實際的 ansible-runner worker 做相容測試（見 ADR 0006）；jobcontrol 的測試另外需要資料庫。
 # 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
 runner-compat:
   stage: test
+  services:
+    - *postgres
   variables:
+    POSTGRES_DB: playcue_test
+    POSTGRES_USER: playcue
+    POSTGRES_PASSWORD: playcue
+    PLAYCUE_TEST_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue_test?sslmode=disable
     ANSIBLE_RUNNER_VERSION: "2.4.3"
     ANSIBLE_CORE_VERSION: "2.18.17"
     PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
@@ -117,7 +123,7 @@ runner-compat:
     - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
     - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
     # 只列出有 TestCompat* 的套件：./internal/executor/... 會另外編譯 receptor（數分鐘），但沒有測試可以執行。
-    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/
+    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/ ./internal/jobcontrol/
 
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
 # collection 的版本固定在 requirements.yml；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。

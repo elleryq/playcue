@@ -37,12 +37,31 @@ services:
     image: playcue:compose
     command: ["serve", "--role", "all"]
     hostname: playcue
-    environment: *playcue-env
+    # 以產生憑證的使用者執行，才能讀取 0600 的私鑰；由 gen-certs.sh 寫到 .env。
+    user: "${PLAYCUE_UID:?run ./gen-certs.sh first}:${PLAYCUE_GID:?run ./gen-certs.sh first}"
+    environment:
+      <<: *playcue-env
+      # 加入 mesh 並執行 job（ADR 0047）。node ID 是 hostname，要與憑證中的相同。
+      PLAYCUE_RECEPTOR_PEERS: exec:27199
+      PLAYCUE_RECEPTOR_CA_CERT_FILE: /certs/ca.crt
+      PLAYCUE_RECEPTOR_CERT_FILE: /certs/playcue.crt
+      PLAYCUE_RECEPTOR_KEY_FILE: /certs/playcue.key
+      PLAYCUE_RECEPTOR_SIGNING_KEY_FILE: /certs/work_private.pem
+      PLAYCUE_EXECUTION_NODES: exec
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro,z
+      - ./certs/playcue.crt:/certs/playcue.crt:ro,z
+      - ./certs/playcue.key:/certs/playcue.key:ro,z
+      - ./certs/work_private.pem:/certs/work_private.pem:ro,z
     ports:
       - "127.0.0.1:8080:8080"
+    # 停止時要中止執行中的 job 並釋放執行節點上的工作。
+    stop_grace_period: 45s
     depends_on:
       migrate:
         condition: service_completed_successfully
+      exec:
+        condition: service_started
 
   # 執行節點：receptor 加上 podman，以 rootless podman 執行社群 EE。容器內
   # 再執行 podman 需要 privileged；正式環境的執行節點建議用 VM。
@@ -51,8 +70,12 @@ services:
     build:
       context: .
       dockerfile: Containerfile.exec
-    command: ["receptor", "--config", "/etc/receptor/receptor.yml"]
+    # 容器啟動後第一次執行 rootless podman 偶爾會失敗（failed to reexec），先執行一次，不讓第一個 job 遇到。
+    command: ["sh", "-c", "podman info >/dev/null 2>&1; exec receptor --config /etc/receptor/receptor.yml"]
     privileged: true
+    # podman 的執行狀態放在 /tmp；主機重新開機後，舊的狀態會讓 podman 拒絕執行。
+    tmpfs:
+      - /tmp:mode=1777,exec
     volumes:
       - ./receptor.yml:/etc/receptor/receptor.yml:ro,z
       # 只掛執行節點需要的檔案。CA 的私鑰、playcue 的私鑰與簽章用的私鑰

@@ -2,7 +2,9 @@ package executor
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/elleryq/playcue/internal/runner"
@@ -16,14 +18,19 @@ type Executor interface {
 	// Submit 送出工作，回傳時 job（kwargs 與 private data dir）已完整送到
 	// 執行端，但不等工作完成。送出失敗時回傳錯誤，並清除執行端的資源。
 	// ctx 只用於送出的過程；送出後的生命週期以 Work 的方法控制。
-	Submit(ctx context.Context, job runner.Job) (Work, error)
+	//
+	// id 是執行端的工作識別碼，由呼叫端以 NewID 產生並先寫入資料庫，行程在送出途中
+	// 失效時才知道要清除什麼（ADR 0048）。
+	Submit(ctx context.Context, id string, job runner.Job) (Work, error)
 }
+
+// NewID 產生 job 的工作識別碼，只含英文字母與數字（receptor 的限制），每次都不同。
+func NewID(jobID int64) string { return fmt.Sprintf("job%dx%s", jobID, rand.Text()) }
 
 // Work 是一個已送出的工作，對應 receptor 的 work unit 或一個 Kubernetes pod。
 // 實作必須可以被多個 goroutine 同時使用。
 type Work interface {
-	// ID 是執行端的工作識別碼（例如 receptor 的 unit ID、pod 名稱），
-	// 會記錄在 job 上，方便追查。
+	// ID 是 Submit 的 id。
 	ID() string
 
 	// Results 回傳 worker 的輸出串流（status、event、artifacts、eof），

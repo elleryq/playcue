@@ -68,10 +68,17 @@ type LockLostWorkerParams struct {
 	Before time.Time
 }
 
+type LockLostWorkerRow struct {
+	ID            int64
+	Name          string
+	Started       time.Time
+	LastHeartbeat time.Time
+}
+
 // 鎖住並重新確認仍然失聯；已恢復心跳、已刪除或正由其他交易處理時沒有資料列。
-func (q *Queries) LockLostWorker(ctx context.Context, arg LockLostWorkerParams) (Worker, error) {
+func (q *Queries) LockLostWorker(ctx context.Context, arg LockLostWorkerParams) (LockLostWorkerRow, error) {
 	row := q.db.QueryRow(ctx, lockLostWorker, arg.ID, arg.Before)
-	var i Worker
+	var i LockLostWorkerRow
 	err := row.Scan(
 		&i.ID,
 		&i.Name,

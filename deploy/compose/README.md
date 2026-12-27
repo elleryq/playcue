@@ -14,7 +14,7 @@ Playcue 的最小部署（[ADR 0004](../../docs/design/adr/0004-control-plane-ru
 ```
 
 - `migrate`：一次性的 service，在 `serve` 之前執行 `playcue migrate`（[ADR 0020](../../docs/design/adr/0020-serve-does-not-migrate.md)）。
-- `playcue`：以 `deploy/container/Containerfile` 建置。目前 `serve` 還不會送出 job，只提供 API（例如 `/api/v2/ping/`）。
+- `playcue`：以 `deploy/container/Containerfile` 建置。它加入 receptor mesh（node ID `playcue`），把 job 送到執行節點 `exec`（[ADR 0047](../../docs/design/adr/0047-unified-jobs-and-scheduling.md)）。建立 job 的 API 還沒有提供（#61、#62、#63）。
 - `exec`：社群映像檔 `quay.io/ansible/receptor:v1.6.11`（已有 ansible-runner）加上 podman，見 `Containerfile.exec`。
   - receptor 以 work-command 執行 `ansible-runner worker`。控制平面送出 `process_isolation` 參數後，ansible-runner 以 podman 在 EE 中執行 playbook。
   - 與 AWX 的執行節點相同，podman 以 rootless 方式由 receptor 使用者執行。
@@ -25,7 +25,7 @@ Playcue 的最小部署（[ADR 0004](../../docs/design/adr/0004-control-plane-ru
 
 ```sh
 cd deploy/compose
-./gen-certs.sh        # 產生 certs/：CA、exec 與 playcue 的憑證、工作簽章金鑰；.env：加密機密欄位的金鑰
+./gen-certs.sh        # 產生 certs/：CA、exec 與 playcue 的憑證、工作簽章金鑰；.env：加密機密欄位的金鑰與執行 playcue 的 UID
 docker compose up -d --build
 curl http://127.0.0.1:8080/api/v2/ping/
 
@@ -44,7 +44,7 @@ ping 以外的 API 都需要驗證，可以用 Basic（`curl -u admin ...`）。
 
 ## 執行 playbook
 
-v0.2 還沒有 job API，以 `internal/executor/receptor` 的整合測試把 playbook 送到執行節點。測試以 node ID `playcue` 加入 mesh，連到 `localhost:27199`，送到執行節點 `exec`：
+還沒有 job API，以 `internal/executor/receptor` 的整合測試把 playbook 送到執行節點。測試以 node ID `playcue-test` 加入 mesh（可以用 `PLAYCUE_TEST_RECEPTOR_NODE_ID` 改為其他有憑證的 node ID），連到 `localhost:27199`，送到執行節點 `exec`：
 
 ```sh
 # 在 repo 根目錄
@@ -60,6 +60,7 @@ go test -count=1 -run TestMesh -v ./internal/executor/receptor/
 | successful | playbook 在 EE 中執行（工作目錄是 `/runner/project`）；`successful`、rc 0；結果可以從頭重讀；release 後本機的 unit 目錄已刪除 |
 | failed playbook | `failed`、rc 不為 0 |
 | cancel | 執行中取消，unit 狀態為 Canceled |
+| abandoned | 只憑執行節點與 unit ID 停止並釋放執行中的 unit（ADR 0048） |
 
 EE 預設為 `quay.io/ansible/awx-ee:latest`，可以用 `PLAYCUE_TEST_EE_IMAGE` 指定其他映像檔。awx-ee 的版本 tag 停在 24.6.1，之後只持續發布 `latest`；需要固定版本時，指定 digest（`quay.io/ansible/awx-ee@sha256:...`）。
 
@@ -78,13 +79,23 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 | `ca.crt`、`ca.key` | CA | `ca.key` 0600 |
 | `exec.crt`、`exec.key` | 執行節點，node ID `exec`，DNS 名稱 `exec`、`localhost` | 0644，容器內的 receptor（UID 998）要讀取 |
 | `playcue.crt`、`playcue.key` | 控制平面，node ID `playcue` | `playcue.key` 0600 |
+| `playcue-test.crt`、`playcue-test.key` | 整合測試，node ID `playcue-test` | `playcue-test.key` 0600 |
 | `work_private.pem` | 控制平面簽署工作 | 0600 |
 | `work_public.pem` | 執行節點驗證簽章 | 0644 |
 
 - 執行節點只掛 `ca.crt`、`exec.crt`、`exec.key`、`work_public.pem`。執行節點執行使用者的 playbook，CA 私鑰與簽章私鑰不可放進去，否則拿到這些檔案的人可以簽發憑證、對工作簽章。
 - `exec.key` 是 0644，主機上的其他使用者也讀得到，這份範例只適合開發機。正式環境的執行節點應以自己的使用者持有私鑰，例如部署在 VM 上。
 
-同一個 node ID 在 mesh 上只能有一個節點。之後 `serve` 加入 mesh 時，要和整合測試使用不同的 node ID 與憑證。
+- `playcue` 以執行 `gen-certs.sh` 的使用者執行（`.env` 的 `PLAYCUE_UID`、`PLAYCUE_GID`），才能讀取 0600 的私鑰。
+- 同一個 node ID 在 mesh 上只能有一個節點，重複時 `serve` 會結束。每個 worker 副本要有自己的 `--node-name` 與含有這個 node ID 的憑證。
+
+從舊版升級時，`certs/` 沒有 `playcue-test` 的憑證，要執行整合測試時刪除 `certs/` 重新產生，再重新啟動所有 service。
+
+## 執行節點與並行上限
+
+- 執行節點列在 `PLAYCUE_EXECUTION_NODES`，以逗號分隔，可以加上該節點同時執行的工作數上限（`exec1=5,exec2`）。所有 worker 的設定要相同。
+- 所有節點合計的上限是執行期設定 `MAX_CONCURRENT_JOBS`，預設 10。
+- 停止 `playcue` 時，執行中的 job 會中止並標為失敗。`playcue` 異常結束時，它的 job 約 1 分鐘後標為失敗，留在執行節點上的工作再過約 1 分鐘內停止。
 
 ## 加密機密欄位的金鑰
 
