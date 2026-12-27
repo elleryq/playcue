@@ -150,16 +150,24 @@ func TestMaskEvent(t *testing.T) {
 	dec.UseNumber()
 	var v map[string]any
 	must(t, dec.Decode(&v))
-	res := m.event(v)["res"].(map[string]any)
+	hosts := map[string]int64{"web": 1}
+	res := m.event(v, hosts)["res"].(map[string]any)
 	if res["changed"] != true || res["msg"] != masked {
 		t.Errorf("res = %v", res)
 	}
-	got := m.event(v)
+	got := m.event(v, hosts)
 	delete(got, "res")
 	b, err := json.Marshal(got)
 	must(t, err)
 	if want := `{"host":"web","ignore_errors":true,"n":"` + masked + `","ok":{"web":1},"s":"` + masked + `"}`; string(b) != want {
 		t.Errorf("got %s, want %s", b, want)
+	}
+	// 不是 inventory 的 host，或型別不對時照常遮蔽。
+	got = m.event(map[string]any{
+		"host": "hunter2", "ok": map[string]any{"x-hunter2": json.Number("1"), "web": "hunter2"}, "dark": "hunter2", "ignore_errors": "hunter2",
+	}, hosts)
+	if b, err := json.Marshal(got); err != nil || strings.Contains(string(b), "hunter2") || !strings.Contains(string(b), `"x-`+masked+`":1`) {
+		t.Errorf("unexpected values = %s, %v", b, err)
 	}
 	if got := m.text("a hun\x00ter2 hun\xffter2"); strings.Contains(got, "hunter2") {
 		t.Errorf("text = %q", got)
@@ -171,13 +179,16 @@ func TestEmbeddedData(t *testing.T) {
 	for in, want := range map[string]string{
 		"a\x1b[K" + b + "\x1b[28D\x1b[Kb":                  "ab",
 		"a\x1b[K" + b + "\x1b[28D" + b + "\x1b[28D\x1b[Kb": "ab",
-		"a\x1b[K" + b:                      "a", // 寫到一半被強制結束
-		"a\x1b[K" + b[:9]:                  "a",
-		"a\x1b[K" + b + "\x1b":             "a",
-		"a\x1b[K" + b + "\x1b[28":          "a",
-		"a\x1b[K" + b + "\x1b[28D" + b[:5]: "a",
-		"progress\x1b[K done":              "progress\x1b[K done",
-		"progress\x1b[Kdone":               "progress\x1b[Kdone",
+		"a\x1b[K" + b:                                   "a", // 寫到一半被強制結束
+		"a\x1b[K" + b[:9]:                               "a",
+		"a\x1b[K" + b + "\x1b":                          "a",
+		"a\x1b[K" + b + "\x1b[28":                       "a",
+		"a\x1b[K" + b + "\x1b[28D" + b[:5]:              "a",
+		"a\x1b[K" + b[:9] + "\r\nkilled":                "a\r\nkilled",
+		"a\x1b[K" + b + "\x1b[0;31mred":                 "a\x1b[0;31mred",
+		"a\x1b[K" + b + "\x1b[28D" + b[:5] + "\nkilled": "a\nkilled",
+		"progress\x1b[K done":                           "progress\x1b[K done",
+		"progress\x1b[Kdone":                            "progress\x1b[Kdone",
 	} {
 		if got := embeddedData.ReplaceAllString(in, ""); got != want {
 			t.Errorf("%q = %q, want %q", in, got, want)

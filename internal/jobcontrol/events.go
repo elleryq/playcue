@@ -26,9 +26,9 @@ const (
 )
 
 // embeddedData 是 ansible-runner 的 callback 夾在輸出中的事件內容（base64），正常時 worker 已經移除。它沒有經過遮蔽，
-// 所以一定要移除，包含 ansible 寫到一半被強制結束、沒有結尾的（eyJ 是 {" 的 base64）。
+// 所以一定要移除，包含 ansible 寫到一半被強制結束、沒有結尾的（eyJ 是 {" 的 base64），不論後面有沒有其他輸出。
 var embeddedData = regexp.MustCompile(
-	`\x1b\[K(?:(?:[A-Za-z0-9+/=]+\x1b\[\d+D)+(?:\x1b\[K|[A-Za-z0-9+/=]*(?:\x1b(?:\[\d*)?)?$)|eyJ[A-Za-z0-9+/=]*(?:\x1b(?:\[\d*)?)?$)`)
+	`\x1b\[K(?:(?:[A-Za-z0-9+/=]+\x1b\[\d+D)+(?:\x1b\[K|[A-Za-z0-9+/=]*(?:\x1b(?:\[\d*)?$)?)|eyJ[A-Za-z0-9+/=]*(?:\x1b(?:\[\d*)?$)?)`)
 
 // eventWriter 把一個工作的事件分批寫入資料庫。資料庫暫時無法使用時一直重試，這段期間 add 會等待，結果留在執行器的
 // 檔案中，不會累積在記憶體。
@@ -220,7 +220,7 @@ func (w *eventWriter) convert(ev runner.Event) (job.Event, error) {
 	return job.NewEvent(job.EventInput{
 		Event: ev.Event, Counter: ev.Counter, UUID: ev.UUID, ParentUUID: ev.ParentUUID,
 		Stdout: w.mask.text(embeddedData.ReplaceAllString(job.Clean(ev.Stdout), "")), Verbosity: verbosity,
-		StartLine: ev.StartLine, EndLine: ev.EndLine, Created: created, Data: w.mask.event(object),
+		StartLine: ev.StartLine, EndLine: ev.EndLine, Created: created, Data: w.mask.event(object, w.hosts),
 	}, w.hosts)
 }
 

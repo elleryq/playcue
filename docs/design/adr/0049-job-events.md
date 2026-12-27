@@ -47,7 +47,7 @@ ansible-runner 逐行回傳事件，每個事件帶有一段輸出。一個工�
 - （工作, counter）不可重複，結果不明時以同一批重試。資料庫無法使用時一直重試；這段期間不再讀取結果，它留在執行器的檔案中，不佔用記憶體。
 - 資料庫不接受某個事件的內容時只丟棄那一個。資料庫可以使用、卻因為其他原因持續拒絕或來不及寫入時，5 分鐘後放棄，不讓工作停在 `running`；資料庫無法使用的時間不計入。有事件沒有保存時，在 `job_explanation` 說明。
 - 所有事件寫完才改變工作的狀態，所以 `event_processing_finished` 就是工作是否已經結束。
-- `Prepared.Secrets` 中的機密與網址中的密碼，在事件的內容、輸出與名稱中遮蔽。這是最後一道防線：轉換過的內容（例如 base64，或中間夾著 ANSI 顏色碼）無法辨識，playbook 仍要使用 `no_log`。用來判斷結果的欄位（host 的名稱、各 host 的次數、`changed`、`failed`）不遮蔽。
+- `Prepared.Secrets` 中的機密與網址中的密碼，在事件的內容、輸出與名稱中遮蔽。這是最後一道防線：轉換過的內容（例如 base64，或中間夾著 ANSI 顏色碼）無法辨識，playbook 仍要使用 `no_log`。用來判斷結果的欄位（inventory 中 host 的名稱、各 host 的次數、`changed`、`failed`）不遮蔽。
 - `playbook_on_stats` 的處理同 AWX：產生每個 host 的結果，並把 `failed` 與 `changed` 帶到上一層的事件。
 
 **刪除**

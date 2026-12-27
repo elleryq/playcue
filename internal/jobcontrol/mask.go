@@ -80,14 +80,37 @@ func (m masker) text(s string) string {
 	return urlPassword.ReplaceAllString(m.r.Replace(job.Clean(s)), "${1}"+masked+"@")
 }
 
-// event 遮蔽事件的內容，但保留判斷結果所需的部分：固定的 key、host 的名稱，以及各 host 的統計。機密剛好是 changed
-// 這類字時，結果才不會錯誤。
-func (m masker) event(data map[string]any) map[string]any {
+// event 遮蔽事件的內容，但保留判斷結果所需的部分，機密剛好是 changed 這類字時結果才不會錯誤：固定的 key、布林值、
+// 各 host 的次數，以及 inventory 中的 host（hosts）的名稱。型別或名稱不符合的照常遮蔽。
+func (m masker) event(data map[string]any, hosts map[string]int64) map[string]any {
+	host := func(name string) string {
+		if _, ok := hosts[name]; ok {
+			return name
+		}
+		return m.text(name)
+	}
 	out := make(map[string]any, len(data))
 	for k, v := range data {
 		switch k {
-		case "host", "changed", "dark", "failures", "ignored", "ok", "processed", "rescued", "skipped", "ignore_errors":
-			out[k] = v
+		case "host":
+			if name, ok := v.(string); ok {
+				out[k] = host(name)
+			} else {
+				out[k] = m.value(v)
+			}
+		case "ignore_errors":
+			out[k] = m.value(v) // 布林值不受影響
+		case "changed", "dark", "failures", "ignored", "ok", "processed", "rescued", "skipped":
+			counts, ok := v.(map[string]any)
+			if !ok {
+				out[k] = m.value(v)
+				continue
+			}
+			safe := make(map[string]any, len(counts))
+			for name, n := range counts {
+				safe[host(name)] = m.value(n) // 很短的數字不遮蔽
+			}
+			out[k] = safe
 		case "res":
 			res, ok := v.(map[string]any)
 			if !ok {
