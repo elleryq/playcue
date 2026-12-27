@@ -38,6 +38,8 @@ type SubList[P, T any] struct {
 	CanCreate func(ctx context.Context, parent P) (bool, error)
 	// Fields 是 OPTIONS 的 actions 所列的欄位，給與子資源的 serializer 不同時使用；nil 時使用 Child.Fields。
 	Fields []render.Field
+	// Limit 表示支援 ?limit=N：只回傳前 N 筆（最多 MaxPageSize），沒有分頁的欄位，也不計算總數，同 AWX 的事件列表。
+	Limit bool
 	// Association 不是 nil 時提供 associate/ 與 disassociate/（django-ansible-base 的格式）。
 	Association *Association[P, T]
 }
@@ -123,7 +125,12 @@ func (h *subHandlers[P, T]) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q.And(h.s.Filter(parent))
-	h.api.writePage(w, r, &Context{Request: r, Prefix: h.prefix}, h.s.Child, q)
+	c := &Context{Request: r, Prefix: h.prefix}
+	if v := r.URL.Query(); h.s.Limit && v.Has("limit") {
+		h.api.writeLimited(w, r, c, h.s.Child, q, query.Last(v, "limit"))
+		return
+	}
+	h.api.writePage(w, r, c, h.s.Child, q)
 }
 
 func (h *subHandlers[P, T]) post(w http.ResponseWriter, r *http.Request) {

@@ -104,3 +104,30 @@ UPDATE work_units SET worker_id = NULL WHERE id = @id;
 SELECT id, job_id, execution_node FROM work_units u
 WHERE NOT EXISTS (SELECT FROM workers w WHERE w.id = u.worker_id)
 ORDER BY execution_node, created;
+
+-- name: HoldRunningJob :one
+-- 寫入事件的交易以它確認工作仍由這個 worker 控制，並讓狀態在交易結束之前不會改變。
+SELECT id FROM unified_jobs WHERE id = @id AND status = 'running' AND worker_id = @worker_id::bigint FOR SHARE;
+
+-- name: SetHostStatusCounts :exec
+UPDATE unified_jobs SET host_status_counts = @host_status_counts WHERE id = @id;
+
+-- name: CreateJobHostSummary :exec
+-- host 可能在執行期間被刪除。
+INSERT INTO job_host_summaries (job_id, host_id, host_name, changed, dark, failures, ignored, ok, processed, rescued, skipped)
+VALUES (@job_id, (SELECT h.id FROM hosts h WHERE h.id = sqlc.narg('host_id')::bigint FOR KEY SHARE), @host_name,
+    @changed, @dark, @failures, @ignored, @ok, @processed, @rescued, @skipped)
+ON CONFLICT (job_id, host_name) DO NOTHING;
+
+-- name: ListUnifiedJobsByID :many
+SELECT * FROM unified_jobs WHERE id = ANY(@ids::bigint[]);
+
+-- name: ListHostNames :many
+SELECT id, name, description FROM hosts WHERE id = ANY(@ids::bigint[]);
+
+-- name: DeleteOldJobs :execrows
+-- 只刪除已經結束的工作；事件由刪除分割清除。
+DELETE FROM unified_jobs WHERE id IN (
+    SELECT j.id FROM unified_jobs j
+    WHERE j.created < now() - make_interval(days => @days::int) AND j.status IN ('successful', 'failed', 'error', 'canceled')
+    ORDER BY j.created LIMIT @batch FOR UPDATE SKIP LOCKED);

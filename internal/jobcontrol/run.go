@@ -22,6 +22,7 @@ const (
 	explainSignal      = "The running ansible process received a shutdown signal."
 	explainUnended     = "The job was canceled, but the execution node did not confirm that it stopped."
 	explainUnreachable = "The connection to the execution node was lost and did not recover in time."
+	explainIncomplete  = "Some of the output and events of this job could not be saved. See the worker log for details."
 	explainNoResult    = "The execution node did not return a complete result."
 )
 
@@ -32,6 +33,9 @@ type run struct {
 	unitID string
 	logger *slog.Logger
 	mask   masker
+	hosts  map[string]int64 // Prepared.Hosts
+	// incomplete 表示有事件沒有寫入，process 結束之後才能讀取。
+	incomplete bool
 	// submitted 表示曾經嘗試送出，執行端可能有工作。
 	submitted bool
 }
@@ -68,7 +72,11 @@ func (r *run) do(ctx context.Context, done func()) {
 func (r *run) execute(ctx context.Context, j job.Job) (work executor.Work, _ job.Outcome) {
 	work, err := r.submit(ctx, j)
 	if err == nil {
-		return work, r.follow(ctx, j.ExecutionNode, work)
+		o := r.follow(ctx, j, work)
+		if r.incomplete && o.Explanation == "" {
+			o.Explanation = explainIncomplete
+		}
+		return work, o
 	}
 	if ctx.Err() != nil {
 		return nil, interrupted(ctx, job.Outcome{})
@@ -90,7 +98,7 @@ func (r *run) submit(ctx context.Context, j job.Job) (work executor.Work, err er
 	if err != nil {
 		return nil, fmt.Errorf("prepare: %w", err)
 	}
-	r.mask = newMasker(p.Secrets)
+	r.mask, r.hosts = newMasker(p.Secrets), p.Hosts
 	if p.Close != nil {
 		defer func() {
 			if err := p.Close(); err != nil {
@@ -111,7 +119,7 @@ func (r *run) submit(ctx context.Context, j job.Job) (work executor.Work, err er
 
 // follow 讀取結果直到工作結束。ctx 取消時要求停止，並在時限內繼續讀取，讓已經產生的結果保留下來。執行節點消失時
 // receptor 會無限重試，所以另外檢查能不能連線。
-func (r *run) follow(ctx context.Context, node string, work executor.Work) job.Outcome {
+func (r *run) follow(ctx context.Context, j job.Job, work executor.Work) job.Outcome {
 	readCtx, stopReading := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopReading()
 	type result struct {
@@ -120,11 +128,11 @@ func (r *run) follow(ctx context.Context, node string, work executor.Work) job.O
 	}
 	results := make(chan result, 1)
 	go func() {
-		res, err := r.process(readCtx, work)
+		res, err := r.process(readCtx, j, work)
 		results <- result{res, err}
 	}()
 
-	lost, stopWatch := r.watchNode(node)
+	lost, stopWatch := r.watchNode(j.ExecutionNode)
 	defer stopWatch()
 	unreachable := false
 	var res result
@@ -195,13 +203,19 @@ func (r *run) watchNode(node string) (lost <-chan struct{}, stop func()) {
 	return ch, func() { close(done) }
 }
 
-func (r *run) process(ctx context.Context, work executor.Work) (runner.Result, error) {
+// process 讀取結果，回傳之前寫完所有的事件，工作結束時才看得到完整的輸出。
+func (r *run) process(ctx context.Context, j job.Job, work executor.Work) (runner.Result, error) {
 	stream, err := work.Results(ctx)
 	if err != nil {
 		return runner.Result{}, err
 	}
 	defer func() { _ = stream.Close() }()
-	return runner.Process(stream, runner.Handler{Status: func(st runner.Status) error {
+	events := r.newEventWriter(ctx, j)
+	defer func() {
+		events.close()
+		r.incomplete = events.incomplete
+	}()
+	return runner.Process(stream, runner.Handler{Event: func(e runner.Event) error { return events.add(ctx, e) }, Status: func(st runner.Status) error {
 		if st.Status != "starting" {
 			return nil
 		}

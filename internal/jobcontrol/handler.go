@@ -19,8 +19,10 @@ type Handler interface {
 // Prepared 是準備好的內容。
 type Prepared struct {
 	Job runner.Job
-	// Secrets 是注入的機密，在寫入資料庫的指令、環境變數與錯誤訊息中遮蔽。
+	// Secrets 是注入的機密，在寫入資料庫的指令、環境變數、事件、輸出與錯誤訊息中遮蔽。
 	Secrets []string
+	// Hosts 是 inventory 中 host 的名稱與 id，用來把事件與結果關聯到 host；沒有 inventory 時是 nil。
+	Hosts map[string]int64
 	// Close 在送出之後（或沒有送出時）呼叫一次，釋放 Job.PrivateDataDir 使用的資源；可以是 nil。
 	Close func() error
 }

@@ -3,6 +3,7 @@ package jobcontrol
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -44,6 +45,18 @@ func TestCompatJobs(t *testing.T) {
 		j := e.waitFor(id, limit, done)
 		if j.Status != want || j.Cwd == "" || !strings.Contains(j.Args, name+".yml") || strings.Contains(string(j.Env), "hunter2") || j.Elapsed <= 0 {
 			t.Errorf("%s: job = %+v", name, j)
+		}
+		events := e.events(id)
+		if len(events) == 0 || events[0].Event != "playbook_on_start" || !slices.ContainsFunc(events, func(ev job.Event) bool { return ev.Event == "playbook_on_stats" }) {
+			t.Errorf("%s: events = %+v", name, events)
+		}
+		var out strings.Builder
+		must(t, job.ReadStdout(t.Context(), e.pool, j, func(s string) error { out.WriteString(s); return nil }))
+		if !strings.Contains(out.String(), "PLAY RECAP") {
+			t.Errorf("%s: output = %q", name, out.String())
+		}
+		if stat := map[string]string{"hello": `{"ok": 1}`, "fail": `{"failures": 1}`}[name]; string(j.HostStatusCounts) != stat {
+			t.Errorf("%s: host status counts = %s, want %s", name, j.HostStatusCounts, stat)
 		}
 	}
 	id := e.assignNamed(job.TypeJob, "slow")

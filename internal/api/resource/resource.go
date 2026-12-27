@@ -23,6 +23,8 @@ type Resource[T any] struct {
 	Description string
 	// Path 是 URL 中的名稱，例如 "organizations"。
 	Path string
+	// DetailOnly 表示只有詳細頁，沒有 <Path>/ 的列表；ListName 不使用。
+	DetailOnly bool
 	// Schema 是可以篩選與排序的欄位；Schema.Type 是物件的 type。
 	Schema *query.Schema
 	// Fields 是 OPTIONS 的 actions 所列的欄位，依 serializer 的欄位順序；nil 表示不輸出 actions。
@@ -92,7 +94,9 @@ func Register[T any](mux *http.ServeMux, a *API, prefix string, res *Resource[T]
 	if a.SimpleMetadata {
 		listEndpoint.Types, listEndpoint.SearchFields, listEndpoint.MaxPageSize = nil, nil, 0
 	}
-	endpoint.Register(mux, prefix+res.Path+"/{$}", listEndpoint)
+	if !res.DetailOnly {
+		endpoint.Register(mux, prefix+res.Path+"/{$}", listEndpoint)
+	}
 
 	detail := map[string]http.HandlerFunc{http.MethodGet: h.retrieve}
 	if res.Update != nil {

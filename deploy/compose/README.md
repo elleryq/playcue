@@ -95,6 +95,7 @@ docker compose exec exec receptorctl --socket /tmp/receptor.sock work list
 
 - 執行節點列在 `PLAYCUE_EXECUTION_NODES`，以逗號分隔，可以加上該節點同時執行的工作數上限（`exec1=5,exec2`）。所有 worker 的設定要相同。
 - 所有節點合計的上限是執行期設定 `MAX_CONCURRENT_JOBS`，預設 10。
+- 結束的工作與它的事件、輸出保留 120 天，由執行期設定 `JOB_RETENTION_DAYS` 調整，0 表示永久保留。
 - 停止 `playcue` 時，執行中的 job 會中止並標為失敗。`playcue` 異常結束時，它的 job 約 1 分鐘後標為失敗，留在執行節點上的工作再過約 1 分鐘內停止。
 
 ## 加密機密欄位的金鑰

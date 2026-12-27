@@ -77,6 +77,33 @@ func (m masker) text(s string) string {
 	return urlPassword.ReplaceAllString(m.r.Replace(s), "${1}"+masked+"@")
 }
 
+// value 遮蔽 JSON 的值 v（以 json.Number 解析），物件的 key 也包含在內。結構不會改變。
+func (m masker) value(v any) any {
+	switch v := v.(type) {
+	case string:
+		return m.text(v)
+	case json.Number:
+		// 機密可能被解析成數字。很短的不遮蔽，以免破壞結果中的計數。
+		if len(v) >= 4 && m.text(v.String()) == masked {
+			return masked
+		}
+		return v
+	case []any:
+		out := make([]any, len(v))
+		for i, x := range v {
+			out[i] = m.value(x)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, x := range v {
+			out[m.text(k)] = m.value(x)
+		}
+		return out
+	}
+	return v
+}
+
 func (m masker) args(args []string) []string {
 	out := make([]string, len(args))
 	for i, a := range args {

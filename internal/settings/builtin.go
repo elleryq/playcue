@@ -64,6 +64,19 @@ func NewDefaultRegistry() *Registry {
 			Help: "Maximum number of jobs, project updates and ad hoc commands that run at the same time on all execution nodes. " +
 				"Others wait in the pending state.",
 		},
+		// 工作與事件的保留（ADR 0049）。
+		Definition{
+			Key:        JobRetentionDays,
+			Category:   CategoryJobs,
+			Type:       Int,
+			Default:    int64(120),
+			Min:        new(int64(0)),
+			Max:        new(int64(36_500)),
+			NoFallback: true, // 同 ActivityRetentionDays
+			Label:      "Job Retention Days",
+			Help: "Number of days to keep finished jobs, project updates and ad hoc commands, including their events and output. " +
+				"Older ones are deleted. 0 keeps them forever.",
+		},
 		// project 快照（ADR 0046）。
 		Definition{
 			Key:      ProjectSnapshotRetention,
@@ -180,6 +193,9 @@ const ActivityRetentionDays = "ACTIVITY_STREAM_RETENTION_DAYS"
 
 // MaxConcurrentJobs 是所有執行節點合計同時執行的工作數上限。
 const MaxConcurrentJobs = "MAX_CONCURRENT_JOBS"
+
+// JobRetentionDays 是工作與它的事件、輸出的保留天數；0 表示永久保留。
+const JobRetentionDays = "JOB_RETENTION_DAYS"
 
 // ProjectSnapshotRetention 是每個 project 保留的快照數量。
 const ProjectSnapshotRetention = "PROJECT_SNAPSHOT_RETENTION"

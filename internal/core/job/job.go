@@ -87,7 +87,13 @@ type Job struct {
 	Env             json.RawMessage
 	Explanation     string
 	ResultTraceback string
+	// HostStatusCounts 是各種結果的 host 數量（JSON 物件），playbook 執行到最後才有。
+	HostStatusCounts json.RawMessage
 }
+
+// EventsSaved 回報事件與輸出是否都已經寫入（AWX 的 event_processing_finished）：worker 寫完事件才結束工作，結束之後
+// 不能再寫入。
+func (j Job) EventsSaved() bool { return j.Status.Done() }
 
 // Params 是建立工作的內容。
 type Params struct {
@@ -129,6 +135,16 @@ var ErrState = errors.New("job is not in the expected state")
 func Get(ctx context.Context, conn store.Conn, id int64) (Job, error) {
 	row, err := db.New(conn).GetUnifiedJob(ctx, id)
 	return convert(row), notFound(err)
+}
+
+// ByID 回傳 ids 中存在的工作。
+func ByID(ctx context.Context, conn store.Conn, ids []int64) (map[int64]Job, error) {
+	rows, err := db.New(conn).ListUnifiedJobsByID(ctx, ids)
+	jobs := make(map[int64]Job, len(rows))
+	for _, row := range rows {
+		jobs[row.ID] = convert(row)
+	}
+	return jobs, err
 }
 
 // Cancel 要求取消工作。還沒開始執行時立即變成 canceled；執行中時記下要求並通知控制它的 worker，實際結束後才改變
@@ -309,5 +325,6 @@ func convert(r db.UnifiedJob) Job {
 		Started: r.Started, Finished: r.Finished, Elapsed: r.Elapsed, CancelFlag: r.CancelFlag, CanceledOn: r.CanceledOn,
 		ExecutionNode: r.ExecutionNode, ControllerNode: r.ControllerNode, WorkerID: r.WorkerID, WorkUnitID: r.WorkUnitID,
 		Args: r.JobArgs, Cwd: r.JobCwd, Env: r.JobEnv, Explanation: r.JobExplanation, ResultTraceback: r.ResultTraceback,
+		HostStatusCounts: r.HostStatusCounts,
 	}
 }
