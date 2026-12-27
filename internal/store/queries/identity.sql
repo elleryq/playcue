@@ -65,6 +65,17 @@ RETURNING id, name, description, max_hosts, default_environment_id, created, mod
 SELECT id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id
 FROM organizations WHERE id = @id FOR UPDATE;
 
+-- name: LockOrganizationsForDelete :many
+-- 刪除組織之前，依 id 的順序一次鎖住它與受影響的組織：以它的 execution environment 為預設的，以及有
+-- execution environment 使用它的 credential 的。刪除時會清除這些欄位；之後才鎖住會與修改那些組織的請求，
+-- 或同時刪除它們的請求互相等待。
+SELECT o.id FROM organizations o
+WHERE o.id = @id
+    OR o.default_environment_id IN (SELECT e.id FROM execution_environments e WHERE e.organization_id = @id)
+    OR o.id IN (SELECT e.organization_id FROM execution_environments e JOIN credentials c ON c.id = e.credential_id
+                WHERE c.organization_id = @id)
+ORDER BY o.id FOR UPDATE;
+
 -- name: KeyShareOrganization :one
 -- 在交易中擋住組織被刪除，給把團隊移到組織前使用，見 identity.LockTeam。
 SELECT id FROM organizations WHERE id = @id FOR KEY SHARE;

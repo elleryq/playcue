@@ -338,6 +338,38 @@ func (q *Queries) LockOrganizationTeams(ctx context.Context, organizationID int6
 	return items, nil
 }
 
+const lockOrganizationsForDelete = `-- name: LockOrganizationsForDelete :many
+SELECT o.id FROM organizations o
+WHERE o.id = $1
+    OR o.default_environment_id IN (SELECT e.id FROM execution_environments e WHERE e.organization_id = $1)
+    OR o.id IN (SELECT e.organization_id FROM execution_environments e JOIN credentials c ON c.id = e.credential_id
+                WHERE c.organization_id = $1)
+ORDER BY o.id FOR UPDATE
+`
+
+// 刪除組織之前，依 id 的順序一次鎖住它與受影響的組織：以它的 execution environment 為預設的，以及有
+// execution environment 使用它的 credential 的。刪除時會清除這些欄位；之後才鎖住會與修改那些組織的請求，
+// 或同時刪除它們的請求互相等待。
+func (q *Queries) LockOrganizationsForDelete(ctx context.Context, id int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockOrganizationsForDelete, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockTeam = `-- name: LockTeam :one
 SELECT id, name, description, organization_id, created, modified, created_by_id, modified_by_id
 FROM teams WHERE id = $1 FOR UPDATE

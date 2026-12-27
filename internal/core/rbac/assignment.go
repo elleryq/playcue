@@ -213,6 +213,38 @@ func (s *Service) unassign(ctx context.Context, actor *int64, assigneeType strin
 	return removed, err
 }
 
+// RemoveObjectAssignments 在交易 tx 中刪除物件 obj 上所有的角色指派並記錄，給物件不能再有指派時使用（execution
+// environment 改為全域，ADR 0050）。obj 要先以 FOR UPDATE 鎖住，擋住同時建立的指派（LockObject）；紀錄屬於 obj 這時
+// 所屬的組織，所以要在修改組織之前呼叫。
+func RemoveObjectAssignments(ctx context.Context, tx pgx.Tx, actor *int64, obj Object) error {
+	for _, k := range []struct{ typ, table, column string }{
+		{audit.TypeUser, "role_user_assignments", "user_id"}, {audit.TypeTeam, "role_team_assignments", "team_id"},
+	} {
+		// 資料表與欄位的名稱是上面的常數。
+		rows, err := tx.Query(ctx, "DELETE FROM "+k.table+" WHERE content_type = $1 AND object_id = $2 RETURNING role_definition_id, "+k.column,
+			obj.Type, obj.ID)
+		if err != nil {
+			return err
+		}
+		type removed struct{ RoleID, AssigneeID int64 }
+		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[removed])
+		if err != nil {
+			return err
+		}
+		for _, a := range items {
+			rd, err := get[RoleDefinition](ctx, tx, RoleDefinitionSchema, roleDefinitionColumns, a.RoleID)
+			if err != nil {
+				return err
+			}
+			rec := assignmentRecorder{tx: tx, actor: actor, op: audit.Disassociate, assigneeType: k.typ, rd: &rd, obj: &obj}
+			if err := rec.record(ctx, a.AssigneeID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // objectType 回傳指派的 content_type：有物件時是角色的資源類型，全域時為 nil。
 func objectType(rd *RoleDefinition, objectID *int64) *string {
 	if objectID == nil {

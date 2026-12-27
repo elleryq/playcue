@@ -148,9 +148,13 @@ func OnDeleteOrganization(fn func(ctx context.Context, tx pgx.Tx, actor *int64, 
 // DeleteOrganization 刪除組織，組織下的團隊與其他物件一併刪除，各有一筆稽核紀錄。不存在時回傳
 // core.ErrNotFound。
 //
-// 先鎖組織、再依 id 的順序鎖它的團隊：鎖住組織後不會有團隊建立在或移到這個組織。
+// 先鎖組織、再依 id 的順序鎖它的團隊：鎖住組織後不會有團隊建立在或移到這個組織。刪除會清除其他組織的欄位
+// （見 LockOrganizationsForDelete），所以一開始就一起鎖住那些組織。
 func (s *Service) DeleteOrganization(ctx context.Context, actor *int64, id int64) error {
 	return s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		if _, err := s.q.LockOrganizationsForDelete(ctx, id); err != nil {
+			return err
+		}
 		o, err := s.LockOrganization(ctx, id)
 		if err != nil {
 			return err

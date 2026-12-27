@@ -262,7 +262,8 @@ func (s *Service) VisibleTeams(ctx context.Context, u identity.User) (query.Cond
 
 // VisibleAssignments 回傳使用者看得到的角色指派的條件，加在 UserAssignmentSchema 或 TeamAssignmentSchema
 // 的查詢上（DAB 的 visible_items）：看得到指派所在的物件，就看得到指派；有全域指派的使用者另外看得到
-// 所有的全域指派。看得到全部時回傳 nil。
+// 所有的全域指派。看得到全部時回傳 nil。所有人都看得到的物件（全域的 execution environment）不能有指派，
+// 不算在內。
 func (s *Service) VisibleAssignments(ctx context.Context, u identity.User) (query.Cond, error) {
 	if u.IsSuperuser {
 		return nil, nil
@@ -283,7 +284,7 @@ func (s *Service) VisibleAssignments(ctx context.Context, u identity.User) (quer
 		conds = append(conds, query.SQL(func(arg argFunc, t string) string {
 			c := t + ".content_type = " + quote(name)
 			if !all {
-				c += " AND " + t + ".object_id IN (" + viewableSQL(arg, u.ID, types[name], true) + ")"
+				c += " AND " + t + ".object_id IN (" + viewableSQL(arg, u.ID, types[name], false) + ")"
 			}
 			return c
 		}))

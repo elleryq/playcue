@@ -17,6 +17,7 @@ import (
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
@@ -196,7 +197,7 @@ func lock(ctx context.Context, tx pgx.Tx, id int64) (ExecutionEnvironment, error
 }
 
 // Update 對 cur 套用 ch。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。組織只能清除，不能換成其他組織
-// （同 AWX）。
+// （同 AWX）；清除時刪除它的角色指派，全域的不能有指派。
 func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur ExecutionEnvironment, ch Changes) (ExecutionEnvironment, error) {
 	next := ch.Apply(cur)
 	if err := CheckOrganization(cur, ch); err != nil {
@@ -204,6 +205,11 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Execu
 	}
 	if err := validate(next); err != nil {
 		return ExecutionEnvironment{}, err
+	}
+	if cur.OrganizationID != nil && next.OrganizationID == nil {
+		if err := rbac.RemoveObjectAssignments(ctx, tx, actor, rbac.Object{Type: rbac.TypeExecutionEnvironment, ID: cur.ID}); err != nil {
+			return ExecutionEnvironment{}, err
+		}
 	}
 	row, err := db.New(tx).UpdateExecutionEnvironment(ctx, db.UpdateExecutionEnvironmentParams{
 		ID: cur.ID, Name: next.Name, Description: next.Description, OrganizationID: next.OrganizationID, Image: next.Image,

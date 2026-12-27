@@ -38,8 +38,8 @@ AWX 的做法：
 - 端點是 `execution_environments/` 與 `organizations/<id>/execution_environments/`（唯讀），欄位同 AWX。名稱在所有組織中不可重複，`managed` 一律為 false。
 - 採用沿用組織的檢視權限。看得到組織的人看得到它的 execution environment，全域的所有已驗證的使用者都看得到。
 - 新增 `add_`、`change_`、`delete_execution_environment`，API 上的名稱同 AWX（`awx.change_executionenvironment`）。內建角色是 ExecutionEnvironment Admin 與 Organization ExecutionEnvironment Admin，名稱同 AWX；Organization Admin 包含全部的 permission。
-- 全域的只有 superuser 能建立、修改、刪除，也不能指派角色。屬於組織的可以由 superuser 改為全域，其他組織的變更都不允許（同 AWX）；改為全域之後，留下的角色指派沒有作用。
-- 角色的對象必須看得到組織：使用者是 superuser 或對組織有 `view_organization`；團隊屬於這個組織，或在組織上有含 `view_organization` 的角色。
+- 全域的只有 superuser 能建立、修改、刪除，也不能指派角色。屬於組織的可以由 superuser 改為全域，其他組織的變更都不允許（同 AWX）；改為全域時一併刪除它的角色指派，各有一筆稽核紀錄：留下的話，組織管理者會不能再管理有這些指派的成員，也不能自己撤銷。
+- 角色的對象必須看得到組織：使用者是 superuser 或對組織有 `view_organization`；團隊屬於這個組織，或在組織上有含 `view_organization` 的角色。團隊的成員不一定看得到組織，看不到的人經由團隊得到的角色沒有作用，要另外加入組織。
 - 指定 credential 時需要 `use_credential`，類型必須是 Container Registry。AWX 沒有檢查權限，知道 id 的人就能借用別人的 credential。
 - PUT 沒有送出 `organization`、`credential`，或組織的 `default_environment` 時保留原本的值，理由同 ADR 0044：設為 null 會變成全域的。
 
@@ -48,7 +48,7 @@ AWX 的做法：
 1. 工作本身、job template、project 指定的（#61、#62 加入）。
 2. 工作所屬的組織、inventory 的組織的 `default_environment`。能修改組織而且看得到那個 execution environment 就能設定，可以是其他組織的（同 AWX）。
 3. 設定 `DEFAULT_EXECUTION_ENVIRONMENT`。
-4. 最早建立的全域 execution environment。
+4. 最早建立的（id 最小的）全域 execution environment。把組織的改為全域時，如果它比目前的預設更早建立，就會變成新的預設；要避免時設定 `DEFAULT_EXECUTION_ENVIRONMENT`。
 
 migration 建立全域的「AWX EE (latest)」（`quay.io/ansible/awx-ee:latest`），安裝之後不必設定就能執行工作；它可以修改或刪除。設定指向不存在的 execution environment，或一個都沒有時，工作失敗並說明原因，不改用其他映像檔。
 

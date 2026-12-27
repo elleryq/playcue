@@ -1,10 +1,13 @@
 package controller_test
 
 import (
+	"context"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -176,8 +179,29 @@ func TestExecutionEnvironmentPermissions(t *testing.T) {
 	e.status(e.Super, post, v2+"role_team_assignments/", team(teamB.ID), bad, "Team must have view permission")
 	e.status(e.Super, post, v2+"role_team_assignments/", team(teamA.ID), http.StatusCreated, "")
 	e.status(e.MemberA, patch, pathA, obj{"image": "z"}, http.StatusOK, "")
-	// 改為全域之後，留下的角色指派沒有作用。
+	// 改為全域時刪除角色指派：其他人看不到指派的對象，組織管理者仍然能管理成員。
+	assignments := func(u identity.User, kind string) any {
+		return e.get(u, "role_"+kind+"_assignments/?object_id="+a+"&content_type__model=executionenvironment")["count"]
+	}
+	if n, m := assignments(e.AdminA, "user"), assignments(e.AdminA, "team"); n != 1.0 || m != 1.0 {
+		t.Fatalf("assignments before = %v, %v, want 1, 1", n, m)
+	}
 	e.status(e.Super, patch, pathA, obj{"organization": nil}, http.StatusOK, "")
+	for _, u := range []identity.User{e.Super, e.AdminA, e.Outsider} {
+		if n, m := assignments(u, "user"), assignments(u, "team"); n != 0.0 || m != 0.0 {
+			t.Errorf("%s: assignments = %v, %v, want none", u.Username, n, m)
+		}
+	}
+	if s := e.Do(&e.Outsider, http.MethodGet, v2+"role_user_access/awx.executionenvironment/"+a+"/", nil).Body.String(); strings.Contains(s, e.MemberA.Username) {
+		t.Errorf("role_user_access shows the former assignee: %s", s)
+	}
+	e.status(e.AdminA, patch, v2+"users/"+id(e.MemberA.ID)+"/", obj{"first_name": "x"}, http.StatusOK, "")
+	for _, typ := range []string{"user", "team"} {
+		q := "activity_stream/?operation=disassociate&object1=" + typ
+		if n := e.get(e.Super, q)["count"]; n != 1.0 {
+			t.Errorf("%s disassociate entries = %v, want 1", typ, n)
+		}
+	}
 	e.status(e.MemberA, patch, pathA, obj{"image": "evil"}, forbidden, "")
 	e.status(e.MemberA, del, pathA, nil, forbidden, "")
 	e.status(e.Super, del, pathA, nil, http.StatusNoContent, "")
@@ -250,4 +274,64 @@ func TestExecutionEnvironmentActivity(t *testing.T) {
 			t.Errorf("gateway related %v = %d", u, rec.Code)
 		}
 	}
+}
+
+// 刪除組織會清除其他組織的預設與 credential。與修改那些組織，或同時刪除它們的請求不會 deadlock。
+func TestDeleteOrganizationConcurrently(t *testing.T) {
+	e := newInvEnv(t)
+	path := func(o identity.Organization) string { return v2 + "organizations/" + id(o.ID) + "/" }
+	await := func(name string, done <-chan *httptest.ResponseRecorder, code int) {
+		t.Helper()
+		if rec := e.Await(done); rec.Code != code {
+			t.Errorf("%s = %d %s, want %d", name, rec.Code, rec.Body, code)
+		}
+	}
+	setDefault := func(o identity.Organization, ee string) {
+		t.Helper()
+		e.status(e.Super, http.MethodPatch, path(o), obj{"default_environment": num(ee)}, http.StatusOK, "")
+	}
+	// 持有 lock 的交易讓 a、b 都開始等待，再放開。
+	race := func(lock string, arg any, a, b func() <-chan *httptest.ResponseRecorder) (first, second <-chan *httptest.ResponseRecorder) {
+		t.Helper()
+		tx, err := e.Pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+		if _, err := tx.Exec(t.Context(), lock, arg); err != nil {
+			t.Fatal(err)
+		}
+		first = a()
+		e.WaitForLockWaiters(1)
+		second = b()
+		e.WaitForLockWaiters(2)
+		if err := tx.Commit(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return first, second
+	}
+
+	// 刪除 C 時，修改以 C 的 execution environment 為預設的組織 A：等刪除完成後，它已經不存在。
+	c := e.Org("C")
+	ee, _ := e.ee(e.Super, obj{"name": "c", "organization": c.ID})
+	setDefault(e.OrgA, ee)
+	remove, update := race("SELECT 1 FROM execution_environments WHERE id = $1 FOR UPDATE", num(ee),
+		func() <-chan *httptest.ResponseRecorder { return e.Async(&e.Super, http.MethodDelete, path(c), nil) },
+		func() <-chan *httptest.ResponseRecorder {
+			return e.Async(&e.Super, http.MethodPatch, path(e.OrgA), obj{"default_environment": num(ee), "description": "x"})
+		})
+	await("delete", remove, http.StatusNoContent)
+	await("update", update, http.StatusBadRequest)
+
+	// 兩個組織互相使用對方的 execution environment 與 credential，同時刪除。
+	x, y := e.Org("X"), e.Org("Y")
+	ex, _ := e.ee(e.Super, obj{"name": "x", "organization": x.ID, "credential": e.registry("ry", y.ID)})
+	ey, _ := e.ee(e.Super, obj{"name": "y", "organization": y.ID, "credential": e.registry("rx", x.ID)})
+	setDefault(x, ey)
+	setDefault(y, ex)
+	first, second := race("SELECT 1 FROM execution_environments WHERE id = ANY ($1::bigint[]) FOR UPDATE", []int64{num(ex), num(ey)},
+		func() <-chan *httptest.ResponseRecorder { return e.Async(&e.Super, http.MethodDelete, path(x), nil) },
+		func() <-chan *httptest.ResponseRecorder { return e.Async(&e.Super, http.MethodDelete, path(y), nil) })
+	await("delete X", first, http.StatusNoContent)
+	await("delete Y", second, http.StatusNoContent)
 }
