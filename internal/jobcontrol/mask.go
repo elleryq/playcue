@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/elleryq/playcue/internal/core/job"
 )
 
 // masked 取代機密的值，同 AWX。
@@ -73,18 +75,47 @@ func jsonForms(v string) []string {
 	return []string{raw, unquote(string(html)), ascii.String()}
 }
 
+// text 先移除寫入資料庫時會移除的內容，再遮蔽：否則夾著 NUL 的機密不會被認出，寫入時卻還原成明文。
 func (m masker) text(s string) string {
-	return urlPassword.ReplaceAllString(m.r.Replace(s), "${1}"+masked+"@")
+	return urlPassword.ReplaceAllString(m.r.Replace(job.Clean(s)), "${1}"+masked+"@")
 }
 
-// value 遮蔽 JSON 的值 v（以 json.Number 解析），物件的 key 也包含在內。結構不會改變。
+// event 遮蔽事件的內容，但保留判斷結果所需的部分：固定的 key、host 的名稱，以及各 host 的統計。機密剛好是 changed
+// 這類字時，結果才不會錯誤。
+func (m masker) event(data map[string]any) map[string]any {
+	out := make(map[string]any, len(data))
+	for k, v := range data {
+		switch k {
+		case "host", "changed", "dark", "failures", "ignored", "ok", "processed", "rescued", "skipped", "ignore_errors":
+			out[k] = v
+		case "res":
+			res, ok := v.(map[string]any)
+			if !ok {
+				out[k] = m.value(v)
+				continue
+			}
+			safe, _ := m.value(res).(map[string]any)
+			for _, key := range []string{"changed", "failed"} {
+				if b, ok := res[key].(bool); ok {
+					safe[key] = b
+				}
+			}
+			out[k] = safe
+		default:
+			out[m.text(k)] = m.value(v)
+		}
+	}
+	return out
+}
+
+// value 遮蔽 JSON 的值 v（以 json.Number 解析），物件的 key 也包含在內。
 func (m masker) value(v any) any {
 	switch v := v.(type) {
 	case string:
 		return m.text(v)
 	case json.Number:
 		// 機密可能被解析成數字。很短的不遮蔽，以免破壞結果中的計數。
-		if len(v) >= 4 && m.text(v.String()) == masked {
+		if n := strings.TrimPrefix(v.String(), "-"); len(n) >= 4 && m.text(n) == masked {
 			return masked
 		}
 		return v

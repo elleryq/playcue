@@ -1,8 +1,13 @@
 package job
 
 import (
+	"cmp"
 	"context"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/query"
@@ -66,13 +71,76 @@ func EventChildren(j Job, uuid string) query.Cond {
 	}))
 }
 
-const eventColumns = `{t}.id, {t}.job_id, {t}.event, {t}.counter, {t}.event_data, {t}.failed, {t}.changed, {t}.uuid, {t}.parent_uuid,
-	{t}.host_id, {t}.host_name, {t}.playbook, {t}.play, {t}.task, {t}.role, {t}.stdout, {t}.verbosity, {t}.start_line, {t}.end_line,
-	{t}.created, {t}.modified`
+const (
+	// StdoutPreview 是沒有要求完整內容時，Stdout 最多讀取的字元數；AWX 的 EVENT_STDOUT_MAX_BYTES_DISPLAY 再加一個，
+	// 讓呼叫端知道有沒有超過。
+	StdoutPreview = 1025
+	// EventPageBytes 是一頁事件的內容的大小上限。
+	EventPageBytes = 32 << 20
+)
+
+// EventOptions 決定 ListEvents 讀取多少內容。
+type EventOptions struct {
+	// Full 為 false 時，Stdout 只讀取前 StdoutPreview 個字元；playbook_on_* 事件例外（ad hoc command 沒有例外），同 AWX。
+	Full bool
+	// MaxBytes 大於 0 時，累計大小超過它之後的事件只有 Stdout 的前面部分，Data 是空的物件。
+	MaxBytes int64
+}
 
 // ListEvents 回傳符合查詢（EventSchema）的一頁事件。
-func ListEvents(ctx context.Context, conn store.Conn, q *query.Query, limit, offset int) ([]Event, error) {
-	return store.List[Event](ctx, conn, q, eventColumns, limit, offset)
+func ListEvents(ctx context.Context, conn store.Conn, q *query.Query, o EventOptions, limit, offset int) ([]Event, error) {
+	// 先取得大小（不必讀出內容），再決定讀取哪些內容。
+	type item struct {
+		ID         int64     `db:"id"`
+		JobCreated time.Time `db:"job_created"`
+		Event      string    `db:"event"`
+		StdoutSize int64     `db:"stdout_size"`
+		DataSize   int64     `db:"data_size"`
+	}
+	items, err := store.List[item](ctx, conn, q, `{t}.id, {t}.job_created, {t}.event, octet_length({t}.stdout) AS stdout_size,
+		octet_length({t}.event_data::text) AS data_size`, limit, offset)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	table := q.Schema().Table
+	var (
+		total               int64
+		ids, full, withData = make([]int64, len(items)), []int64{}, []int64{}
+		created             = make([]time.Time, len(items))
+	)
+	for i, it := range items {
+		ids[i], created[i] = it.ID, it.JobCreated
+		whole := o.Full || q.Schema() != eventSchemas[TypeAdHocCommand] && strings.HasPrefix(it.Event, "playbook_on")
+		size := it.DataSize
+		if whole {
+			size += it.StdoutSize
+		}
+		if o.MaxBytes > 0 && total+size > o.MaxBytes {
+			continue
+		}
+		total += size
+		withData = append(withData, it.ID)
+		if whole {
+			full = append(full, it.ID)
+		}
+	}
+	// job_created 讓查詢只讀取需要的分割。
+	rows, err := conn.Query(ctx, `SELECT id, job_id, event, counter, failed, changed, uuid, parent_uuid, host_id, host_name, playbook, play, task,
+			role, verbosity, start_line, end_line, created, modified,
+			CASE WHEN id = ANY($3) THEN stdout ELSE left(stdout, $5) END AS stdout,
+			id <> ALL($3) AND length(left(stdout, $5)) = $5 AS stdout_cut,
+			CASE WHEN id = ANY($4) THEN event_data ELSE '{}' END AS event_data, id <> ALL($4) AS data_omitted
+		FROM `+strings.ReplaceAll(table, "{t}", "")+` WHERE id = ANY($1) AND job_created = ANY($2)`,
+		ids, created, full, withData, StdoutPreview)
+	if err != nil {
+		return nil, err
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowToStructByName[Event])
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(found, func(a, b Event) int { return cmp.Compare(slices.Index(ids, a.ID), slices.Index(ids, b.ID)) })
+	return found, nil
 }
 
 // HostSummary 是一個 host 在 playbook 中的結果。

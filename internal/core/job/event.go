@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -59,6 +60,10 @@ type Event struct {
 	EndLine    int64           `db:"end_line"`
 	Created    time.Time       `db:"created"`
 	Modified   time.Time       `db:"modified"`
+
+	// StdoutCut 表示 Stdout 只有前面的部分，DataOmitted 表示 Data 因為太大而沒有讀取，見 ListEvents。
+	StdoutCut   bool `db:"stdout_cut"`
+	DataOmitted bool `db:"data_omitted"`
 
 	stats *stats // 只有還沒寫入的 playbook_on_stats 有
 }
@@ -254,8 +259,11 @@ func StdoutSize(ctx context.Context, conn store.Conn, j Job) (n int64, err error
 	return n, err
 }
 
-// stdoutPage 是 ReadStdout 每次讀取的事件數。
-const stdoutPage = 500
+const (
+	// stdoutPage、stdoutPageBytes 是 ReadStdout 每次讀取的上限。單一事件超過大小時單獨讀取。
+	stdoutPage      = 500
+	stdoutPageBytes = 4 << 20
+)
 
 // ReadStdout 依序把每個事件的輸出（加上換行）交給 f。分次讀取，f 執行時不占用資料庫連線。
 func ReadStdout(ctx context.Context, conn store.Conn, j Job, f func(string) error) error {
@@ -263,25 +271,27 @@ func ReadStdout(ctx context.Context, conn store.Conn, j Job, f func(string) erro
 		ID, StartLine int64
 		Stdout        string
 	}
-	last := row{StartLine: -1}
+	last := row{StartLine: math.MinInt64}
 	for {
-		rows, err := conn.Query(ctx, `SELECT id, start_line, stdout FROM `+j.Type.EventTable()+`
-			WHERE job_id = $1 AND job_created = $2 AND stdout <> '' AND (start_line, id) > ($3, $4)
-			ORDER BY start_line, id LIMIT $5`, j.ID, j.Created, last.StartLine, last.ID, stdoutPage)
+		// octet_length 不必讀出內容；preceding 是這一頁中之前的大小。
+		rows, err := conn.Query(ctx, `SELECT id, start_line, stdout FROM (
+				SELECT id, start_line, stdout, sum(octet_length(stdout)) OVER (ORDER BY start_line, id) - octet_length(stdout) AS preceding
+				FROM (SELECT id, start_line, stdout FROM `+j.Type.EventTable()+`
+					WHERE job_id = $1 AND job_created = $2 AND stdout <> '' AND (start_line, id) > ($3, $4)
+					ORDER BY start_line, id LIMIT $5) page) sized
+			WHERE preceding = 0 OR preceding + octet_length(stdout) <= $6 ORDER BY start_line, id`,
+			j.ID, j.Created, last.StartLine, last.ID, stdoutPage, stdoutPageBytes)
 		if err != nil {
 			return err
 		}
 		page, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
-		if err != nil {
+		if err != nil || len(page) == 0 {
 			return err
 		}
 		for _, r := range page {
 			if err := f(strings.ReplaceAll(r.Stdout+"\n", "\r\n", "\n")); err != nil {
 				return err
 			}
-		}
-		if len(page) < stdoutPage {
-			return nil
 		}
 		last = page[len(page)-1]
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -25,8 +26,9 @@ const (
 )
 
 // embeddedData 是 ansible-runner 的 callback 夾在輸出中的事件內容（base64），正常時 worker 已經移除。它沒有經過遮蔽，
-// 所以一定要移除。
-var embeddedData = regexp.MustCompile(`\x1b\[K(?:[A-Za-z0-9+/=]+\x1b\[\d+D)+\x1b\[K`)
+// 所以一定要移除，包含 ansible 寫到一半被強制結束、沒有結尾的（eyJ 是 {" 的 base64）。
+var embeddedData = regexp.MustCompile(
+	`\x1b\[K(?:(?:[A-Za-z0-9+/=]+\x1b\[\d+D)+(?:\x1b\[K|[A-Za-z0-9+/=]*(?:\x1b(?:\[\d*)?)?$)|eyJ[A-Za-z0-9+/=]*(?:\x1b(?:\[\d*)?)?$)`)
 
 // eventWriter 把一個工作的事件分批寫入資料庫。資料庫暫時無法使用時一直重試，這段期間 add 會等待，結果留在執行器的
 // 檔案中，不會累積在記憶體。
@@ -41,8 +43,10 @@ type eventWriter struct {
 	giveUp   context.CancelFunc
 	prepared bool // 分割已經存在
 	lost     bool // 不再控制這個工作，或已放棄，之後的事件都丟棄
-	// incomplete 表示有事件沒有寫入，close 之後才能讀取。
-	incomplete bool
+	// rejectedSince 是資料庫開始持續拒絕寫入的時間，沒有時是零值。
+	rejectedSince time.Time
+	// unsaved 表示有事件沒有寫入，由 loop 設定；invalid 表示有事件無法轉換，由 add 設定。
+	unsaved, invalid bool
 }
 
 func (r *run) newEventWriter(ctx context.Context, j job.Job) *eventWriter {
@@ -57,6 +61,7 @@ func (w *eventWriter) add(ctx context.Context, ev runner.Event) error {
 	e, err := w.convert(ev)
 	if err != nil {
 		w.logger.WarnContext(ctx, "discard invalid job event", "counter", ev.Counter, "error", err)
+		w.invalid = true
 		return nil
 	}
 	select {
@@ -67,12 +72,13 @@ func (w *eventWriter) add(ctx context.Context, ev runner.Event) error {
 	}
 }
 
-// close 等所有的事件寫入。登記期間結束之後只再等一段時間。
-func (w *eventWriter) close() {
+// close 等所有的事件寫入，回報是否全部寫入。登記期間結束之後只再等一段時間，並留下寫入結果的時間。
+func (w *eventWriter) close() (complete bool) {
 	defer w.giveUp()
-	defer w.afterEnd(w.giveUp)()
+	defer w.afterEnd(w.limits.stop*3/2, w.giveUp)()
 	close(w.in)
 	<-w.done
+	return !w.unsaved && !w.invalid
 }
 
 func (w *eventWriter) loop() {
@@ -106,15 +112,15 @@ func (w *eventWriter) loop() {
 	}
 }
 
-// save 寫入一批事件，連線的問題會重試。資料庫不接受其中的內容時逐一寫入，只丟棄有問題的；一直因為其他原因拒絕
-// （例如沒有建立分割的權限）時，經過 limits.unreachable 就放棄，不讓工作停在 running。
+// save 寫入一批事件，連線的問題會重試。資料庫不接受其中的內容時逐一寫入，只丟棄有問題的；資料庫可以使用、
+// 卻持續拒絕或來不及寫入（例如沒有建立分割的權限）時，經過 limits.unreachable 就放棄，不讓工作停在 running。
 func (w *eventWriter) save(events []job.Event) {
-	begin := time.Now()
 	for len(events) > 0 && !w.lost {
 		err := w.trySave(events)
 		pgErr, rejected := errors.AsType[*pgconn.PgError](err)
 		switch {
 		case err == nil:
+			w.rejectedSince = time.Time{}
 			return
 		case errors.Is(err, job.ErrState):
 			w.logger.WarnContext(w.ctx, "job is no longer controlled by this worker; its events were discarded")
@@ -128,21 +134,47 @@ func (w *eventWriter) save(events []job.Event) {
 		case rejected && !retryable(pgErr.Code):
 			// 不記錄錯誤的 Detail，可能含有事件的內容。
 			w.logger.ErrorContext(w.ctx, "job event was not saved", "counter", events[0].Counter, "code", pgErr.Code)
-			w.incomplete = true
+			w.unsaved = true
 			return
-		case rejected && time.Since(begin) >= w.limits.unreachable:
+		case !w.rejected(pgErr, err):
+			w.rejectedSince = time.Time{}
+		case w.rejectedSince.IsZero():
+			w.rejectedSince = time.Now()
+		case time.Since(w.rejectedSince) >= w.limits.unreachable:
 			w.logger.ErrorContext(w.ctx, "the database keeps rejecting job events; the remaining events were discarded", "error", err)
-			w.lost, w.incomplete = true, true
+			w.lost, w.unsaved = true, true
 			return
 		}
 		w.logger.WarnContext(w.ctx, "save job events", "error", err)
 		select {
 		case <-w.ctx.Done():
 			w.logger.ErrorContext(w.ctx, "job events were not saved before the worker stopped", "count", len(events))
-			w.lost, w.incomplete = true, true
+			w.lost, w.unsaved = true, true
 		case <-time.After(w.limits.retry):
 		}
 	}
+}
+
+// rejected 回報 err 是資料庫可以使用、卻不能寫入。連不上、正在啟動或停止、資源不足、唯讀等都是暫時無法使用，不算在內。
+func (w *eventWriter) rejected(pgErr *pgconn.PgError, err error) bool {
+	if pgErr != nil {
+		const queryCanceled, readOnly = "57014", "25006"
+		switch c := pgErr.Code; {
+		case c == queryCanceled:
+			return true
+		case c == readOnly, strings.HasPrefix(c, "08"), strings.HasPrefix(c, "53"), strings.HasPrefix(c, "57"):
+			return false
+		}
+		return true
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	// 逾時：資料庫沒有回應，或這一批太慢。
+	ctx, cancel := context.WithTimeout(w.ctx, dbTimeout)
+	defer cancel()
+	_, pingErr := w.Conn.Exec(ctx, "SELECT 1")
+	return pingErr == nil
 }
 
 func (w *eventWriter) trySave(events []job.Event) error {
@@ -179,7 +211,7 @@ func (w *eventWriter) convert(ev runner.Event) (job.Event, error) {
 			return job.Event{}, err
 		}
 	}
-	object, _ := w.mask.value(data).(map[string]any)
+	object, _ := data.(map[string]any)
 	verbosity, _ := raw.Verbosity.Int64()
 	created, err := parseCreated(ev.Created)
 	if err != nil {
@@ -187,8 +219,8 @@ func (w *eventWriter) convert(ev runner.Event) (job.Event, error) {
 	}
 	return job.NewEvent(job.EventInput{
 		Event: ev.Event, Counter: ev.Counter, UUID: ev.UUID, ParentUUID: ev.ParentUUID,
-		Stdout: w.mask.text(embeddedData.ReplaceAllString(ev.Stdout, "")), Verbosity: verbosity,
-		StartLine: ev.StartLine, EndLine: ev.EndLine, Created: created, Data: object,
+		Stdout: w.mask.text(embeddedData.ReplaceAllString(job.Clean(ev.Stdout), "")), Verbosity: verbosity,
+		StartLine: ev.StartLine, EndLine: ev.EndLine, Created: created, Data: w.mask.event(object),
 	}, w.hosts)
 }
 

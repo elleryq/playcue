@@ -22,13 +22,8 @@ import (
 	"github.com/elleryq/playcue/internal/store/db"
 )
 
-const (
-	// maxStdoutDisplay 是 stdout/ 直接顯示的上限（位元組），超過時只能下載；AWX 的 STDOUT_MAX_BYTES_DISPLAY。
-	maxStdoutDisplay = 1 << 20
-	// maxEventStdout 是事件列表中每個 stdout 的上限（字元），以 ?no_truncate=1 取得全部；AWX 的
-	// EVENT_STDOUT_MAX_BYTES_DISPLAY。
-	maxEventStdout = 1024
-)
+// maxStdoutDisplay 是 stdout/ 直接顯示的上限（位元組），超過時只能下載；AWX 的 STDOUT_MAX_BYTES_DISPLAY。
+const maxStdoutDisplay = 1 << 20
 
 // jobOutput 描述一種工作的事件與輸出端點（ADR 0049）。
 type jobOutput[P any] struct {
@@ -218,8 +213,8 @@ func jobEvents[P any](s *Server, o jobOutput[P]) *resource.Resource[event] {
 		res.Path = "ad_hoc_command_events"
 	case job.TypeProjectUpdate: // 沒有詳細頁，同 AWX
 	}
-	res.List = func(ctx context.Context, q *query.Query, limit, offset int) ([]event, error) {
-		items, err := job.ListEvents(ctx, s.DB, q, limit, offset)
+	list := func(ctx context.Context, q *query.Query, opts job.EventOptions, limit, offset int) ([]event, error) {
+		items, err := job.ListEvents(ctx, s.DB, q, opts, limit, offset)
 		if err != nil {
 			return nil, err
 		}
@@ -234,6 +229,13 @@ func jobEvents[P any](s *Server, o jobOutput[P]) *resource.Resource[event] {
 			}
 		}
 		return out, nil
+	}
+	res.List = func(ctx context.Context, q *query.Query, limit, offset int) ([]event, error) {
+		return list(ctx, q, job.EventOptions{Full: true}, limit, offset)
+	}
+	res.ListPage = func(r *http.Request, q *query.Query, limit, offset int) ([]event, error) {
+		opts := job.EventOptions{Full: query.Last(r.URL.Query(), "no_truncate") != "", MaxBytes: job.EventPageBytes}
+		return list(r.Context(), q, opts, limit, offset)
 	}
 	return res
 }
@@ -314,10 +316,8 @@ func renderEvent(c *resource.Context, jobsPath string, e event) any {
 	body := eventBody{Event: e.Event.Event, Counter: e.Counter, EventDisplay: e.Display(), EventData: e.Data}
 	play := eventPlay{Playbook: e.Playbook, Play: e.Play, Task: e.Task, Role: e.Role}
 	out := eventOutput{Stdout: e.Stdout, StartLine: e.StartLine, EndLine: e.EndLine, Verbosity: e.Verbosity}
-	full := c.Detail || truthyParam(c.Request, "no_truncate") ||
-		e.job.Type != job.TypeAdHocCommand && strings.HasPrefix(e.Event.Event, "playbook_on")
-	if !full {
-		out.Stdout = truncateStdout(out.Stdout, maxEventStdout)
+	if e.StdoutCut {
+		out.Stdout = truncateStdout(out.Stdout, job.StdoutPreview-1)
 	}
 	switch e.job.Type {
 	case job.TypeProjectUpdate:
@@ -338,9 +338,6 @@ func renderEvent(c *resource.Context, jobsPath string, e event) any {
 		UUID: e.UUID, ParentUUID: e.ParentUUID, Host: e.HostID, HostName: e.HostName, eventPlay: play, eventOutput: out,
 	}
 }
-
-// truthyParam 對應 AWX 的 NoTruncateMixin：?no_truncate= 有非空的值。
-func truthyParam(r *http.Request, name string) bool { return query.Last(r.URL.Query(), name) != "" }
 
 var sgr = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 

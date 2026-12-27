@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/elleryq/playcue/internal/core/job"
@@ -73,8 +74,8 @@ func (r *run) execute(ctx context.Context, j job.Job) (work executor.Work, _ job
 	work, err := r.submit(ctx, j)
 	if err == nil {
 		o := r.follow(ctx, j, work)
-		if r.incomplete && o.Explanation == "" {
-			o.Explanation = explainIncomplete
+		if r.incomplete {
+			o.Explanation = strings.TrimSpace(o.Explanation + " " + explainIncomplete)
 		}
 		return work, o
 	}
@@ -144,7 +145,7 @@ func (r *run) follow(ctx context.Context, j job.Job, work executor.Work) job.Out
 		res = <-results
 	case <-ctx.Done():
 		// 使用者取消之後 worker 才停止時，不等完取消的時限。
-		defer r.afterEnd(stopReading)()
+		defer r.afterEnd(r.limits.stop, stopReading)()
 		limit := r.limits.stop
 		if errors.Is(context.Cause(ctx), errCanceled) {
 			limit = r.limits.cancel
@@ -211,10 +212,7 @@ func (r *run) process(ctx context.Context, j job.Job, work executor.Work) (runne
 	}
 	defer func() { _ = stream.Close() }()
 	events := r.newEventWriter(ctx, j)
-	defer func() {
-		events.close()
-		r.incomplete = events.incomplete
-	}()
+	defer func() { r.incomplete = !events.close() }()
 	return runner.Process(stream, runner.Handler{Event: func(e runner.Event) error { return events.add(ctx, e) }, Status: func(st runner.Status) error {
 		if st.Status != "starting" {
 			return nil
@@ -275,7 +273,7 @@ func interrupted(ctx context.Context, o job.Outcome) job.Outcome {
 func (r *run) finish(ctx context.Context, o job.Outcome) error {
 	base, giveUp := context.WithCancel(context.WithoutCancel(ctx))
 	defer giveUp()
-	defer r.afterEnd(giveUp)()
+	defer r.afterEnd(2*r.limits.stop, giveUp)()
 	for {
 		tryCtx, cancel := context.WithTimeout(base, dbTimeout)
 		err := job.Finish(tryCtx, r.Conn, r.id, r.workerID, o)
@@ -299,7 +297,7 @@ func (r *run) release(ctx context.Context, work executor.Work) {
 	if work != nil {
 		relCtx, cancel := context.WithTimeout(base, r.limits.release)
 		defer cancel()
-		defer r.afterEnd(cancel)()
+		defer r.afterEnd(3*r.limits.stop, cancel)()
 		err := work.Release(relCtx)
 		released = err == nil
 		if err != nil {

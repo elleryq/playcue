@@ -305,6 +305,9 @@ func affected(n int64, err error) error {
 	return err
 }
 
+// Clean 移除 PostgreSQL 的 text 不接受的內容，與寫入時相同；遮蔽之前要先呼叫，否則清理之後機密可能還原。
+func Clean(s string) string { return clean(s) }
+
 // clean 移除 PostgreSQL 的 text 與 jsonb 不接受的內容，它們來自執行端。
 func clean(s string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")

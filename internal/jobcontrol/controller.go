@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/elleryq/playcue/internal/bus"
@@ -28,7 +29,8 @@ const (
 type timeouts struct {
 	// cancel 是使用者取消之後等待工作在執行端結束的時間，逾時就不再等，以 canceled 結束。
 	cancel time.Duration
-	// stop 是 worker 停止時，等待工作結束的時間，以及之後釋放的時間。
+	// stop 是 worker 停止時等待工作結束的時間。之後依序是寫完事件（1.5 倍）、寫入結果（2 倍）與釋放（3 倍）的期限，
+	// 都從停止時起算。
 	stop time.Duration
 	// release 是釋放執行端資源的時間，逾時由 Sweeper 接手。
 	release time.Duration
@@ -67,6 +69,7 @@ func (c *Controller) Session(ctx context.Context, workerID int64) {
 		Controller: c, workerID: workerID, limits: *cmp.Or(c.timeouts, &defaultTimeouts),
 		ended: ctx.Done(), running: map[int64]context.CancelCauseFunc{},
 	}
+	defer context.AfterFunc(ctx, func() { s.endedAt.Store(new(time.Now())) })()
 	accepted := []string{}
 	for ctx.Err() == nil {
 		// 設定失敗時，下一輪再試。
@@ -108,6 +111,7 @@ type session struct {
 	workerID int64
 	limits   timeouts
 	ended    <-chan struct{} // 登記期間結束（停止或被判定失聯）時關閉；個別的工作可能更早取消
+	endedAt  atomic.Pointer[time.Time]
 	wg       sync.WaitGroup
 
 	mu      sync.Mutex
@@ -187,8 +191,8 @@ func (s *session) start(ctx context.Context, id int64) {
 	})
 }
 
-// afterEnd 在登記期間結束、再經過 limits.stop 之後呼叫 f。回傳的函式取消等待。
-func (s *session) afterEnd(f func()) (cancel func()) {
+// afterEnd 在登記期間結束、再經過 d 之後呼叫 f，d 從結束時起算。回傳的函式取消等待。
+func (s *session) afterEnd(d time.Duration, f func()) (cancel func()) {
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -196,9 +200,12 @@ func (s *session) afterEnd(f func()) (cancel func()) {
 			return
 		case <-s.ended:
 		}
+		if at := s.endedAt.Load(); at != nil { // 剛結束時可能還沒有記下
+			d -= time.Since(*at)
+		}
 		select {
 		case <-done:
-		case <-time.After(s.limits.stop):
+		case <-time.After(d):
 			f()
 		}
 	}()

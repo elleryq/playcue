@@ -133,6 +133,9 @@ func (c *Cleaner) dropPartitions(ctx context.Context, typ Type) (n int, err erro
 			continue // 不是 PrepareEvents 建立的
 		}
 		dropped, dropErr := c.dropPartition(ctx, typ, name, day)
+		if errors.Is(dropErr, errPartitionInUse) {
+			break // 等待鎖時會擋住其他的讀寫，不再嘗試其他的分割
+		}
 		if dropped {
 			n++
 		}
@@ -140,6 +143,9 @@ func (c *Cleaner) dropPartitions(ctx context.Context, typ Type) (n int, err erro
 	}
 	return n, err
 }
+
+// errPartitionInUse 表示分割使用中，下一輪再試。
+var errPartitionInUse = errors.New("partition is in use")
 
 func (c *Cleaner) dropPartition(ctx context.Context, typ Type, name string, day time.Time) (dropped bool, err error) {
 	err = pgx.BeginFunc(ctx, c.Conn, func(tx pgx.Tx) error {
@@ -153,7 +159,7 @@ func (c *Cleaner) dropPartition(ctx context.Context, typ Type, name string, day 
 		return err
 	})
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "55P03" {
-		return false, nil // 使用中，下一輪再試
+		return false, errPartitionInUse
 	}
 	return dropped && err == nil, err
 }

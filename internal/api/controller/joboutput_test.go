@@ -3,6 +3,7 @@ package controller_test
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -155,6 +156,11 @@ func TestJobEvents(t *testing.T) {
 		t.Errorf("summary = %v", sum)
 	}
 
+	full := apitest.Want(t, e.get(e.AdminA, base+"/job_events/?no_truncate=1&event=runner_on_ok"), http.StatusOK)
+	if s := full["results"].([]any)[0].(map[string]any)["stdout"]; s != detail["stdout"] {
+		t.Errorf("no_truncate stdout = %q", s)
+	}
+
 	// 只走到同一個工作的下一層，另一個工作有相同的 uuid。
 	children := results[1].(map[string]any)["related"].(map[string]any)["children"].(string)
 	m = apitest.Want(t, e.get(e.AdminA, children), http.StatusOK)
@@ -219,6 +225,14 @@ func TestOtherJobEvents(t *testing.T) {
 	update := e.run(job.TypeProjectUpdate, playbookRun()...)
 	command := e.run(job.TypeAdHocCommand, playbookRun()...)
 
+	for _, p := range []string{"/api/v2/project_updates/" + apitest.ID(update.ID), "/api/v2/ad_hoc_commands/" + apitest.ID(command.ID)} {
+		for _, sub := range []string{"/events/", "/stdout/?format=txt"} {
+			if rec := e.get(e.Outsider, p+sub); rec.Code != http.StatusNotFound {
+				t.Errorf("GET %s as outsider = %d", p+sub, rec.Code)
+			}
+		}
+	}
+
 	rec := e.get(e.AdminA, "/api/v2/project_updates/"+apitest.ID(update.ID)+"/events/")
 	var list struct{ Results []json.RawMessage }
 	apitest.Want(t, rec, http.StatusOK)
@@ -239,6 +253,9 @@ func TestOtherJobEvents(t *testing.T) {
 	ok := m["results"].([]any)[1].(map[string]any)
 	rec = e.get(e.AdminA, ok["url"].(string))
 	apitest.Want(t, rec, http.StatusOK)
+	if rec := e.get(e.Outsider, ok["url"].(string)); rec.Code != http.StatusNotFound {
+		t.Errorf("ad hoc event as outsider = %d", rec.Code)
+	}
 	if got := apitest.Keys(t, rec.Body.Bytes()); !slices.Equal(got, strings.Fields(`id type url related summary_fields created modified ad_hoc_command
 		event counter event_display event_data failed changed uuid host host_name stdout start_line end_line verbosity`)) {
 		t.Errorf("ad hoc event fields = %v", got)
@@ -293,6 +310,17 @@ func TestStdout(t *testing.T) {
 		t.Errorf("html = %d", rec.Code)
 	}
 
+	// 下載途中失敗時中斷連線，不可看起來像完整的內容。
+	func() {
+		defer func() {
+			if v := recover(); v != http.ErrAbortHandler { //nolint:errorlint // panic 的值
+				t.Errorf("recovered %v, want ErrAbortHandler", v)
+			}
+		}()
+		r := httptest.NewRequestWithContext(auth.NewContext(t.Context(), auth.State{Identity: &auth.Identity{User: e.AdminA}}), http.MethodGet, base+"?format=txt_download", nil)
+		e.mux.ServeHTTP(&brokenWriter{ResponseWriter: httptest.NewRecorder()}, r)
+	}()
+
 	empty := e.run(job.TypeAdHocCommand)
 	if rec := e.get(e.AdminA, "/api/v2/ad_hoc_commands/"+apitest.ID(empty.ID)+"/stdout/?format=txt_download"); rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Errorf("empty output = %d %q", rec.Code, rec.Body)
@@ -311,4 +339,17 @@ func TestStdout(t *testing.T) {
 	if rec := e.get(e.AdminA, base+"?format=txt_download"); rec.Body.Len() != 1<<20+1 {
 		t.Errorf("big download = %d bytes", rec.Body.Len())
 	}
+}
+
+// brokenWriter 在第二次寫入時失敗。
+type brokenWriter struct {
+	http.ResponseWriter
+	n int
+}
+
+func (w *brokenWriter) Write(p []byte) (int, error) {
+	if w.n++; w.n > 1 {
+		return 0, errors.New("broken")
+	}
+	return w.ResponseWriter.Write(p)
 }

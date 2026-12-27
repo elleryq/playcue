@@ -115,7 +115,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - token 的 scope 也在這裡檢查（`auth.Identity.Allows`）：`read` 的 token 送出寫入請求時回 403，先於方法的檢查；各資源不必處理。不經過 `endpoint.Register` 的寫入路徑要自行檢查。
     - 測試直接呼叫 mux 時，要以 `auth.NewContext` 放入已驗證的 `auth.State`，否則都是 401。
   - `resource/`：資源端點的共用 HTTP 層（ADR 0022）。`resource.Register` 依 `Resource[T]` 掛上列表（`<path>/`）與詳細頁（`<path>/<id 或 named URL>/`），`RegisterSubList` 掛上關聯子端點（GET 列出；POST `{"id": N}` associate、加 `"disassociate": true` 為 disassociate、沒有 id 時在父物件下建立）。`SubList.CanCreate` 決定子端點的 OPTIONS 是否列出 POST（依父物件），nil 時使用子資源的 `CanCreate`；欄位與列表不同時用 `Resource.DetailFields`、`SubList.Fields`；父物件看不到時 OPTIONS 也回 404。
-    - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
+    - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。列表的內容要與詳細頁不同（例如截斷）時另外設定 `ListPage`。
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
     - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。`RegisterSubView` 是物件之下只有一個值的子端點（GET，選用 PUT、PATCH；不是 JSON 的內容用 `Serve`）。只有詳細頁的資源設定 `DetailOnly`。
@@ -170,7 +170,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `Leader.Run` 成為負責者時執行傳入的函式，失去身分時取消它的 ctx。可能短暫有兩個負責者，寫入要以資料列的鎖與狀態條件保護。
 - `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（`jobcontrol.Controller.Session`），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
 - `internal/scheduler/`：排程（ADR 0047），由負責者執行，在一個交易中把 `pending` 的工作指派到執行節點與 worker。某個工作可以使用哪些節點由 `Scheduler.Nodes` 決定（之後的 instance group）。
-- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽；`Prepared.Hosts` 是 inventory 的 host，事件與結果才能關聯到它們。事件由 `eventWriter` 分批寫入，寫完才結束工作。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。worker 目前連得到的執行節點（`receptor.Node.Watch` 以 ping 判斷）登記在 `workers.execution_nodes`，排程只指派到這些節點。
+- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽（遮蔽前要先經過 `job.Clean`，否則夾著 NUL 的機密會還原）；`Prepared.Hosts` 是 inventory 的 host，事件與結果才能關聯到它們。事件由 `eventWriter` 分批寫入，寫完才結束工作。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。worker 目前連得到的執行節點（`receptor.Node.Watch` 以 ping 判斷）登記在 `workers.execution_nodes`，排程只指派到這些節點。
 - `internal/secret/`：機密欄位的加密（ADR 0043）。`Keyring.Encrypt`／`Decrypt` 以 `Ref`（物件類型、id、欄位）綁定密文，所以要先有物件的 id 才能加密，並在寫入密文的交易中呼叫 `Encrypt`（在鎖住存放密文的資料列之前；金鑰已沒有登記時失敗），複製物件時要解密後重新加密。API 輸出機密欄位一律是 `secret.Placeholder`（`$encrypted$`），寫入這個值表示不變。明文與金鑰不可記錄，也不可放進錯誤訊息。
 - `internal/snapshot/`：project 快照（ADR 0007、0046）。`Store` 是共用的儲存（`Postgres`：gzip 壓縮的 tar 存成 large object，刪除資料列時由 trigger 一併刪除），`Cache` 是每個副本在本機磁碟的讀取快取。`Cache.Open` 回傳的 `Dir` 用完要 `Close`，內容只能經由 `Dir.FS()` 讀取：快照中的 symlink 來自使用者的 repo，以 `os.DirFS` 或路徑開啟會讀到控制平面的檔案。舊的快照由負責者刪除（設定 `PROJECT_SNAPSHOT_RETENTION`）。
 - `internal/tempdir/`：以檔案鎖標示使用中的暫存目錄，行程異常結束留下的由之後的 `New` 刪除。需要暫存檔時使用它，不要直接使用 `os.MkdirTemp`。

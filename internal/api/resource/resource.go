@@ -37,6 +37,8 @@ type Resource[T any] struct {
 	// 詳細頁、named URL 與關聯子端點都透過這兩個函式查詢。
 	List  func(ctx context.Context, q *query.Query, limit, offset int) ([]T, error)
 	Count func(ctx context.Context, q *query.Query) (int64, error)
+	// ListPage 不是 nil 時，列表與子端點以它取代 List，給內容依請求而不同的資源使用；詳細頁仍使用 List。
+	ListPage func(r *http.Request, q *query.Query, limit, offset int) ([]T, error)
 	// Visible 回傳使用者看得到的物件的條件（RBAC 的可見範圍）；回傳 nil 表示沒有限制。
 	// 列表、詳細頁、named URL、子端點的父物件與子物件、associate 的對象都會套用，
 	// List／Count 本身不需要再處理。nil 表示沒有限制。
@@ -268,7 +270,13 @@ func (res *Resource[T]) count(ctx context.Context, q *query.Query) (int64, error
 }
 
 func (res *Resource[T]) page(ctx context.Context, c *Context, q *query.Query, limit, offset int) ([]any, error) {
-	items, err := res.List(ctx, q, limit, offset)
+	list := res.List
+	if res.ListPage != nil {
+		list = func(_ context.Context, q *query.Query, limit, offset int) ([]T, error) {
+			return res.ListPage(c.Request, q, limit, offset)
+		}
+	}
+	items, err := list(ctx, q, limit, offset)
 	if err != nil {
 		return nil, err
 	}

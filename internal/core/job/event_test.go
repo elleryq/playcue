@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,7 @@ func events(t *testing.T, pool *pgxpool.Pool, j job.Job) []job.Event {
 	t.Helper()
 	q := query.New(job.EventSchema(j.Type))
 	q.And(job.EventsOf(j))
-	es, err := job.ListEvents(t.Context(), pool, q, -1, 0)
+	es, err := job.ListEvents(t.Context(), pool, q, job.EventOptions{Full: true}, -1, 0)
 	must(t, err)
 	return es
 }
@@ -181,6 +182,7 @@ func TestCleaner(t *testing.T) {
 		}
 		return j
 	}
+	older := save(job.TypeJob, old.AddDate(0, 0, -1), true)
 	oldDone, oldRunning := save(job.TypeJob, old, true), save(job.TypeAdHocCommand, old, false)
 	recentDone, today := save(job.TypeJob, recent, true), save(job.TypeJob, now, true)
 
@@ -195,32 +197,37 @@ func TestCleaner(t *testing.T) {
 	}
 	clean(0, 0) // 永久保留
 	days = 30
-	clean(1, 1)
+	clean(2, 2)
 	day := func(d time.Time) string { return d.Format("20060102") }
 	want := "ad_hoc_command_events_p" + day(old) + " job_events_p" + day(recent) + " job_events_p" + day(now)
 	if got := partitions(t, pool); got != want {
 		t.Errorf("partitions = %s, want %s", got, want)
 	}
-	if j, err := job.ByID(t.Context(), pool, []int64{oldDone.ID, oldRunning.ID, recentDone.ID, today.ID}); err != nil || len(j) != 3 {
+	if j, err := job.ByID(t.Context(), pool, []int64{older.ID, oldDone.ID, oldRunning.ID, recentDone.ID, today.ID}); err != nil || len(j) != 3 {
 		t.Errorf("jobs = %v, %v", j, err)
 	}
 
-	// 分割使用中時不等待太久，下一輪再刪除；今天的分割一律保留。
+	// 分割使用中時只等待一個，其他的也留到下一輪；今天的分割一律保留。
+	must(t, job.PrepareEvents(t.Context(), pool, job.Job{Type: job.TypeJob, Created: recent.AddDate(0, 0, -1)}))
 	_, err := pool.Exec(t.Context(), "DELETE FROM unified_jobs WHERE id = ANY($1)", []int64{recentDone.ID, today.ID})
 	must(t, err)
 	tx, err := pool.Begin(t.Context())
 	must(t, err)
 	_, err = tx.Exec(t.Context(), "SELECT count(*) FROM job_events")
 	must(t, err)
+	begin := time.Now()
 	clean(0, 0)
+	if d := time.Since(begin); d > 3500*time.Millisecond { // 每一個最多等 2 秒
+		t.Errorf("Clean waited %s for partitions in use", d)
+	}
 	must(t, tx.Rollback(t.Context()))
 	retentionErr = errors.New("invalid setting") // 不影響分割
-	if _, parts, err := c.Clean(t.Context()); err == nil || parts != 1 {
+	if _, parts, err := c.Clean(t.Context()); err == nil || parts != 2 {
 		t.Errorf("Clean with invalid retention = %d, %v", parts, err)
 	}
 }
 
-// 多個 worker 同時建立同一個分割，並與寫入同時進行。
+// 多個 worker 同時建立同一個分割，其他工作正在寫入時不必等待。
 func TestPrepareEventsConcurrently(t *testing.T) {
 	pool := migrated.NewPool(t)
 	w := newWorker(t, pool)
@@ -240,5 +247,84 @@ func TestPrepareEventsConcurrently(t *testing.T) {
 	}
 	for range 5 {
 		must(t, <-errs)
+	}
+}
+
+// 大量的輸出分次讀取，超過一次上限的單一事件也要完整。
+func TestLargeStdout(t *testing.T) {
+	pool := migrated.NewPool(t)
+	w := newWorker(t, pool)
+	j := running(t, pool, w, job.TypeJob, time.Now())
+	var batch []job.Event
+	var want []string
+	for i, size := range []int{3 << 20, 3 << 20, 5 << 20, 10, 5 << 20, 5 << 20} {
+		e := newEvent(t, int64(i+1), "verbose", "u"+j2s(int64(i)), "", `{}`, nil)
+		e.Stdout = strings.Repeat(string(rune('a'+i)), size)
+		batch, want = append(batch, e), append(want, e.Stdout+"\n")
+	}
+	must(t, job.SaveEvents(t.Context(), pool, j, w, batch))
+	var got []string
+	must(t, job.ReadStdout(t.Context(), pool, j, func(s string) error { got = append(got, s); return nil }))
+	if !slices.Equal(got, want) {
+		t.Errorf("read %d events, want %d", len(got), len(want))
+	}
+}
+
+func TestListEventsLimits(t *testing.T) {
+	pool := migrated.NewPool(t)
+	w := newWorker(t, pool)
+	j := running(t, pool, w, job.TypeJob, time.Now())
+	long := strings.Repeat("中", 2000) // 6000 位元組
+	var batch []job.Event
+	for i, name := range []string{"playbook_on_start", "verbose", "playbook_on_play_start", "verbose"} {
+		e := newEvent(t, int64(i+1), name, "u"+j2s(int64(i)), "", `{"x": "y"}`, nil)
+		e.Stdout = long
+		batch = append(batch, e)
+	}
+	batch[3].Stdout = "short"
+	must(t, job.SaveEvents(t.Context(), pool, j, w, batch))
+	for name, tt := range map[string]struct {
+		opts      job.EventOptions
+		full, cut [4]bool // 完整的 stdout、沒有 event_data
+	}{
+		"preview":       {job.EventOptions{}, [4]bool{true, false, true, true}, [4]bool{}},
+		"full":          {job.EventOptions{Full: true}, [4]bool{true, true, true, true}, [4]bool{}},
+		"limited":       {job.EventOptions{MaxBytes: 7000}, [4]bool{true, false, false, true}, [4]bool{false, false, true, false}},
+		"full, limited": {job.EventOptions{Full: true, MaxBytes: 7000}, [4]bool{true, false, false, true}, [4]bool{false, true, true, false}},
+		"nothing fits":  {job.EventOptions{MaxBytes: 1}, [4]bool{false, false, false, true}, [4]bool{true, true, true, true}},
+	} {
+		q := query.New(job.EventSchema(j.Type))
+		q.And(job.EventsOf(j))
+		es, err := job.ListEvents(t.Context(), pool, q, tt.opts, -1, 0)
+		must(t, err)
+		if len(es) != 4 {
+			t.Fatalf("%s: events = %d", name, len(es))
+		}
+		for i, e := range es {
+			wantStdout := batch[i].Stdout
+			if !tt.full[i] {
+				wantStdout = strings.Repeat("中", job.StdoutPreview)
+			}
+			if e.Counter != int64(i+1) || e.Stdout != wantStdout || e.StdoutCut == tt.full[i] || e.DataOmitted != tt.cut[i] || (string(e.Data) == "{}") != tt.cut[i] {
+				t.Errorf("%s: event %d: counter = %d, stdout = %d bytes, cut = %v, omitted = %v, data = %s", name, i, e.Counter, len(e.Stdout), e.StdoutCut, e.DataOmitted, e.Data)
+			}
+		}
+	}
+}
+
+// 分割的界線是 UTC 的日期，與工作建立時間的時區無關。
+func TestPartitionBoundary(t *testing.T) {
+	pool := migrated.NewPool(t)
+	w := newWorker(t, pool)
+	midnight := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	for _, created := range []time.Time{midnight.Add(-time.Microsecond), midnight, midnight.In(time.FixedZone("", -8*3600))} {
+		j := running(t, pool, w, job.TypeJob, created)
+		must(t, job.SaveEvents(t.Context(), pool, j, w, []job.Event{newEvent(t, 1, "verbose", "u", "", "{}", nil)}))
+		if got := len(events(t, pool, j)); got != 1 {
+			t.Errorf("%s: events = %d", created, got)
+		}
+	}
+	if got := partitions(t, pool); got != "job_events_p20261206 job_events_p20261207" {
+		t.Errorf("partitions = %s", got)
 	}
 }
