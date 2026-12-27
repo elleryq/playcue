@@ -43,6 +43,8 @@ const (
 	TypeInventory      = "inventory"
 	TypeHost           = "host"
 	TypeGroup          = "group"
+
+	TypeExecutionEnvironment = "execution_environment"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。

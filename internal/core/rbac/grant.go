@@ -69,59 +69,94 @@ type AssigneeError struct{ Message string }
 
 func (e *AssigneeError) Error() string { return e.Message }
 
-// CheckUserAssignee 檢查 target 能不能擁有 rd 在物件 objectID 上的角色，與 actor 的權限無關。目前只有
-// credential 有限制：對象要是 credential 的組織的成員；個人的 credential 只有 superuser 能分享給別人。
-// 對象是 superuser 時不限制。不能擁有時回傳 *AssigneeError。
+// CheckUserAssignee 檢查 target 能不能擁有 rd 在物件 objectID 上的角色，與 actor 的權限無關。不能擁有時回傳
+// *AssigneeError。有限制的類型：
+//
+//   - credential：對象要是 credential 的組織的成員；個人的 credential 只有 superuser 能分享給別人。
+//   - execution environment：對象要看得到它的組織；全域的不能指派（ADR 0050）。
+//
+// 對象是 superuser 時不限制，但全域的 execution environment 一律不能指派。
 func (s *Service) CheckUserAssignee(ctx context.Context, actor, target identity.User, rd RoleDefinition, objectID *int64) error {
-	if rd.contentType() != TypeCredential || objectID == nil || target.IsSuperuser {
+	perm, message := "", ""
+	switch rd.contentType() {
+	case TypeCredential:
+		perm, message = MemberOrganization, "You cannot grant credential access to a User not in the credentials' organization"
+	case TypeExecutionEnvironment:
+		perm, message = ViewOrganization, "User must have view permission to Execution Environment organization"
+	default:
 		return nil
 	}
-	org, err := s.credentialOrganization(ctx, *objectID)
-	if err != nil {
-		return err
+	if objectID == nil {
+		return nil
 	}
-	if org == nil {
+	org, err := s.objectOrganization(ctx, Object{Type: *rd.ContentType, ID: *objectID})
+	switch {
+	case err != nil:
+		return err
+	case org == nil && rd.contentType() == TypeExecutionEnvironment:
+		return errGlobalEnvironment()
+	case target.IsSuperuser:
+		return nil
+	case org == nil:
 		if actor.IsSuperuser || actor.ID == target.ID {
 			return nil
 		}
 		return &AssigneeError{"You cannot grant private credential access to another user"}
 	}
-	ok, err := s.exists(ctx, func(arg argFunc) string {
-		return "SELECT 1 WHERE " + arg(*org) + "::bigint IN (" + accessibleIDsSQL(arg, target.ID, MemberOrganization) + ")"
-	})
+	ok, err := s.Has(ctx, target, perm, &Object{Type: TypeOrganization, ID: *org})
 	if err != nil || ok {
 		return err
 	}
-	return &AssigneeError{"You cannot grant credential access to a User not in the credentials' organization"}
+	return &AssigneeError{message}
 }
 
-// CheckTeamAssignee 同 CheckUserAssignee，對象是團隊：要屬於 credential 的組織，個人的 credential 不能
-// 指派給團隊。
+func errGlobalEnvironment() error {
+	return &AssigneeError{"Can not assign object roles to global Execution Environments"}
+}
+
+// CheckTeamAssignee 同 CheckUserAssignee，對象是團隊：要屬於 credential 的組織（個人的 credential 不能指派給
+// 團隊）；execution environment 則是屬於它的組織，或在組織上有含 view_organization 的角色。
 func (s *Service) CheckTeamAssignee(ctx context.Context, teamID int64, rd RoleDefinition, objectID *int64) error {
-	if rd.contentType() != TypeCredential || objectID == nil {
+	typ := rd.contentType()
+	if typ != TypeCredential && typ != TypeExecutionEnvironment || objectID == nil {
 		return nil
 	}
-	org, err := s.credentialOrganization(ctx, *objectID)
+	org, err := s.objectOrganization(ctx, Object{Type: typ, ID: *objectID})
 	if err != nil {
 		return err
 	}
 	if org != nil {
 		ok, err := s.exists(ctx, func(arg argFunc) string {
-			return "SELECT 1 FROM teams WHERE id = " + arg(teamID) + " AND organization_id = " + arg(*org)
+			team, id := arg(teamID), arg(*org)
+			sql := "SELECT 1 FROM teams WHERE id = " + team + " AND organization_id = " + id
+			if typ == TypeExecutionEnvironment {
+				sql += " UNION ALL SELECT 1 FROM role_team_assignments a JOIN role_definition_permissions p" +
+					" ON p.role_definition_id = a.role_definition_id AND p.permission = " + quote(ViewOrganization) +
+					" WHERE a.team_id = " + team + " AND a.content_type = " + quote(TypeOrganization) + " AND a.object_id = " + id
+			}
+			return sql
 		})
 		if err != nil || ok {
 			return err
 		}
 	}
-	return &AssigneeError{"You cannot grant credential access to a Team not in the credentials' organization"}
+	switch {
+	case typ == TypeCredential:
+		return &AssigneeError{"You cannot grant credential access to a Team not in the credentials' organization"}
+	case org == nil:
+		return errGlobalEnvironment()
+	}
+	return &AssigneeError{"Team must have view permission to Execution Environment organization"}
 }
 
-// credentialOrganization 回傳 credential 的組織，個人的為 nil。不存在時是 object_id 的欄位錯誤。
-func (s *Service) credentialOrganization(ctx context.Context, id int64) (*int64, error) {
+// objectOrganization 回傳物件的組織，沒有組織時為 nil。不存在時是 object_id 的欄位錯誤。
+func (s *Service) objectOrganization(ctx context.Context, obj Object) (*int64, error) {
+	t := types[obj.Type]
 	var org *int64
-	err := s.conn.QueryRow(ctx, "SELECT organization_id FROM credentials WHERE id = $1", id).Scan(&org)
+	// 資料表與欄位的名稱來自 registry，不是使用者輸入。
+	err := s.conn.QueryRow(ctx, "SELECT "+t.parentColumn+" FROM "+t.table+" WHERE id = $1", obj.ID).Scan(&org)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, core.FieldError("object_id", invalidPK(id))
+		return nil, core.FieldError("object_id", invalidPK(obj.ID))
 	}
 	return org, err
 }

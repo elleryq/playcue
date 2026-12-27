@@ -75,6 +75,20 @@ func accessibleIDsSQL(arg argFunc, userID int64, perm string) string {
 	return sql
 }
 
+// viewableSQL 回傳使用者看得到的 t 類型的物件的 id，不含全域指派與 superuser（呼叫端先判斷）。沒有 view
+// permission 的類型看父物件；global 表示包含沒有父物件的（所有人都看得到）。
+func viewableSQL(arg argFunc, userID int64, t *resourceType, global bool) string {
+	if t.hasView() {
+		return accessibleIDsSQL(arg, userID, t.viewPermission())
+	}
+	sql := "SELECT x.id FROM " + t.table + " x WHERE x." + t.parentColumn +
+		" IN (" + accessibleIDsSQL(arg, userID, t.viewPermission()) + ")"
+	if global {
+		sql += " OR x." + t.parentColumn + " IS NULL"
+	}
+	return sql
+}
+
 // mustPermission 回傳 perm 所屬的資源類型；不是已知的 permission 是程式錯誤。
 func mustPermission(perm string) *resourceType {
 	t := permissionType(perm)
@@ -171,6 +185,18 @@ func (s *Service) VisibleThrough(ctx context.Context, u identity.User, perm, col
 	}), nil
 }
 
+// Viewable 回傳使用者看得到的 contentType 的物件的條件，與 CanViewObject 的規則相同。看得到全部時回傳 nil。
+func (s *Service) Viewable(ctx context.Context, u identity.User, contentType string) (query.Cond, error) {
+	t := types[contentType]
+	all, err := s.HasGlobal(ctx, u, t.viewPermission())
+	if err != nil || all {
+		return nil, err
+	}
+	return query.SQL(func(arg argFunc, tbl string) string {
+		return tbl + ".id IN (" + viewableSQL(arg, u.ID, t, true) + ")"
+	}), nil
+}
+
 // AccessibleTo 是 u 有 perm 的物件的條件，包括經由全域角色。與 Visible 的範圍相同，但不查詢資料庫，
 // 給範圍由路徑中的使用者決定的列表使用（例如 users/<id>/credentials/）。
 func AccessibleTo(u identity.User, perm string) query.Cond {
@@ -250,14 +276,14 @@ func (s *Service) VisibleAssignments(ctx context.Context, u identity.User) (quer
 		conds = append(conds, query.SQL(func(_ argFunc, t string) string { return t + ".content_type IS NULL" }))
 	}
 	for _, name := range typeOrder {
-		all, err := s.HasGlobal(ctx, u, "view_"+name)
+		all, err := s.HasGlobal(ctx, u, types[name].viewPermission())
 		if err != nil {
 			return nil, err
 		}
 		conds = append(conds, query.SQL(func(arg argFunc, t string) string {
 			c := t + ".content_type = " + quote(name)
 			if !all {
-				c += " AND " + t + ".object_id IN (" + accessibleIDsSQL(arg, u.ID, "view_"+name) + ")"
+				c += " AND " + t + ".object_id IN (" + viewableSQL(arg, u.ID, types[name], true) + ")"
 			}
 			return c
 		}))
@@ -293,7 +319,7 @@ func (s *Service) ObjectSummaries(ctx context.Context, contentType string, ids [
 	return out, nil
 }
 
-// CanViewObject 回傳物件是否存在且使用者有它的 view permission。
+// CanViewObject 回傳物件是否存在且使用者看得到它。
 func (s *Service) CanViewObject(ctx context.Context, u identity.User, obj Object) (bool, error) {
 	if !ValidContentType(obj.Type) {
 		return false, nil
@@ -302,7 +328,16 @@ func (s *Service) CanViewObject(ctx context.Context, u identity.User, obj Object
 	if err != nil || len(found) == 0 {
 		return false, err
 	}
-	return s.Has(ctx, u, "view_"+obj.Type, &obj)
+	t := types[obj.Type]
+	if t.hasView() {
+		return s.Has(ctx, u, t.viewPermission(), &obj)
+	}
+	if ok, err := s.HasGlobal(ctx, u, t.viewPermission()); err != nil || ok {
+		return ok, err
+	}
+	return s.exists(ctx, func(arg argFunc) string {
+		return "SELECT 1 WHERE " + arg(obj.ID) + "::bigint IN (" + viewableSQL(arg, u.ID, t, true) + ")"
+	})
 }
 
 // CanChangeUser 回傳 actor 能不能修改 target 的資料（修改、重設密碼、刪除）：

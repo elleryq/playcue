@@ -35,6 +35,8 @@ var paths = map[string]string{
 	audit.TypeInventory:      "inventories",
 	audit.TypeHost:           "hosts",
 	audit.TypeGroup:          "groups",
+
+	audit.TypeExecutionEnvironment: "execution_environments",
 }
 
 // ref 是紀錄中的一個物件。

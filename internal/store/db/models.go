@@ -70,6 +70,20 @@ type EncryptionKey struct {
 	Created time.Time
 }
 
+type ExecutionEnvironment struct {
+	ID             int64
+	Name           string
+	Description    string
+	OrganizationID *int64
+	Image          string
+	CredentialID   *int64
+	Pull           string
+	Created        time.Time
+	Modified       time.Time
+	CreatedByID    *int64
+	ModifiedByID   *int64
+}
+
 type Group struct {
 	ID           int64
 	Name         string
@@ -120,14 +134,15 @@ type Inventory struct {
 }
 
 type Organization struct {
-	ID           int64
-	Name         string
-	Description  string
-	MaxHosts     int32
-	Created      time.Time
-	Modified     time.Time
-	CreatedByID  *int64
-	ModifiedByID *int64
+	ID                   int64
+	Name                 string
+	Description          string
+	MaxHosts             int32
+	Created              time.Time
+	Modified             time.Time
+	CreatedByID          *int64
+	ModifiedByID         *int64
+	DefaultEnvironmentID *int64
 }
 
 type ProjectSnapshot struct {
