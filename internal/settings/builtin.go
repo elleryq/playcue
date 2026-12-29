@@ -64,6 +64,39 @@ func NewDefaultRegistry() *Registry {
 			Help: "Maximum number of jobs, project updates and ad hoc commands that run at the same time on all execution nodes. " +
 				"Others wait in the pending state.",
 		},
+		// 工作與事件的保留（ADR 0049）。
+		Definition{
+			Key:        JobRetentionDays,
+			Category:   CategoryJobs,
+			Type:       Int,
+			Default:    int64(120),
+			Min:        new(int64(0)),
+			Max:        new(int64(36_500)),
+			NoFallback: true, // 同 ActivityRetentionDays
+			Label:      "Job Retention Days",
+			Help: "Number of days to keep finished jobs, project updates and ad hoc commands, including their events and output. " +
+				"Older ones are deleted. 0 keeps them forever.",
+		},
+		// execution environment（ADR 0050）。名稱與說明沿用 AWX。
+		Definition{
+			Key:       DefaultExecutionEnvironment,
+			Category:  CategorySystem,
+			Type:      Int,
+			AllowNull: true,
+			Min:       new(int64(1)),
+			Label:     "Global default execution environment",
+			Help:      "The Execution Environment to be used when one has not been configured for a job template.",
+			// 值不合格時不能改用其他映像檔。
+			NoFallback: true,
+		},
+		Definition{
+			Key:      DefaultContainerRunOptions,
+			Category: CategoryJobs,
+			Type:     StringList,
+			Default:  []string{},
+			Label:    "Container Run Options",
+			Help:     "List of options to pass to podman run example: ['--network', 'slirp4netns:enable_ipv6=true', '--log-level', 'debug']",
+		},
 		// project 快照（ADR 0046）。
 		Definition{
 			Key:      ProjectSnapshotRetention,
@@ -180,6 +213,16 @@ const ActivityRetentionDays = "ACTIVITY_STREAM_RETENTION_DAYS"
 
 // MaxConcurrentJobs 是所有執行節點合計同時執行的工作數上限。
 const MaxConcurrentJobs = "MAX_CONCURRENT_JOBS"
+
+// JobRetentionDays 是工作與它的事件、輸出的保留天數；0 表示永久保留。
+const JobRetentionDays = "JOB_RETENTION_DAYS"
+
+// DefaultExecutionEnvironment 是沒有其他設定時使用的 execution environment 的 id；null 表示使用最早建立的全域
+// execution environment。
+const DefaultExecutionEnvironment = "DEFAULT_EXECUTION_ENVIRONMENT"
+
+// DefaultContainerRunOptions 是在執行節點上執行 execution environment 時，另外加在 podman run 的參數。
+const DefaultContainerRunOptions = "DEFAULT_CONTAINER_RUN_OPTIONS"
 
 // ProjectSnapshotRetention 是每個 project 保留的快照數量。
 const ProjectSnapshotRetention = "PROJECT_SNAPSHOT_RETENTION"

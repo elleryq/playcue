@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strconv"
 
+	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/query"
 )
 
@@ -84,4 +85,18 @@ func (a *API) pageLinks(r *http.Request, page int, hasNext bool) (next, previous
 		previous = link(page - 1)
 	}
 	return next, previous
+}
+
+// writeLimited 寫出 ?limit= 的回應：只有前幾筆。limit 不是正整數時使用預設的每頁筆數，同 AWX 的 LimitPagination。
+func (a *API) writeLimited(w http.ResponseWriter, r *http.Request, c *Context, res pageSource, q *query.Query, limit string) {
+	size := a.PageSize
+	if n, err := strconv.Atoi(limit); err == nil && n > 0 {
+		size = min(n, a.MaxPageSize)
+	}
+	results, err := res.page(r.Context(), c, q, size, 0)
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	render.JSON(w, http.StatusOK, resultsOnly{Results: results})
 }

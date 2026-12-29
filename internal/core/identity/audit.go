@@ -26,6 +26,7 @@ var (
 		{Name: "name", Get: func(o Organization) any { return o.Name }},
 		{Name: "description", Get: func(o Organization) any { return o.Description }},
 		{Name: "max_hosts", Get: func(o Organization) any { return o.MaxHosts }},
+		{Name: "default_environment", Get: func(o Organization) any { return o.DefaultEnvironmentID }},
 	})
 	teamAudit = audit.Define(audit.TypeTeam, []audit.Field[Team]{
 		{Name: "name", Get: func(t Team) any { return t.Name }},

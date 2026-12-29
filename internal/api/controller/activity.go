@@ -48,23 +48,29 @@ type activityRelated struct {
 	Inventory      []string `json:"inventory,omitempty"`
 	Host           []string `json:"host,omitempty"`
 	Group          []string `json:"group,omitempty"`
+
+	ExecutionEnvironment []string `json:"execution_environment,omitempty"`
+
 	// Setting 是設定所屬的分類的網址，同 AWX 不是陣列。
 	Setting string `json:"setting,omitempty"`
 }
 
 type activitySummary struct {
-	Organization   []activityObject   `json:"organization,omitempty"`
-	User           []activityUser     `json:"user,omitempty"`
-	Team           []activityObject   `json:"team,omitempty"`
-	RoleDefinition []activityObject   `json:"role_definition,omitempty"`
-	Role           []activityObject   `json:"role,omitempty"`
-	Token          []activityToken    `json:"o_auth2_access_token,omitempty"`
-	Credential     []activityObject   `json:"credential,omitempty"`
-	Inventory      []activityObject   `json:"inventory,omitempty"`
-	Host           []activityObject   `json:"host,omitempty"`
-	Group          []activityObject   `json:"group,omitempty"`
-	Setting        []activitySetting  `json:"setting,omitempty"`
-	Actor          *activityapi.Actor `json:"actor,omitempty"`
+	Organization   []activityObject `json:"organization,omitempty"`
+	User           []activityUser   `json:"user,omitempty"`
+	Team           []activityObject `json:"team,omitempty"`
+	RoleDefinition []activityObject `json:"role_definition,omitempty"`
+	Role           []activityObject `json:"role,omitempty"`
+	Token          []activityToken  `json:"o_auth2_access_token,omitempty"`
+	Credential     []activityObject `json:"credential,omitempty"`
+	Inventory      []activityObject `json:"inventory,omitempty"`
+	Host           []activityObject `json:"host,omitempty"`
+	Group          []activityObject `json:"group,omitempty"`
+
+	ExecutionEnvironment []activityObject  `json:"execution_environment,omitempty"`
+	Setting              []activitySetting `json:"setting,omitempty"`
+
+	Actor *activityapi.Actor `json:"actor,omitempty"`
 }
 
 type activityObject struct {
@@ -153,6 +159,7 @@ var activitySchema = &query.Schema{
 		activityObjectField("inventory", audit.TypeInventory, "name"),
 		activityObjectField("host", audit.TypeHost, "name"),
 		activityObjectField("group", audit.TypeGroup, "name"),
+		activityObjectField("execution_environment", audit.TypeExecutionEnvironment, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
 		{Name: "setting", Column: "(CASE WHEN {t}.object_type = '" + audit.TypeSetting + "' THEN {t}.object_name ELSE '' END)", Type: query.String},
@@ -294,6 +301,9 @@ func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	case audit.TypeGroup:
 		sum.Group = append(sum.Group, object)
 		appendURL(&rel.Group, url)
+	case audit.TypeExecutionEnvironment:
+		sum.ExecutionEnvironment = append(sum.ExecutionEnvironment, object)
+		appendURL(&rel.ExecutionEnvironment, url)
 	case audit.TypeToken:
 		sum.Token = append(sum.Token, activityToken{*id, name})
 		appendURL(&rel.Token, url)

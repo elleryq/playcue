@@ -42,7 +42,7 @@ func TestRoot(t *testing.T) {
 		rec := e.Do(nil, http.MethodGet, prefix, nil)
 		m := want(t, rec, http.StatusOK)
 		if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{
-			"ping", "settings", "me", "organizations", "users", "teams", "credentials", "credential_types", "tokens", "inventory", "groups", "hosts", "activity_stream", "role_definitions", "role_user_assignments", "role_team_assignments",
+			"ping", "settings", "me", "organizations", "users", "execution_environments", "teams", "credentials", "credential_types", "tokens", "inventory", "groups", "hosts", "activity_stream", "role_definitions", "role_user_assignments", "role_team_assignments",
 		}) {
 			t.Errorf("%s keys = %v", prefix, got)
 		}
@@ -111,7 +111,7 @@ func TestOrganizations(t *testing.T) {
 	if m["type"] != "organization" || m["max_hosts"].(float64) != 3 || m["custom_virtualenv"] != nil || m["opa_query_path"] != nil {
 		t.Errorf("created = %v", m)
 	}
-	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "created_by", "modified_by", "users", "admins", "teams", "credentials", "inventories", "activity_stream"}) {
+	if got := relatedKeys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{"named_url", "created_by", "modified_by", "users", "admins", "teams", "credentials", "inventories", "execution_environments", "activity_stream"}) {
 		t.Errorf("related keys = %v", got)
 	}
 	if rel := m["related"].(map[string]any); rel["named_url"] != v2+"organizations/D/" || rel["admins"] != v2+"organizations/"+d+"/admins/" {
@@ -128,7 +128,7 @@ func TestOrganizations(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Results) != 1 {
 		t.Fatalf("list = %s, %v", rec.Body, err)
 	}
-	if got := relatedKeys(t, page.Results[0]); !reflect.DeepEqual(got, []string{"created_by", "modified_by", "users", "admins", "teams", "credentials", "inventories", "activity_stream"}) {
+	if got := relatedKeys(t, page.Results[0]); !reflect.DeepEqual(got, []string{"created_by", "modified_by", "users", "admins", "teams", "credentials", "inventories", "execution_environments", "activity_stream"}) {
 		t.Errorf("list related keys = %v", got)
 	}
 
@@ -155,10 +155,10 @@ func TestOrganizations(t *testing.T) {
 		t.Errorf("PUT description = %v", m["description"])
 	}
 
-	// default_environment：目前沒有 execution environment。
+	// default_environment：null 與不存在的 id；其他見 TestOrganizationDefaultEnvironment。
 	want(t, e.Do(&e.AdminA, http.MethodPatch, a, map[string]any{"default_environment": nil}), http.StatusOK)
-	m = want(t, e.Do(&e.AdminA, http.MethodPatch, a, map[string]any{"default_environment": 3}), http.StatusBadRequest)
-	if !reflect.DeepEqual(m["default_environment"], []any{`Invalid pk "3" - object does not exist.`}) {
+	m = want(t, e.Do(&e.AdminA, http.MethodPatch, a, map[string]any{"default_environment": 9999}), http.StatusBadRequest)
+	if !reflect.DeepEqual(m["default_environment"], []any{`Invalid pk "9999" - object does not exist.`}) {
 		t.Errorf("default_environment = %v", m)
 	}
 	// 字串欄位接受 null，視為空字串。

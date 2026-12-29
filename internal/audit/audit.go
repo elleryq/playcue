@@ -44,6 +44,8 @@ const (
 	TypeHost           = "host"
 	TypeGroup          = "group"
 	TypeSetting        = "setting" // 沒有 id，Name 是設定的名稱
+
+	TypeExecutionEnvironment = "execution_environment"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。

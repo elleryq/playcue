@@ -121,9 +121,14 @@ func (s *Service) WithCommon(ctx context.Context, n int, by func(i int) (created
 // controllerPrefix 是只有 controller API 提供的物件的網址前綴。
 const controllerPrefix = "/api/controller/v2/"
 
+// controllerOnly 是 gateway API 沒有提供的物件的路徑。
+var controllerOnly = map[string]bool{
+	"credentials": true, "inventories": true, "hosts": true, "groups": true, "execution_environments": true,
+}
+
 // ObjectURL 回傳物件的網址，與請求使用相同的前綴；gateway API 沒有提供的物件是 controller API 的網址。
 func ObjectURL(c *resource.Context, path string, id int64) string {
-	if path == "credentials" && strings.HasPrefix(c.Prefix, "/api/gateway/") {
+	if controllerOnly[path] && strings.HasPrefix(c.Prefix, "/api/gateway/") {
 		return (&resource.Context{Prefix: controllerPrefix}).URL(path, id)
 	}
 	return c.URL(path, id)

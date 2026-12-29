@@ -62,4 +62,6 @@
 | [0046](0046-git-checkout-snapshot-format.md) | 以 go-git 只取得需要的 commit，快照是 gzip 壓縮的 tar，存成 large object | 已採用 |
 | [0047](0047-unified-jobs-and-scheduling.md) | 工作的共用欄位放在一個資料表，由負責者指派，由 worker 執行 | 已採用 |
 | [0048](0048-abandoned-work-units.md) | 送出之前先登記 unit，由負責者清除失效的 worker 留下的工作 | 已採用 |
+| [0049](0049-job-events.md) | 事件依工作的建立日期分割，worker 直接寫入，寫完才結束工作 | 已採用 |
+| [0050](0050-execution-environments.md) | execution environment：檢視權限沿用組織，選擇的順序同 AWX，預設是最早建立的全域 execution environment | 已採用 |
 | [0051](0051-settings-api.md) | 設定的端點兩套 API 共用，沒有送出的設定不變，拒絕不存在的名稱，每個改變的設定各有一筆稽核紀錄 | 已採用 |

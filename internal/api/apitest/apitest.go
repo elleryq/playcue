@@ -21,6 +21,7 @@ import (
 	"github.com/elleryq/playcue/internal/api"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/credential"
+	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/inventory"
@@ -100,11 +101,12 @@ func NewIdentity(pool *pgxpool.Pool) *identity.Service {
 func (e *Env) Handler(pool *pgxpool.Pool) http.Handler {
 	logger := slog.New(slog.DiscardHandler)
 	st := settings.NewStore(settings.NewDefaultRegistry(), pool, nil, logger)
+	creds := credential.New(pool, testKeys(e.T))
 	return api.NewHandler(api.Options{
 		Version: "1", Node: "n", Settings: st, Users: NewIdentity(pool), RBAC: rbac.New(pool, st),
-		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), Credentials: credential.New(pool, testKeys(e.T)),
-		Inventories: inventory.New(pool),
-		Limiter:     auth.NewLimiter(pool, logger), DB: pool, Logger: logger,
+		Sessions: auth.NewSessions(pool, true), Tokens: auth.NewTokens(pool, st), Credentials: creds,
+		Inventories: inventory.New(pool), Environments: executionenv.New(pool, creds, st),
+		Limiter: auth.NewLimiter(pool, logger), DB: pool, Logger: logger,
 	})
 }
 

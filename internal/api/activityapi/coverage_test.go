@@ -110,6 +110,11 @@ func (f *fixture) inventory() string {
 	return f.create("inventories", obj{"name": f.name(), "organization": f.OrgA.ID})
 }
 
+func (f *fixture) ee(org int64) string {
+	f.T.Helper()
+	return f.create("execution_environments", obj{"name": f.name(), "image": "x", "organization": org})
+}
+
 func (f *fixture) group(inventory int64) string {
 	f.T.Helper()
 	return f.create("groups", obj{"name": f.name(), "inventory": inventory})
@@ -311,6 +316,21 @@ var writes = map[string]write{
 	"POST users/{key}/credentials/": {func(f *fixture) (string, any) {
 		return apitest.ID(f.user().ID), f.machine()
 	}, []string{"create credential", "associate user"}},
+
+	"POST execution_environments/": {noKey(func(f *fixture) any { return obj{"name": f.name(), "image": "x"} }), []string{"create execution_environment"}},
+	"PUT execution_environments/{key}/": {func(f *fixture) (string, any) {
+		return f.ee(f.OrgA.ID), obj{"name": f.name(), "image": "y"}
+	}, []string{"update execution_environment"}},
+	"PATCH execution_environments/{key}/":  {func(f *fixture) (string, any) { return f.ee(f.OrgA.ID), obj{"pull": "never"} }, []string{"update execution_environment"}},
+	"DELETE execution_environments/{key}/": {func(f *fixture) (string, any) { return f.ee(f.OrgA.ID), nil }, []string{"delete execution_environment"}},
+	"DELETE organizations/{key}/#execution_environments": {func(f *fixture) (string, any) {
+		o := f.org()
+		f.ee(o.ID)
+		return apitest.ID(o.ID), nil
+	}, []string{"delete execution_environment", "delete organization"}},
+	"PATCH organizations/{key}/#default_environment": {func(f *fixture) (string, any) {
+		return apitest.ID(f.org().ID), obj{"default_environment": num(f.ee(f.OrgA.ID)), "description": "x"} // gateway 沒有 default_environment
+	}, []string{"update organization"}},
 
 	"POST inventories/": {noKey(func(f *fixture) any { return obj{"name": f.name(), "organization": f.OrgA.ID} }), []string{"create inventory"}},
 	"PUT inventories/{key}/": {func(f *fixture) (string, any) {
@@ -615,7 +635,7 @@ func TestNoChangeIsNotRecorded(t *testing.T) {
 func TestWriteFailsWithoutActivity(t *testing.T) {
 	f, found := writeEndpoints(t)
 	tables := []string{
-		"users", "organizations", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
+		"users", "organizations", "execution_environments", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
 		"role_team_assignments", "tokens", "sessions", "credentials", "settings",
 	}
 	snapshot := func() string {

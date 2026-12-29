@@ -175,6 +175,9 @@ func (s services) runLeader(ctx context.Context, extra []func(context.Context)) 
 	snapshots := &snapshot.Cleaner{Store: snapshot.NewPostgres(s.pool), Logger: s.logger, Keep: func(ctx context.Context) (int64, error) {
 		return s.settings.Int(ctx, settings.ProjectSnapshotRetention)
 	}}
+	jobs := &job.Cleaner{Conn: s.pool, Logger: s.logger, Retention: func(ctx context.Context) (int64, error) {
+		return s.settings.Int(ctx, settings.JobRetentionDays)
+	}}
 	tasks := append([]func(context.Context){
 		reaper.Run,
 		func(ctx context.Context) { snapshots.Run(ctx, cleanupInterval) },
@@ -182,6 +185,7 @@ func (s services) runLeader(ctx context.Context, extra []func(context.Context)) 
 		func(ctx context.Context) { s.tokens.RunCleanup(ctx, cleanupInterval, s.logger) },
 		func(ctx context.Context) { s.limiter.RunCleanup(ctx, cleanupInterval, s.logger) },
 		func(ctx context.Context) { cleaner.Run(ctx, cleanupInterval) },
+		func(ctx context.Context) { jobs.Run(ctx, cleanupInterval) },
 	}, extra...)
 	leader := &bus.Leader{Pool: s.pool, Logger: s.logger}
 	leader.Run(ctx, func(ctx context.Context) {

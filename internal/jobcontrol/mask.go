@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/elleryq/playcue/internal/core/job"
 )
 
 // masked 取代機密的值，同 AWX。
@@ -73,8 +75,87 @@ func jsonForms(v string) []string {
 	return []string{raw, unquote(string(html)), ascii.String()}
 }
 
+// text 先移除寫入資料庫時會移除的內容，再遮蔽：否則夾著 NUL 的機密不會被認出，寫入時卻還原成明文。
 func (m masker) text(s string) string {
-	return urlPassword.ReplaceAllString(m.r.Replace(s), "${1}"+masked+"@")
+	return urlPassword.ReplaceAllString(m.r.Replace(job.Clean(s)), "${1}"+masked+"@")
+}
+
+// event 遮蔽事件的內容，但保留判斷結果所需的部分，機密剛好是 changed 這類字時結果才不會錯誤：固定的 key、布林值、
+// 各 host 的次數，以及 inventory 中的 host（hosts）的名稱。型別或名稱不符合的照常遮蔽。
+func (m masker) event(data map[string]any, hosts map[string]int64) map[string]any {
+	host := func(name string) string {
+		if _, ok := hosts[name]; ok {
+			return name
+		}
+		return m.text(name)
+	}
+	out := make(map[string]any, len(data))
+	for k, v := range data {
+		switch k {
+		case "host":
+			if name, ok := v.(string); ok {
+				out[k] = host(name)
+			} else {
+				out[k] = m.value(v)
+			}
+		case "ignore_errors":
+			out[k] = m.value(v) // 布林值不受影響
+		case "changed", "dark", "failures", "ignored", "ok", "processed", "rescued", "skipped":
+			counts, ok := v.(map[string]any)
+			if !ok {
+				out[k] = m.value(v)
+				continue
+			}
+			safe := make(map[string]any, len(counts))
+			for name, n := range counts {
+				safe[host(name)] = m.value(n) // 很短的數字不遮蔽
+			}
+			out[k] = safe
+		case "res":
+			res, ok := v.(map[string]any)
+			if !ok {
+				out[k] = m.value(v)
+				continue
+			}
+			safe, _ := m.value(res).(map[string]any)
+			for _, key := range []string{"changed", "failed"} {
+				if b, ok := res[key].(bool); ok {
+					safe[key] = b
+				}
+			}
+			out[k] = safe
+		default:
+			out[m.text(k)] = m.value(v)
+		}
+	}
+	return out
+}
+
+// value 遮蔽 JSON 的值 v（以 json.Number 解析），物件的 key 也包含在內。
+func (m masker) value(v any) any {
+	switch v := v.(type) {
+	case string:
+		return m.text(v)
+	case json.Number:
+		// 機密可能被解析成數字。很短的不遮蔽，以免破壞結果中的計數。
+		if n := strings.TrimPrefix(v.String(), "-"); len(n) >= 4 && m.text(n) == masked {
+			return masked
+		}
+		return v
+	case []any:
+		out := make([]any, len(v))
+		for i, x := range v {
+			out[i] = m.value(x)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, x := range v {
+			out[m.text(k)] = m.value(x)
+		}
+		return out
+	}
+	return v
 }
 
 func (m masker) args(args []string) []string {
