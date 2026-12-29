@@ -282,7 +282,7 @@ func validateRoleDefinition(rd *RoleDefinition, taken func(name string) (bool, e
 			continue
 		}
 		slices.Sort(local)
-		if !slices.Contains(local, "view_"+name) {
+		if types[name].hasView() && !slices.Contains(local, "view_"+name) {
 			ve.AddField("permissions", fmt.Sprintf("Permissions for model %s needs to include view, got: %s", name, strings.Join(local, ", ")))
 			return nil, ve
 		}

@@ -18,11 +18,13 @@ import (
 type organization struct {
 	identity.Organization
 	identityapi.Common
+	env *environmentRef
 }
 
 type organizationSummary struct {
-	CreatedBy  *userSummary `json:"created_by,omitempty"`
-	ModifiedBy *userSummary `json:"modified_by,omitempty"`
+	DefaultEnvironment *environmentRef `json:"default_environment,omitempty"`
+	CreatedBy          *userSummary    `json:"created_by,omitempty"`
+	ModifiedBy         *userSummary    `json:"modified_by,omitempty"`
 }
 
 // organizationJSON 是 AWX OrganizationSerializer 的欄位與順序。
@@ -47,7 +49,7 @@ const (
 	msgMaxHosts     = "Cannot change max_hosts."
 )
 
-// organizationFields 是 OPTIONS 的欄位。custom_virtualenv、default_environment、opa_query_path 沒有存在
+// organizationFields 是 OPTIONS 的欄位。custom_virtualenv、opa_query_path 沒有存在
 // 資料庫，不能篩選（AWX 可以），filterable 為 false。
 func organizationFields() []render.Field {
 	return append(commonFields("organization", "Organization", true),
@@ -69,7 +71,7 @@ func organizationFields() []render.Field {
 		}),
 		field("default_environment", render.FieldInfo{
 			Type: "id", Label: "Default environment", HelpText: "The default execution environment for jobs run by this organization.",
-			Filterable: new(false),
+			Filterable: new(true), HasDefault: true,
 		}),
 		field("opa_query_path", render.FieldInfo{
 			Type: "string", ReadOnly: true, Label: "Opa query path",
@@ -121,29 +123,48 @@ func (s *Server) listOrganizations(ctx context.Context, q *query.Query, limit, o
 	if err != nil {
 		return nil, err
 	}
+	var envIDs []int64
+	for _, o := range items {
+		if o.DefaultEnvironmentID != nil {
+			envIDs = append(envIDs, *o.DefaultEnvironmentID)
+		}
+	}
+	envs, err := s.Environments.ByID(ctx, envIDs)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]organization, len(items))
-	for i := range items {
-		out[i] = organization{items[i], cs[i]}
+	for i, o := range items {
+		out[i] = organization{Organization: o, Common: cs[i]}
+		if o.DefaultEnvironmentID != nil {
+			if e, ok := envs[*o.DefaultEnvironmentID]; ok {
+				out[i].env = &environmentRef{ID: e.ID, Name: e.Name, Description: e.Description, Image: e.Image}
+			}
+		}
 	}
 	return out, nil
 }
 
 func renderOrganization(c *resource.Context, o organization) any {
 	rel := related(c, "organizations", resource.NamedURL([]string{o.Name}), o.CreatedByID, o.ModifiedByID)
-	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "credentials", "inventories", "activity_stream")...)
+	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "credentials", "inventories", eePath, "activity_stream")...)
+	if o.DefaultEnvironmentID != nil {
+		rel = append(rel, link{"default_environment", c.URL(eePath, *o.DefaultEnvironmentID)})
+	}
 	return organizationJSON{
 		ID: o.ID, Type: "organization", URL: c.URL("organizations", o.ID),
 		Related:       rel,
-		SummaryFields: organizationSummary{CreatedBy: o.CreatedBy, ModifiedBy: o.ModifiedBy},
+		SummaryFields: organizationSummary{DefaultEnvironment: o.env, CreatedBy: o.CreatedBy, ModifiedBy: o.ModifiedBy},
 		Created:       o.Created, Modified: o.Modified,
-		Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts,
+		Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, DefaultEnvironment: o.DefaultEnvironmentID,
 	}
 }
 
 // organizationInput 從請求內容取出要修改的組織欄位。沒有出現的欄位在 PATCH 時不修改；建立與 PUT 時，
 // 有預設值的欄位（description、max_hosts）與 AWX 相同設為預設值（AWX 的 BaseSerializer 把模型的預設值
-// 傳給欄位）。max_hosts 的權限另外以 checkMaxHosts 檢查。
-func organizationInput(p *resource.Payload) (identityapi.OrganizationChanges, error) {
+// 傳給欄位）。max_hosts 的權限另外以 checkMaxHosts 檢查。cur 是目前的 default_environment：送出目前的值不需要看得到
+// 它；PUT 沒有送出時保留原本的值（ADR 0050）。
+func (s *Server) organizationInput(ctx context.Context, p *resource.Payload, cur *int64) (identityapi.OrganizationChanges, error) {
 	var c identityapi.OrganizationChanges
 	useDefault := func(name string) bool { return !p.Partial && !p.Has(name) }
 	if v, ok := p.String("name", resource.StringField{Required: true, MaxLength: maxResourceName, NullAsEmpty: true}); ok {
@@ -159,9 +180,17 @@ func organizationInput(p *resource.Payload) (identityapi.OrganizationChanges, er
 	} else if useDefault("max_hosts") {
 		c.MaxHosts = new(int32(0))
 	}
-	// 目前沒有 execution environment：null 可以接受，任何 id 都不存在。
-	if id, ok := p.Ref("default_environment", resource.RefField{AllowNull: true}); ok && id != nil {
-		p.RefNotFound("default_environment", *id)
+	if id, ok := p.Ref("default_environment", resource.RefField{AllowNull: true}); ok {
+		c.DefaultEnvironment = &id
+		if id != nil && (cur == nil || *cur != *id) {
+			visible, err := s.RBAC.CanViewObject(ctx, currentUser(ctx), rbac.Object{Type: rbac.TypeExecutionEnvironment, ID: *id})
+			if err != nil {
+				return c, err
+			}
+			if !visible {
+				p.RefNotFound("default_environment", *id)
+			}
+		}
 	}
 	return c, p.Err()
 }
@@ -187,7 +216,7 @@ func (s *Server) createOrganization(ctx context.Context, p *resource.Payload) (o
 	if !ok {
 		return organization{}, resource.ErrPermissionDenied
 	}
-	c, err := organizationInput(p)
+	c, err := s.organizationInput(ctx, p, nil)
 	if err != nil {
 		return organization{}, err
 	}
@@ -212,7 +241,7 @@ func (s *Server) updateOrganization(ctx context.Context, cur organization, p *re
 	if err := requireAs(ctx, rb, actor, rbac.ChangeOrganization, rbac.TypeOrganization, cur.ID); err != nil {
 		return organization{}, err
 	}
-	c, err := organizationInput(p)
+	c, err := s.organizationInput(ctx, p, cur.DefaultEnvironmentID)
 	if err != nil {
 		return organization{}, err
 	}

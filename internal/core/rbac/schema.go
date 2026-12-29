@@ -44,14 +44,14 @@ func contentTypeField() query.Field {
 	for i, name := range typeOrder {
 		s := quote(ContentTypeSlug(name))
 		slugs[i] = "WHEN " + quote(name) + " THEN " + s
-		rows[i] = "(" + quote(types[name].service) + ", " + quote(name) + ", " + s + ")"
+		rows[i] = "(" + quote(types[name].service) + ", " + quote(types[name].modelName()) + ", " + s + ", " + quote(name) + ")"
 	}
 	return query.Field{
 		Name: "content_type", Column: "(CASE {t}.content_type " + strings.Join(slugs, " ") + " ELSE {t}.content_type END)", Type: query.String,
 		Relation: &query.Relation{
 			Schema: contentTypeSchema,
-			From:   "(VALUES " + strings.Join(rows, ", ") + ") AS {r} (service, model, api_slug)",
-			Where:  "{r}.model = {t}.content_type",
+			From:   "(VALUES " + strings.Join(rows, ", ") + ") AS {r} (service, model, api_slug, name)",
+			Where:  "{r}.name = {t}.content_type",
 		},
 	}
 }

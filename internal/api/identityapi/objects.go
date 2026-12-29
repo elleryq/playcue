@@ -13,6 +13,8 @@ import (
 type OrganizationChanges struct {
 	Name, Description *string
 	MaxHosts          *int32
+	// DefaultEnvironment 是 nil 時不修改，指向 nil 時清除。
+	DefaultEnvironment **int64
 }
 
 // Apply 回傳套用變更後的 o。
@@ -20,6 +22,7 @@ func (c OrganizationChanges) Apply(o identity.Organization) identity.Organizatio
 	setIf(&o.Name, c.Name)
 	setIf(&o.Description, c.Description)
 	setIf(&o.MaxHosts, c.MaxHosts)
+	setIf(&o.DefaultEnvironmentID, c.DefaultEnvironment)
 	return o
 }
 
@@ -50,6 +53,11 @@ func (s *Service) UpdateOrganization(ctx context.Context, rb *rbac.Service, id i
 		cur, err := ids.LockOrganization(ctx, id)
 		if err != nil {
 			return err
+		}
+		if c.DefaultEnvironment != nil {
+			if err := ids.ShareDefaultEnvironment(ctx, *c.DefaultEnvironment); err != nil {
+				return err
+			}
 		}
 		actor, err := s.shareActor(ctx, tx)
 		if err != nil {

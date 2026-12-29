@@ -55,15 +55,26 @@ ORDER BY 1;
 DELETE FROM users WHERE id = @id;
 
 -- name: CreateOrganization :one
-INSERT INTO organizations (name, description, max_hosts, created_by_id, modified_by_id)
-VALUES (@name, @description, @max_hosts, @actor_id, @actor_id)
-RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id;
+INSERT INTO organizations (name, description, max_hosts, default_environment_id, created_by_id, modified_by_id)
+VALUES (@name, @description, @max_hosts, sqlc.narg(default_environment_id), @actor_id, @actor_id)
+RETURNING id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id;
 
 -- name: LockOrganization :one
 -- 在交易中鎖住組織並回傳最新的內容，直到交易結束。用 FOR UPDATE 而不是 FOR NO KEY UPDATE：之後修改
 -- 名稱時不必升級鎖，避免與先以 KEY SHARE 鎖住組織、再鎖住使用者的角色指派互相等待（ADR 0031）。
-SELECT id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
+SELECT id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id
 FROM organizations WHERE id = @id FOR UPDATE;
+
+-- name: LockOrganizationsForDelete :many
+-- 刪除組織之前，依 id 的順序一次鎖住它與受影響的組織：以它的 execution environment 為預設的，以及有
+-- execution environment 使用它的 credential 的。刪除時會清除這些欄位；之後才鎖住會與修改那些組織的請求，
+-- 或同時刪除它們的請求互相等待。
+SELECT o.id FROM organizations o
+WHERE o.id = @id
+    OR o.default_environment_id IN (SELECT e.id FROM execution_environments e WHERE e.organization_id = @id)
+    OR o.id IN (SELECT e.organization_id FROM execution_environments e JOIN credentials c ON c.id = e.credential_id
+                WHERE c.organization_id = @id)
+ORDER BY o.id FOR UPDATE;
 
 -- name: KeyShareOrganization :one
 -- 在交易中擋住組織被刪除，給把團隊移到組織前使用，見 identity.LockTeam。
@@ -71,9 +82,10 @@ SELECT id FROM organizations WHERE id = @id FOR KEY SHARE;
 
 -- name: UpdateOrganization :one
 UPDATE organizations
-SET name = @name, description = @description, max_hosts = @max_hosts, modified = now(), modified_by_id = @actor_id
+SET name = @name, description = @description, max_hosts = @max_hosts,
+    default_environment_id = sqlc.narg(default_environment_id), modified = now(), modified_by_id = @actor_id
 WHERE id = @id
-RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id;
+RETURNING id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id;
 
 -- name: DeleteOrganization :execrows
 DELETE FROM organizations WHERE id = @id;
