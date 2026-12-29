@@ -1,0 +1,11 @@
+# 相容測試使用的 collection（GPL-3.0）。只在測試時安裝到 .cache/，不放進 repo。
+# 修改後執行 alai lock 更新 alai.lock；升級時一併確認測試的內容（見 README.md）。
+[project]
+collections = [
+    "ansible.platform",
+    "awx.awx==24.6.1",
+]
+
+[project.sources]
+# 不在公開的 Galaxy 上，從 GitHub 安裝。以 commit 固定（tag 可以被移動），這是 tag v2.7.20260930。
+"ansible.platform" = { git = "https://github.com/ansible/ansible.platform.git", rev = "a53e48a4240ed1086ce5275b3860834f2c909ac7" }

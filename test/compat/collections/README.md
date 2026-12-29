@@ -20,12 +20,14 @@
 ## collection
 
 - 兩個 collection 都是 GPL-3.0，只在測試時安裝到 `.cache/collections`，不放進 repo。
-- `ansible.platform` 不在公開的 Galaxy 上，從 GitHub 以 commit 安裝（tag 可以被移動），每次執行都重新安裝；它需要 Python 的 `requests`。
-- 版本固定在 `requirements.yml`。升級時重新執行這裡的測試，模組的參數或行為有變化時一併修改 playbook；ansible-core 與 `requests` 的版本在 `.gitlab-ci.yml`。
+- `ansible.platform` 不在公開的 Galaxy 上，從 GitHub 以 commit 安裝（tag 可以被移動）；它需要 Python 的 `requests`。
+- 以 [alai](https://docs.alai.sh/) 安裝：它使用自己的 index（Galaxy 的鏡像），galaxy.ansible.com 停止服務時也能安裝。alai 還是 0.x，版本固定在 `.gitlab-ci.yml` 的 `ALAI_VERSION`。
+- `run.sh` 先只用 cache（`.cache/alai`）安裝，cache 沒有需要的內容時才連線到 `index.alai.sh`、`dl.alai.sh` 與 GitHub。CI 以 `alai.lock` 為 key 保存這個 cache。
+- 版本固定在 `alai.toml` 與 `alai.lock`（含 `awx.awx` 的 SHA-256）。升級時修改 `alai.toml`，在這個目錄執行 `alai lock` 並 commit 兩個檔案，再重新執行這裡的測試，模組的參數或行為有變化時一併修改 playbook；ansible-core 與 `requests` 的版本在 `.gitlab-ci.yml`。
 
 ## 在本機執行
 
-需要 ansible-core、`requests` 與 git。先啟動 playcue 並建立 superuser：
+需要 ansible-core、`requests`、alai（`uv tool install alai-sh==0.2.0`，版本與 CI 相同）與 git。先啟動 playcue 並建立 superuser：
 
 ```sh
 export PLAYCUE_DATABASE_URL="postgres://playcue:playcue@localhost:55432/playcue_compat?sslmode=disable"

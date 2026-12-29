@@ -126,7 +126,7 @@ runner-compat:
     - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/ ./internal/jobcontrol/
 
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
-# collection 的版本固定在 requirements.yml；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
+# collection 以 alai 安裝，版本固定在 alai.lock；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
 collection-compat:
   stage: test
   tags:
@@ -139,6 +139,7 @@ collection-compat:
     POSTGRES_PASSWORD: playcue
     ANSIBLE_CORE_VERSION: "2.18.17"
     REQUESTS_VERSION: "2.34.2"
+    ALAI_VERSION: "0.2.0" # 0.x 的次版本可能有不相容的修改，升級時重新確認 run.sh
     PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
     GOCACHE: $CI_PROJECT_DIR/.cache/go-build
     PLAYCUE_DATABASE_URL: postgres://playcue:playcue@postgres:5432/playcue?sslmode=disable
@@ -156,10 +157,19 @@ collection-compat:
       paths:
         - .cache/pip/
         - .cache/go-build/
+    # alai 下載的 collection；alai.lock 沒有改變時 run.sh 不需要連線到 index 與 GitHub（#89）。
+    - key:
+        files:
+          - test/compat/collections/alai.lock
+        prefix: alai
+      paths:
+        - .cache/alai/
+      # 測試失敗時也保存；內容不足時 run.sh 會重新下載。
+      when: always
   script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
     - python3 -m venv .venv
-    - .venv/bin/pip install --quiet "ansible-core==${ANSIBLE_CORE_VERSION}" "requests==${REQUESTS_VERSION}"
+    - .venv/bin/pip install --quiet "ansible-core==${ANSIBLE_CORE_VERSION}" "requests==${REQUESTS_VERSION}" "alai-sh==${ALAI_VERSION}"
     - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
     - make build
     - export PLAYCUE_ENCRYPTION_KEYS="$(head -c 32 /dev/urandom | base64)"
