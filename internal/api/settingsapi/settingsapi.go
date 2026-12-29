@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/identityapi"
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
+	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/settings"
@@ -34,6 +36,8 @@ type Server struct {
 	API      *resource.API
 	Ops      *identityapi.Service
 	Settings *settings.Store
+	// Environments 用來檢查設定 DEFAULT_EXECUTION_ENVIRONMENT 指向的 execution environment 存在。
+	Environments *executionenv.Service
 }
 
 // Register 把端點掛到 mux 的 prefix 之下。
@@ -192,9 +196,13 @@ func (s *Server) update(r *http.Request, p *resource.Payload) (any, error) {
 			}
 		}
 	}
-	if invalid, ok := errors.AsType[settings.ValidationError](s.Settings.Check(in)); ok {
-		for name, msg := range invalid {
-			p.AddError(name, msg)
+	invalid, _ := errors.AsType[settings.ValidationError](s.Settings.Check(in))
+	for name, msg := range invalid {
+		p.AddError(name, msg)
+	}
+	if _, bad := invalid[settings.DefaultExecutionEnvironment]; !bad {
+		if err := s.checkEnvironment(r.Context(), p, in[settings.DefaultExecutionEnvironment]); err != nil {
+			return nil, err
 		}
 	}
 	if err := p.Err(); err != nil {
@@ -206,6 +214,26 @@ func (s *Server) update(r *http.Request, p *resource.Payload) (any, error) {
 		return nil, err
 	}
 	return s.list(r, defs)
+}
+
+// checkEnvironment 檢查 raw（DEFAULT_EXECUTION_ENVIRONMENT 的新值，沒有修改時是 nil）指向存在的 execution
+// environment。之後仍可能被刪除，所以不鎖住它，由執行工作時處理（ADR 0050）。
+func (s *Server) checkEnvironment(ctx context.Context, p *resource.Payload, raw json.RawMessage) error {
+	if raw == nil {
+		return nil
+	}
+	var id *int64
+	if err := json.Unmarshal(raw, &id); err != nil || id == nil {
+		return err
+	}
+	found, err := s.Environments.ByID(ctx, []int64{*id})
+	if err != nil {
+		return err
+	}
+	if _, ok := found[*id]; !ok {
+		p.AddError(settings.DefaultExecutionEnvironment, fmt.Sprintf(`Invalid pk "%d" - object does not exist.`, *id))
+	}
+	return nil
 }
 
 // value 依 DRF 的規則取出設定的值，例如整數與布林值可以是字串；清單、物件與 null 由 settings 檢查。

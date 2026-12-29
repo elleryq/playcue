@@ -216,6 +216,52 @@ func TestValidation(t *testing.T) {
 	}
 }
 
+// 設定 DEFAULT_EXECUTION_ENVIRONMENT 時，它必須存在。
+func TestDefaultExecutionEnvironment(t *testing.T) {
+	e := apitest.New(t)
+	const key = settings.DefaultExecutionEnvironment
+	for _, prefix := range prefixes {
+		var id int64
+		if err := e.Pool.QueryRow(t.Context(), "INSERT INTO execution_environments (name, image) VALUES ($1, 'example.com/ee') RETURNING id", prefix).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		path := prefix + "settings/system/"
+		patch := func(v any, code int) obj {
+			t.Helper()
+			return apitest.Want(t, e.Do(&e.Super, http.MethodPatch, path, obj{key: v}), code)
+		}
+		if got := patch(id, http.StatusOK)[key]; got != float64(id) {
+			t.Errorf("%s: value = %v, want %d", prefix, got, id)
+		}
+		if got := patch(nil, http.StatusOK)[key]; got != nil {
+			t.Errorf("%s: cleared value = %v", prefix, got)
+		}
+		if got, want := patch("9999", http.StatusBadRequest), (obj{key: []any{`Invalid pk "9999" - object does not exist.`}}); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: errors = %v", prefix, got)
+		}
+		// 格式不正確時只有一個錯誤；不存在時與其他設定的錯誤一起回傳。
+		if got := patch(0, http.StatusBadRequest)[key]; !reflect.DeepEqual(got, []any{"Ensure this value is greater than or equal to 1."}) {
+			t.Errorf("%s: errors = %v", prefix, got)
+		}
+		m := apitest.Want(t, e.Do(&e.Super, http.MethodPatch, prefix+"settings/all/", obj{key: 9999, "MAX_CONCURRENT_JOBS": 0}), http.StatusBadRequest)
+		if len(m) != 2 {
+			t.Errorf("%s: errors = %v", prefix, m)
+		}
+		// 設定之後刪除的，原樣送回時不擋住其他設定的修改。
+		patch(id, http.StatusOK)
+		if _, err := e.Pool.Exec(t.Context(), "DELETE FROM execution_environments WHERE id = $1", id); err != nil {
+			t.Fatal(err)
+		}
+		m = apitest.Want(t, e.Do(&e.Super, http.MethodPut, prefix+"settings/all/", obj{key: id, "MAX_CONCURRENT_JOBS": 7}), http.StatusOK)
+		if m[key] != float64(id) || m["MAX_CONCURRENT_JOBS"] != 7.0 {
+			t.Errorf("%s: values = %v, %v", prefix, m[key], m["MAX_CONCURRENT_JOBS"])
+		}
+		if rec := e.Do(&e.Super, http.MethodDelete, prefix+"settings/all/", nil); rec.Code != http.StatusNoContent {
+			t.Errorf("%s: reset = %d", prefix, rec.Code)
+		}
+	}
+}
+
 func TestOptions(t *testing.T) {
 	e := apitest.New(t)
 	options := func(u identity.User, path string) obj {

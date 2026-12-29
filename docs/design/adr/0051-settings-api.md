@@ -40,6 +40,7 @@ PUT 沒有送出的設定：
 - 權限同 AWX：superuser 可以修改，Platform Auditor 只能讀取，其他人的 `settings/` 是空的列表，分類是 403。
 - PUT 與 PATCH 相同，沒有送出的設定不變。
 - 不存在或不屬於這個分類的名稱回 400，任何一個設定不合格時全部不修改。唯讀的設定（`INSTALL_UUID`）會被忽略，讓 GET 的內容可以原樣送回。
+- `DEFAULT_EXECUTION_ENVIRONMENT` 必須是存在的 execution environment 的 id，否則回 400。之後刪除它時設定不變，使用它的工作會失敗並說明原因（ADR 0050）。
 - 與 GET 的內容相同的設定不變，也不檢查：較新的版本寫入的內容，或資料庫中不合格的值，不會擋住其他設定的修改。
 - 不合格的值不會改用預設值的設定（`NoFallback`，例如保留天數），GET 顯示資料庫中原本的值，不顯示預設值。否則原樣送回時會寫入最寬鬆的預設值。
 - DELETE 讓分類中的設定回到預設值，同 AWX；`all` 與 `changed` 是全部的設定。

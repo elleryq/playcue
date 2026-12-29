@@ -98,7 +98,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 資源類型與 permission 以 slug 表示（`shared.team`、`shared.view_team`），由 `rbac` 的 `ContentTypeSlug`／`PermissionSlugs`／`Parse*Slug` 轉換。
     - `role_user_access/`、`role_team_access/`（ADR 0031，`access.go`）：能存取物件的使用者與團隊，以及授予權限的指派。查詢在 `rbac.Access`，規則與 `Has` 相同，修改權限計算時兩邊要一起改（`TestAccessMatchesHas` 比對）。列出看不到的使用者，所以只能以輸出的欄位篩選；`role_assignments__role_definition__name` 等只走到授予這個物件權限的指派（`Access.UserSchema`／`TeamSchema`，每個請求產生，ADR 0039）。
   - `tokenapi/`：personal access token 的端點（ADR 0032），兩套 API 共用：`tokens/` 與 `users/<id>/tokens/`、`personal_tokens/`（gateway 的子端點唯讀）。可見範圍、權限與寫入在這裡，表示與欄位在各 API 的 `tokens.go`。只能替自己建立；token 的值只在建立的回應中（`Token.Value`），不可記錄。
-  - `settingsapi/`：執行期設定的端點（ADR 0051），兩套 API 共用：`settings/`（分類）與 `settings/<分類>/`（另有 `all`、`changed`）。superuser 可以修改，Platform Auditor 可以讀取。PUT 與 PATCH 相同，沒有送出的不變；在 `settings` 註冊的設定會自動出現。
+  - `settingsapi/`：執行期設定的端點（ADR 0051），兩套 API 共用：`settings/`（分類）與 `settings/<分類>/`（另有 `all`、`changed`）。superuser 可以修改，Platform Auditor 可以讀取。PUT 與 PATCH 相同，沒有送出的不變；在 `settings` 註冊的設定會自動出現。需要查詢資料庫的檢查（例如 `DEFAULT_EXECUTION_ENVIRONMENT` 要存在）寫在這裡。
   - `activityapi/`：稽核紀錄的端點（ADR 0033），兩套 API 共用查詢、可見範圍與遮蔽（`MaskedChanges`）；表示與篩選的欄位在各 API 的 `activity.go`。controller 為 `activity_stream/` 與使用者、組織、團隊的 `activity_stream/` 子端點，gateway 為 `activitystream/`，都只有 GET。操作者只能以 id 與帳號篩選（不可加入 email）。
     - `coverage_test.go` 的 `TestEveryWriteIsRecorded` 以 `endpoint.Observe` 列出所有寫入的端點，逐一確認產生紀錄。新增寫入的端點時要在這裡加上案例；不需要記錄的要明確列為例外。`TestWriteFailsWithoutActivity` 以相同的案例確認紀錄寫不進去時變更也失敗。直接掛在 mux 上的寫入路徑（登入、登出）不會被列出，要另外測試。
   - `apitest/`：API 測試共用的環境（`apitest.New`：實際資料庫、API handler、superuser／Platform Auditor／組織 A 的管理者與成員／沒有角色的使用者）與輔助函式，只給測試使用。
