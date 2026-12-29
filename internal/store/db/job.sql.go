@@ -46,7 +46,7 @@ const cancelUnstartedJob = `-- name: CancelUnstartedJob :one
 UPDATE unified_jobs SET status = 'canceled', cancel_flag = true, canceled_on = now(), finished = now(), modified = now(),
     worker_id = NULL, job_explanation = ''
 WHERE id = $1 AND status IN ('new', 'pending', 'waiting')
-RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback
+RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts
 `
 
 // 還沒有開始執行的工作直接取消。
@@ -80,6 +80,7 @@ func (q *Queries) CancelUnstartedJob(ctx context.Context, id int64) (UnifiedJob,
 		&i.JobEnv,
 		&i.JobExplanation,
 		&i.ResultTraceback,
+		&i.HostStatusCounts,
 	)
 	return i, err
 }
@@ -87,7 +88,7 @@ func (q *Queries) CancelUnstartedJob(ctx context.Context, id int64) (UnifiedJob,
 const claimJob = `-- name: ClaimJob :one
 UPDATE unified_jobs SET status = 'running', started = now(), modified = now(), work_unit_id = $1
 WHERE id = $2 AND status = 'waiting' AND worker_id = $3::bigint
-RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback
+RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts
 `
 
 type ClaimJobParams struct {
@@ -126,15 +127,55 @@ func (q *Queries) ClaimJob(ctx context.Context, arg ClaimJobParams) (UnifiedJob,
 		&i.JobEnv,
 		&i.JobExplanation,
 		&i.ResultTraceback,
+		&i.HostStatusCounts,
 	)
 	return i, err
+}
+
+const createJobHostSummary = `-- name: CreateJobHostSummary :exec
+INSERT INTO job_host_summaries (job_id, host_id, host_name, changed, dark, failures, ignored, ok, processed, rescued, skipped)
+VALUES ($1, (SELECT h.id FROM hosts h WHERE h.id = $2::bigint FOR KEY SHARE), $3,
+    $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT (job_id, host_name) DO NOTHING
+`
+
+type CreateJobHostSummaryParams struct {
+	JobID     int64
+	HostID    *int64
+	HostName  string
+	Changed   int64
+	Dark      int64
+	Failures  int64
+	Ignored   int64
+	Ok        int64
+	Processed int64
+	Rescued   int64
+	Skipped   int64
+}
+
+// host 可能在執行期間被刪除。
+func (q *Queries) CreateJobHostSummary(ctx context.Context, arg CreateJobHostSummaryParams) error {
+	_, err := q.db.Exec(ctx, createJobHostSummary,
+		arg.JobID,
+		arg.HostID,
+		arg.HostName,
+		arg.Changed,
+		arg.Dark,
+		arg.Failures,
+		arg.Ignored,
+		arg.Ok,
+		arg.Processed,
+		arg.Rescued,
+		arg.Skipped,
+	)
+	return err
 }
 
 const createUnifiedJob = `-- name: CreateUnifiedJob :one
 
 INSERT INTO unified_jobs (type, name, description, launch_type, organization_id, created_by_id, modified_by_id)
 VALUES ($1, $2, $3, $4, $5, $6, $6)
-RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback
+RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts
 `
 
 type CreateUnifiedJobParams struct {
@@ -184,6 +225,7 @@ func (q *Queries) CreateUnifiedJob(ctx context.Context, arg CreateUnifiedJobPara
 		&i.JobEnv,
 		&i.JobExplanation,
 		&i.ResultTraceback,
+		&i.HostStatusCounts,
 	)
 	return i, err
 }
@@ -207,6 +249,27 @@ func (q *Queries) CreateWorkUnit(ctx context.Context, arg CreateWorkUnitParams) 
 		arg.WorkerID,
 	)
 	return err
+}
+
+const deleteOldJobs = `-- name: DeleteOldJobs :execrows
+DELETE FROM unified_jobs WHERE id IN (
+    SELECT j.id FROM unified_jobs j
+    WHERE j.created < now() - make_interval(days => $1::int) AND j.status IN ('successful', 'failed', 'error', 'canceled')
+    ORDER BY j.created LIMIT $2 FOR UPDATE SKIP LOCKED)
+`
+
+type DeleteOldJobsParams struct {
+	Days  int32
+	Batch int32
+}
+
+// 只刪除已經結束的工作；事件由刪除分割清除。
+func (q *Queries) DeleteOldJobs(ctx context.Context, arg DeleteOldJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldJobs, arg.Days, arg.Batch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteWorkUnit = `-- name: DeleteWorkUnit :exec
@@ -297,7 +360,7 @@ func (q *Queries) FinishJob(ctx context.Context, arg FinishJobParams) (int64, er
 }
 
 const getUnifiedJob = `-- name: GetUnifiedJob :one
-SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback FROM unified_jobs WHERE id = $1
+SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts FROM unified_jobs WHERE id = $1
 `
 
 func (q *Queries) GetUnifiedJob(ctx context.Context, id int64) (UnifiedJob, error) {
@@ -330,8 +393,26 @@ func (q *Queries) GetUnifiedJob(ctx context.Context, id int64) (UnifiedJob, erro
 		&i.JobEnv,
 		&i.JobExplanation,
 		&i.ResultTraceback,
+		&i.HostStatusCounts,
 	)
 	return i, err
+}
+
+const holdRunningJob = `-- name: HoldRunningJob :one
+SELECT id FROM unified_jobs WHERE id = $1 AND status = 'running' AND worker_id = $2::bigint FOR SHARE
+`
+
+type HoldRunningJobParams struct {
+	ID       int64
+	WorkerID int64
+}
+
+// 寫入事件的交易以它確認工作仍由這個 worker 控制，並讓狀態在交易結束之前不會改變。
+func (q *Queries) HoldRunningJob(ctx context.Context, arg HoldRunningJobParams) (int64, error) {
+	row := q.db.QueryRow(ctx, holdRunningJob, arg.ID, arg.WorkerID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const listAbandonedWorkUnits = `-- name: ListAbandonedWorkUnits :many
@@ -395,6 +476,36 @@ func (q *Queries) ListAssignedJobs(ctx context.Context) ([]ListAssignedJobsRow, 
 	return items, nil
 }
 
+const listHostNames = `-- name: ListHostNames :many
+SELECT id, name, description FROM hosts WHERE id = ANY($1::bigint[])
+`
+
+type ListHostNamesRow struct {
+	ID          int64
+	Name        string
+	Description string
+}
+
+func (q *Queries) ListHostNames(ctx context.Context, ids []int64) ([]ListHostNamesRow, error) {
+	rows, err := q.db.Query(ctx, listHostNames, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostNamesRow
+	for rows.Next() {
+		var i ListHostNamesRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.Description); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSchedulableWorkers = `-- name: ListSchedulableWorkers :many
 SELECT id, name, execution_nodes FROM workers
 WHERE execution_nodes <> '{}' AND last_heartbeat > now() - make_interval(secs => $1::double precision)
@@ -418,6 +529,58 @@ func (q *Queries) ListSchedulableWorkers(ctx context.Context, maxAgeSeconds floa
 	for rows.Next() {
 		var i ListSchedulableWorkersRow
 		if err := rows.Scan(&i.ID, &i.Name, &i.ExecutionNodes); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUnifiedJobsByID = `-- name: ListUnifiedJobsByID :many
+SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts FROM unified_jobs WHERE id = ANY($1::bigint[])
+`
+
+func (q *Queries) ListUnifiedJobsByID(ctx context.Context, ids []int64) ([]UnifiedJob, error) {
+	rows, err := q.db.Query(ctx, listUnifiedJobsByID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UnifiedJob
+	for rows.Next() {
+		var i UnifiedJob
+		if err := rows.Scan(
+			&i.ID,
+			&i.Type,
+			&i.Name,
+			&i.Description,
+			&i.LaunchType,
+			&i.Status,
+			&i.Failed,
+			&i.OrganizationID,
+			&i.Created,
+			&i.Modified,
+			&i.CreatedByID,
+			&i.ModifiedByID,
+			&i.Started,
+			&i.Finished,
+			&i.Elapsed,
+			&i.CancelFlag,
+			&i.CanceledOn,
+			&i.ExecutionNode,
+			&i.ControllerNode,
+			&i.WorkerID,
+			&i.WorkUnitID,
+			&i.JobArgs,
+			&i.JobCwd,
+			&i.JobEnv,
+			&i.JobExplanation,
+			&i.ResultTraceback,
+			&i.HostStatusCounts,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -466,7 +629,7 @@ func (q *Queries) ListWorkerJobs(ctx context.Context, workerID int64) ([]ListWor
 }
 
 const lockPendingJobs = `-- name: LockPendingJobs :many
-SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback FROM unified_jobs WHERE status = 'pending' ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
+SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts FROM unified_jobs WHERE status = 'pending' ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
 `
 
 func (q *Queries) LockPendingJobs(ctx context.Context, maxJobs int32) ([]UnifiedJob, error) {
@@ -505,6 +668,7 @@ func (q *Queries) LockPendingJobs(ctx context.Context, maxJobs int32) ([]Unified
 			&i.JobEnv,
 			&i.JobExplanation,
 			&i.ResultTraceback,
+			&i.HostStatusCounts,
 		); err != nil {
 			return nil, err
 		}
@@ -527,7 +691,7 @@ func (q *Queries) LockScheduling(ctx context.Context, key int64) error {
 }
 
 const lockUnifiedJob = `-- name: LockUnifiedJob :one
-SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback FROM unified_jobs WHERE id = $1 FOR UPDATE
+SELECT id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts FROM unified_jobs WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockUnifiedJob(ctx context.Context, id int64) (UnifiedJob, error) {
@@ -560,6 +724,7 @@ func (q *Queries) LockUnifiedJob(ctx context.Context, id int64) (UnifiedJob, err
 		&i.JobEnv,
 		&i.JobExplanation,
 		&i.ResultTraceback,
+		&i.HostStatusCounts,
 	)
 	return i, err
 }
@@ -579,7 +744,7 @@ func (q *Queries) QueueUnifiedJob(ctx context.Context, id int64) (int64, error) 
 const requestJobCancel = `-- name: RequestJobCancel :one
 UPDATE unified_jobs SET cancel_flag = true, canceled_on = now(), modified = now()
 WHERE id = $1 AND status = 'running' AND NOT cancel_flag
-RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback
+RETURNING id, type, name, description, launch_type, status, failed, organization_id, created, modified, created_by_id, modified_by_id, started, finished, elapsed, cancel_flag, canceled_on, execution_node, controller_node, worker_id, work_unit_id, job_args, job_cwd, job_env, job_explanation, result_traceback, host_status_counts
 `
 
 func (q *Queries) RequestJobCancel(ctx context.Context, id int64) (UnifiedJob, error) {
@@ -612,6 +777,7 @@ func (q *Queries) RequestJobCancel(ctx context.Context, id int64) (UnifiedJob, e
 		&i.JobEnv,
 		&i.JobExplanation,
 		&i.ResultTraceback,
+		&i.HostStatusCounts,
 	)
 	return i, err
 }
@@ -655,6 +821,20 @@ func (q *Queries) ReturnWorkerJobs(ctx context.Context, workerID int64) (int64, 
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const setHostStatusCounts = `-- name: SetHostStatusCounts :exec
+UPDATE unified_jobs SET host_status_counts = $1 WHERE id = $2
+`
+
+type SetHostStatusCountsParams struct {
+	HostStatusCounts []byte
+	ID               int64
+}
+
+func (q *Queries) SetHostStatusCounts(ctx context.Context, arg SetHostStatusCountsParams) error {
+	_, err := q.db.Exec(ctx, setHostStatusCounts, arg.HostStatusCounts, arg.ID)
+	return err
 }
 
 const setJobRuntime = `-- name: SetJobRuntime :execrows

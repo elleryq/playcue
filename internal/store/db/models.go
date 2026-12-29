@@ -34,6 +34,31 @@ type ActivityStream struct {
 	InventoryID     *int64
 }
 
+type AdHocCommandEvent struct {
+	ID         int64
+	JobID      int64
+	JobCreated time.Time
+	Counter    int64
+	Event      string
+	EventData  []byte
+	Failed     bool
+	Changed    bool
+	Uuid       string
+	ParentUuid string
+	HostID     *int64
+	HostName   string
+	Playbook   string
+	Play       string
+	Role       string
+	Task       string
+	Stdout     string
+	Verbosity  int64
+	StartLine  int64
+	EndLine    int64
+	Created    time.Time
+	Modified   time.Time
+}
+
 type AuthFailure struct {
 	KeyHash     []byte
 	Failures    int32
@@ -133,6 +158,49 @@ type Inventory struct {
 	ModifiedByID                 *int64
 }
 
+type JobEvent struct {
+	ID         int64
+	JobID      int64
+	JobCreated time.Time
+	Counter    int64
+	Event      string
+	EventData  []byte
+	Failed     bool
+	Changed    bool
+	Uuid       string
+	ParentUuid string
+	HostID     *int64
+	HostName   string
+	Playbook   string
+	Play       string
+	Role       string
+	Task       string
+	Stdout     string
+	Verbosity  int64
+	StartLine  int64
+	EndLine    int64
+	Created    time.Time
+	Modified   time.Time
+}
+
+type JobHostSummary struct {
+	ID        int64
+	JobID     int64
+	HostID    *int64
+	HostName  string
+	Changed   int64
+	Dark      int64
+	Failures  int64
+	Ignored   int64
+	Ok        int64
+	Processed int64
+	Rescued   int64
+	Skipped   int64
+	Failed    bool
+	Created   time.Time
+	Modified  time.Time
+}
+
 type Organization struct {
 	ID                   int64
 	Name                 string
@@ -155,6 +223,31 @@ type ProjectSnapshot struct {
 	Digest       []byte
 	Created      time.Time
 	LastUsed     time.Time
+}
+
+type ProjectUpdateEvent struct {
+	ID         int64
+	JobID      int64
+	JobCreated time.Time
+	Counter    int64
+	Event      string
+	EventData  []byte
+	Failed     bool
+	Changed    bool
+	Uuid       string
+	ParentUuid string
+	HostID     *int64
+	HostName   string
+	Playbook   string
+	Play       string
+	Role       string
+	Task       string
+	Stdout     string
+	Verbosity  int64
+	StartLine  int64
+	EndLine    int64
+	Created    time.Time
+	Modified   time.Time
 }
 
 type RoleDefinition struct {
@@ -234,32 +327,33 @@ type Token struct {
 }
 
 type UnifiedJob struct {
-	ID              int64
-	Type            string
-	Name            string
-	Description     string
-	LaunchType      string
-	Status          string
-	Failed          bool
-	OrganizationID  *int64
-	Created         time.Time
-	Modified        time.Time
-	CreatedByID     *int64
-	ModifiedByID    *int64
-	Started         *time.Time
-	Finished        *time.Time
-	Elapsed         float64
-	CancelFlag      bool
-	CanceledOn      *time.Time
-	ExecutionNode   string
-	ControllerNode  string
-	WorkerID        *int64
-	WorkUnitID      string
-	JobArgs         string
-	JobCwd          string
-	JobEnv          json.RawMessage
-	JobExplanation  string
-	ResultTraceback string
+	ID               int64
+	Type             string
+	Name             string
+	Description      string
+	LaunchType       string
+	Status           string
+	Failed           bool
+	OrganizationID   *int64
+	Created          time.Time
+	Modified         time.Time
+	CreatedByID      *int64
+	ModifiedByID     *int64
+	Started          *time.Time
+	Finished         *time.Time
+	Elapsed          float64
+	CancelFlag       bool
+	CanceledOn       *time.Time
+	ExecutionNode    string
+	ControllerNode   string
+	WorkerID         *int64
+	WorkUnitID       string
+	JobArgs          string
+	JobCwd           string
+	JobEnv           json.RawMessage
+	JobExplanation   string
+	ResultTraceback  string
+	HostStatusCounts []byte
 }
 
 type User struct {

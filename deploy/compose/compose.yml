@@ -56,7 +56,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     # 停止時要中止執行中的 job 並釋放執行節點上的工作。
-    stop_grace_period: 45s
+    stop_grace_period: 60s
     depends_on:
       migrate:
         condition: service_completed_successfully

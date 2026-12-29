@@ -73,7 +73,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `migrate` 套用 migration；`serve` 不自動 migrate，schema 不是最新時拒絕啟動（ADR 0020）。
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
   - `--encryption-keys`（`PLAYCUE_ENCRYPTION_KEYS`）是加密機密欄位的金鑰（ADR 0043），`serve` 沒有金鑰或少了資料庫登記的金鑰時拒絕啟動。`secret reencrypt` 是更換金鑰的步驟，新增存放密文的資料表時要加入 `cmd/playcue/secret.go` 的 `reencrypt`。
-  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `runLeader`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數與超過保留天數的稽核紀錄，ADR 0042）。同一時間只需要一個副本做的工作加在 `runLeader` 中（`worker.go`）。`--receptor-*` 與 `--execution-nodes` 有設定時，worker 加入 mesh、排程並執行工作（ADR 0047）；mesh 節點自行停止時行程以錯誤結束。值是路徑的環境變數以 `_FILE` 結尾，與上面的 `<ENV>_FILE` 無關。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
+  - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `runLeader`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數，以及超過保留天數的稽核紀錄與工作，ADR 0042、0049）。同一時間只需要一個副本做的工作加在 `runLeader` 中（`worker.go`）。`--receptor-*` 與 `--execution-nodes` 有設定時，worker 加入 mesh、排程並執行工作（ADR 0047）；mesh 節點自行停止時行程以錯誤結束。值是路徑的環境變數以 `_FILE` 結尾，與上面的 `<ENV>_FILE` 無關。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
 - `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
@@ -109,16 +109,17 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 欄位依 AWX 的 `CharNullField`／`BooleanNullField` 接受 null（`StringField.NullAsEmpty`、`BoolField.NullAsFalse`；`is_system_auditor` 除外）；建立與 PUT 時有預設值的欄位（`description`、`max_hosts`）設為預設值，`is_superuser`、`is_system_auditor` 在 PUT 時保留原本的值。
     - `credential_types/`、`credentials/`（`credentials.go`，ADR 0044）：類型唯讀。建立 credential 時 `user`、`team`、`organization` 恰好一個，先檢查擁有者與權限，再驗證其他欄位；寫入以 `identityapi.Service.Write`（鎖住物件 → actor → 重新檢查）執行。PUT 沒有送出 `organization`、`inputs` 時保留原本的值。`users|teams|organizations/<id>/credentials/` 可以列出與建立。
     - `inventories/`、`hosts/`、`groups/`（`inventories.go`、`hosts.go`、`groups.go`，ADR 0045）：host 與 group 的寫入一律經過 `editInventory`（鎖住 inventory → actor → 重新檢查 `change_inventory`），可見範圍是 `rbac.VisibleThrough`。host 與 group 建立之後不能移到其他 inventory。`variable_data/`（PUT 與 PATCH 都取代全部）與 `script/` 以 `resource.RegisterSubView` 掛上。
+    - `joboutput.go`：各類型工作的事件、host 結果與 `stdout/`（ADR 0049），以 `registerJobOutput` 掛上，可見範圍來自工作的資源。
     - `execution_environments/`（`execution_environments.go`，ADR 0050）：權限以 `canManageEE` 檢查（全域的只有 superuser），指定 credential 時需要 `use_credential`。之後指向 execution environment 的欄位以 `rbac.CanViewObject` 檢查看不看得到。
   - `endpoint/`：controller API 與 gateway API 共用。每個 endpoint 以 `endpoint.Register(mux, pattern, endpoint.Endpoint{...})` 註冊，行為同 DRF 的 APIView：每個回應帶 `Allow`（依 Django 的方法順序），OPTIONS 回 metadata（`name`、`description`、`renders`、`parses`，有欄位時加 `actions`，列表加 `types`、`search_fields`、`max_page_size`），其他方法回 405。有 `Actions` 時必須設定 `OnError`（以呼叫端的 logger 處理錯誤），否則 `Register` 會 panic。
     - 預設需要驗證：沒有憑證回 401，驗證先於方法的檢查（沒有憑證時不支援的方法也是 401）。只有 `Anonymous: true` 的 endpoint（API 根路徑、ping）允許匿名；憑證錯誤或 CSRF 失敗時，匿名的 endpoint 也回 401／403。
     - token 的 scope 也在這裡檢查（`auth.Identity.Allows`）：`read` 的 token 送出寫入請求時回 403，先於方法的檢查；各資源不必處理。不經過 `endpoint.Register` 的寫入路徑要自行檢查。
     - 測試直接呼叫 mux 時，要以 `auth.NewContext` 放入已驗證的 `auth.State`，否則都是 401。
   - `resource/`：資源端點的共用 HTTP 層（ADR 0022）。`resource.Register` 依 `Resource[T]` 掛上列表（`<path>/`）與詳細頁（`<path>/<id 或 named URL>/`），`RegisterSubList` 掛上關聯子端點（GET 列出；POST `{"id": N}` associate、加 `"disassociate": true` 為 disassociate、沒有 id 時在父物件下建立）。`SubList.CanCreate` 決定子端點的 OPTIONS 是否列出 POST（依父物件），nil 時使用子資源的 `CanCreate`；欄位與列表不同時用 `Resource.DetailFields`、`SubList.Fields`；父物件看不到時 OPTIONS 也回 404。
-    - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。
+    - 資源只提供 `List`／`Count`（以 `query.Query` 查詢）、`ID`、`Render`，以及選用的 `Create`／`Update`／`Delete`；詳細頁、named URL 與子端點都透過 `List` 查詢，不要另外寫以 id 查詢的路徑。列表的內容要與詳細頁不同（例如截斷）時另外設定 `ListPage`。
     - RBAC 的可見範圍放在 `Resource.Visible`，由框架套用到所有讀取路徑；不要在 `List`／`Count` 中自行加條件。
     - 請求內容以 `Payload` 依 DRF serializer 的規則取值（`String`、`NullableString`、`Int`、`Bool`、`Ref`），錯誤訊息與 DRF 相同；最後以 `p.Err()` 取得 `*ValidationError`。
-    - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。`RegisterSubView` 是物件之下只有一個值的子端點（GET，選用 PUT、PATCH）。
+    - `SubList.Association` 另外提供 DAB 格式的 `associate/`、`disassociate/`；`RegisterListView` 是範圍由路徑決定的唯讀列表（不屬於某個資源的子端點）。`RegisterSubView` 是物件之下只有一個值的子端點（GET，選用 PUT、PATCH；不是 JSON 的內容用 `Serve`）。只有詳細頁的資源設定 `DetailOnly`。
     - 回傳 `*ValidationError`（與 `core.ValidationError` 是同一個型別）為 400、`ErrNotFound`（或 `core.ErrNotFound`）為 404（`{"detail": "Not found."}`）、`ErrPermissionDenied` 為 403、`core.ErrUnknownActor`（操作期間 actor 被刪除）為 401（驗證失效，`endpoint.WriteActorGone`：帶 `WWW-Authenticate`，detail 依驗證方式與下一個請求相同）、`*query.Error` 為 400／403，其他錯誤記錄後回 500。
     - `API` 設定兩套 API 的差異：`ControllerAPI`（每頁 25、非欄位錯誤的 key 為 `__all__`、AWX 的 OPTIONS metadata）、`GatewayAPI`（每頁 50、`non_field_errors`、DRF 的 `SimpleMetadata`：`actions` 只有有權限的 POST／PUT，欄位依 `Fields` 的順序）。
     - `*PermissionError` 為有內容的 403（`{"detail": ...}` 或欄位 → 訊息），`*BadRequestError` 為 400 的 `{"detail": ...}`（DRF 的 `ParseError`），`*MessagesError` 為 400 的訊息陣列（DRF 以字串建立的 `ValidationError`）。
@@ -158,6 +159,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
     - 角色的對象有限制（`rbac.CheckUserAssignee`／`CheckTeamAssignee`：要在 credential 的組織中），新增指派角色的路徑時也要呼叫。
   - `executionenv/`：execution environment（ADR 0050）。執行工作時以 `Service.Resolve` 決定使用哪一個、以 `Params` 取得 ansible-runner 的容器參數；`Params.Secrets` 要加進 `jobcontrol.Prepared.Secrets`，`*UnavailableError` 的訊息可以顯示給使用者（轉成 `jobcontrol.Failure`）。鎖的順序是組織 → credential → execution environment，刪除前以 `LockForDelete` 先鎖住以它為預設的組織。刪除組織會清除其他組織的欄位時，那些組織要加進 `LockOrganizationsForDelete` 一開始就鎖住。改為全域時以 `rbac.RemoveObjectAssignments` 刪除角色指派。
   - `job/`：各類型的工作共用的欄位與狀態轉換（ADR 0047），狀態一律經過這個套件寫入。建立時在同一個交易中依序呼叫 `Create`、寫入類型的資料、`Start`。
+    - 事件（ADR 0049）存在各類型的分割資料表，查詢時一定要加上 `EventsOf(j)`，才會只讀取一個分割。`Cleaner` 由負責者執行，依設定 `JOB_RETENTION_DAYS`（預設 120，0 為永久保留）刪除舊的工作與沒有工作的分割。修改事件的欄位時，三個資料表要一起改。
   - `inventory/`：靜態 inventory、host、group（ADR 0045）。host 與 group 的寫入在 `Service.Edit` 回傳的 `Edit` 上，它已鎖住 inventory，名稱、循環與 `max_hosts` 的檢查都依賴這個鎖。`ParseVariables` 依 PyYAML（YAML 1.1）的規則解析變數；變數不是機密，會出現在稽核紀錄中。`Service.Data` 產生給 ansible 的 inventory（inventory script 的格式，不是靜態檔案的格式，要以可執行的 script 提供）。
     - 稽核紀錄以 `Entry.Inventory` 記下所屬的 inventory，看得到 inventory 就看得到它的 host 與 group 的紀錄。
     - `parentSchema`（可以從 inventory 再走到組織）只給 host 與 group 使用，其他資源指向 inventory 的關聯只能有摘要的欄位。
@@ -171,7 +173,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `Leader.Run` 成為負責者時執行傳入的函式，失去身分時取消它的 ctx。可能短暫有兩個負責者，寫入要以資料列的鎖與狀態條件保護。
 - `internal/worker/`：worker 行程的登記與心跳（`workers` 表，一筆是一個行程，不是節點名稱）。`Worker.Session` 是登記期間的工作（`jobcontrol.Controller.Session`），被判定失聯時取消並以新的 id 重新登記；`Reaper.OnLost` 在刪除登記的交易中處理失聯的 worker 控制中的工作。判定之前先寫入 `worker_checks` 確認資料庫可以寫入；寫入失敗或資料庫的時間跳動後，重新等 60 秒才判定。時間一律以資料庫的時鐘計算。
 - `internal/scheduler/`：排程（ADR 0047），由負責者執行，在一個交易中把 `pending` 的工作指派到執行節點與 worker。某個工作可以使用哪些節點由 `Scheduler.Nodes` 決定（之後的 instance group）。
-- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。worker 目前連得到的執行節點（`receptor.Node.Watch` 以 ping 判斷）登記在 `workers.execution_nodes`，排程只指派到這些節點。
+- `internal/jobcontrol/`：worker 執行指派給它的工作（ADR 0047）。新增一種工作時實作 `Handler`，在 `cmd/playcue/worker.go` 加入；注入的機密要放在 `Prepared.Secrets`，寫入資料庫前才會遮蔽（遮蔽前要先經過 `job.Clean`，否則夾著 NUL 的機密會還原）；`Prepared.Hosts` 是 inventory 的 host，事件與結果才能關聯到它們。事件由 `eventWriter` 分批寫入，寫完才結束工作。`Sweeper` 清除失效的 worker 留在執行節點上的工作（ADR 0048）。worker 目前連得到的執行節點（`receptor.Node.Watch` 以 ping 判斷）登記在 `workers.execution_nodes`，排程只指派到這些節點。
 - `internal/secret/`：機密欄位的加密（ADR 0043）。`Keyring.Encrypt`／`Decrypt` 以 `Ref`（物件類型、id、欄位）綁定密文，所以要先有物件的 id 才能加密，並在寫入密文的交易中呼叫 `Encrypt`（在鎖住存放密文的資料列之前；金鑰已沒有登記時失敗），複製物件時要解密後重新加密。API 輸出機密欄位一律是 `secret.Placeholder`（`$encrypted$`），寫入這個值表示不變。明文與金鑰不可記錄，也不可放進錯誤訊息。
 - `internal/snapshot/`：project 快照（ADR 0007、0046）。`Store` 是共用的儲存（`Postgres`：gzip 壓縮的 tar 存成 large object，刪除資料列時由 trigger 一併刪除），`Cache` 是每個副本在本機磁碟的讀取快取。`Cache.Open` 回傳的 `Dir` 用完要 `Close`，內容只能經由 `Dir.FS()` 讀取：快照中的 symlink 來自使用者的 repo，以 `os.DirFS` 或路徑開啟會讀到控制平面的檔案。舊的快照由負責者刪除（設定 `PROJECT_SNAPSHOT_RETENTION`）。
 - `internal/tempdir/`：以檔案鎖標示使用中的暫存目錄，行程異常結束留下的由之後的 `New` 刪除。需要暫存檔時使用它，不要直接使用 `os.MkdirTemp`。

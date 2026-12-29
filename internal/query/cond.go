@@ -192,6 +192,9 @@ func Or(conds ...Cond) Cond { return orCond(conds) }
 // Not 回傳 c 不成立（或結果為 NULL）的條件。
 func Not(c Cond) Cond { return notCond{c} }
 
+// Through 回傳「rel 走到的資源中有符合 c 的」的條件，例如把父物件的可見範圍套用到它的子物件。
+func Through(rel *Relation, c Cond) Cond { return existsCond{rel, c} }
+
 // False 是恆假的條件，用來表示不會有任何結果（例如 ?type= 不符合）。
 func False() Cond { return constCond(false) }
 
