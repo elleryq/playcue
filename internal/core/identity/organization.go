@@ -19,14 +19,16 @@ type Organization struct {
 	Name        string `db:"name"`
 	Description string `db:"description"`
 	// MaxHosts 是組織可以管理的主機數上限，0 表示不限制（AWX 的 max_hosts）。
-	MaxHosts     int32     `db:"max_hosts"`
-	Created      time.Time `db:"created"`
-	Modified     time.Time `db:"modified"`
-	CreatedByID  *int64    `db:"created_by_id"`
-	ModifiedByID *int64    `db:"modified_by_id"`
+	MaxHosts int32 `db:"max_hosts"`
+	// DefaultEnvironmentID 是組織的 job 預設使用的 execution environment（ADR 0050）。
+	DefaultEnvironmentID *int64    `db:"default_environment_id"`
+	Created              time.Time `db:"created"`
+	Modified             time.Time `db:"modified"`
+	CreatedByID          *int64    `db:"created_by_id"`
+	ModifiedByID         *int64    `db:"modified_by_id"`
 }
 
-const organizationColumns = "{t}.id, {t}.name, {t}.description, {t}.max_hosts, " +
+const organizationColumns = "{t}.id, {t}.name, {t}.description, {t}.max_hosts, {t}.default_environment_id, " +
 	"{t}.created, {t}.modified, {t}.created_by_id, {t}.modified_by_id"
 
 var organizationConstraints = constraintErrors{
@@ -57,8 +59,11 @@ func (s *Service) CreateOrganization(ctx context.Context, actor *int64, o Organi
 	}
 	var out Organization
 	err := s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		if err := s.ShareDefaultEnvironment(ctx, o.DefaultEnvironmentID); err != nil {
+			return err
+		}
 		row, err := s.q.CreateOrganization(ctx, db.CreateOrganizationParams{
-			Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, ActorID: actor,
+			Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, DefaultEnvironmentID: o.DefaultEnvironmentID, ActorID: actor,
 		})
 		if err != nil {
 			return constraintError(err, organizationConstraints)
@@ -89,7 +94,22 @@ func (s *Service) ShareOrganization(ctx context.Context, id int64) error {
 	return err
 }
 
-// UpdateOrganization 以 o 的內容更新 id 為 o.ID 的組織。不存在時回傳 core.ErrNotFound。
+// ShareDefaultEnvironment 在交易中擋住 execution environment 被刪除，直到交易結束，給之後把它設為組織的預設時
+// 使用；id 為 nil 時不做任何事。不存在時回傳 default_environment 的欄位錯誤。要同時鎖住組織與使用者時，順序是
+// 組織、execution environment、使用者。
+func (s *Service) ShareDefaultEnvironment(ctx context.Context, id *int64) error {
+	if id == nil {
+		return nil
+	}
+	_, err := s.q.KeyShareExecutionEnvironment(ctx, *id)
+	if err = notFound(err); errors.Is(err, core.ErrNotFound) {
+		return core.FieldError("default_environment", invalidPK(*id))
+	}
+	return err
+}
+
+// UpdateOrganization 以 o 的內容更新 id 為 o.ID 的組織。不存在時回傳 core.ErrNotFound。修改 DefaultEnvironmentID
+// 之前要先呼叫 ShareDefaultEnvironment。
 func (s *Service) UpdateOrganization(ctx context.Context, actor *int64, o Organization) (Organization, error) {
 	if err := validateOrganization(&o); err != nil {
 		return Organization{}, err
@@ -101,7 +121,7 @@ func (s *Service) UpdateOrganization(ctx context.Context, actor *int64, o Organi
 			return err
 		}
 		row, err := s.q.UpdateOrganization(ctx, db.UpdateOrganizationParams{
-			ID: o.ID, Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, ActorID: actor,
+			ID: o.ID, Name: o.Name, Description: o.Description, MaxHosts: o.MaxHosts, DefaultEnvironmentID: o.DefaultEnvironmentID, ActorID: actor,
 		})
 		if err != nil {
 			return constraintError(notFound(err), organizationConstraints)
@@ -128,9 +148,13 @@ func OnDeleteOrganization(fn func(ctx context.Context, tx pgx.Tx, actor *int64, 
 // DeleteOrganization 刪除組織，組織下的團隊與其他物件一併刪除，各有一筆稽核紀錄。不存在時回傳
 // core.ErrNotFound。
 //
-// 先鎖組織、再依 id 的順序鎖它的團隊：鎖住組織後不會有團隊建立在或移到這個組織。
+// 先鎖組織、再依 id 的順序鎖它的團隊：鎖住組織後不會有團隊建立在或移到這個組織。刪除會清除其他組織的欄位
+// （見 LockOrganizationsForDelete），所以一開始就一起鎖住那些組織。
 func (s *Service) DeleteOrganization(ctx context.Context, actor *int64, id int64) error {
 	return s.inTx(ctx, func(tx pgx.Tx, s *Service) error {
+		if _, err := s.q.LockOrganizationsForDelete(ctx, id); err != nil {
+			return err
+		}
 		o, err := s.LockOrganization(ctx, id)
 		if err != nil {
 			return err

@@ -11,31 +11,46 @@ import (
 )
 
 const createOrganization = `-- name: CreateOrganization :one
-INSERT INTO organizations (name, description, max_hosts, created_by_id, modified_by_id)
-VALUES ($1, $2, $3, $4, $4)
-RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
+INSERT INTO organizations (name, description, max_hosts, default_environment_id, created_by_id, modified_by_id)
+VALUES ($1, $2, $3, $4, $5, $5)
+RETURNING id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id
 `
 
 type CreateOrganizationParams struct {
-	Name        string
-	Description string
-	MaxHosts    int32
-	ActorID     *int64
+	Name                 string
+	Description          string
+	MaxHosts             int32
+	DefaultEnvironmentID *int64
+	ActorID              *int64
 }
 
-func (q *Queries) CreateOrganization(ctx context.Context, arg CreateOrganizationParams) (Organization, error) {
+type CreateOrganizationRow struct {
+	ID                   int64
+	Name                 string
+	Description          string
+	MaxHosts             int32
+	DefaultEnvironmentID *int64
+	Created              time.Time
+	Modified             time.Time
+	CreatedByID          *int64
+	ModifiedByID         *int64
+}
+
+func (q *Queries) CreateOrganization(ctx context.Context, arg CreateOrganizationParams) (CreateOrganizationRow, error) {
 	row := q.db.QueryRow(ctx, createOrganization,
 		arg.Name,
 		arg.Description,
 		arg.MaxHosts,
+		arg.DefaultEnvironmentID,
 		arg.ActorID,
 	)
-	var i Organization
+	var i CreateOrganizationRow
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
 		&i.Description,
 		&i.MaxHosts,
+		&i.DefaultEnvironmentID,
 		&i.Created,
 		&i.Modified,
 		&i.CreatedByID,
@@ -253,20 +268,33 @@ func (q *Queries) ListUserOrganizationIDs(ctx context.Context, userID int64) ([]
 }
 
 const lockOrganization = `-- name: LockOrganization :one
-SELECT id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
+SELECT id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id
 FROM organizations WHERE id = $1 FOR UPDATE
 `
 
+type LockOrganizationRow struct {
+	ID                   int64
+	Name                 string
+	Description          string
+	MaxHosts             int32
+	DefaultEnvironmentID *int64
+	Created              time.Time
+	Modified             time.Time
+	CreatedByID          *int64
+	ModifiedByID         *int64
+}
+
 // 在交易中鎖住組織並回傳最新的內容，直到交易結束。用 FOR UPDATE 而不是 FOR NO KEY UPDATE：之後修改
 // 名稱時不必升級鎖，避免與先以 KEY SHARE 鎖住組織、再鎖住使用者的角色指派互相等待（ADR 0031）。
-func (q *Queries) LockOrganization(ctx context.Context, id int64) (Organization, error) {
+func (q *Queries) LockOrganization(ctx context.Context, id int64) (LockOrganizationRow, error) {
 	row := q.db.QueryRow(ctx, lockOrganization, id)
-	var i Organization
+	var i LockOrganizationRow
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
 		&i.Description,
 		&i.MaxHosts,
+		&i.DefaultEnvironmentID,
 		&i.Created,
 		&i.Modified,
 		&i.CreatedByID,
@@ -303,6 +331,38 @@ func (q *Queries) LockOrganizationTeams(ctx context.Context, organizationID int6
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockOrganizationsForDelete = `-- name: LockOrganizationsForDelete :many
+SELECT o.id FROM organizations o
+WHERE o.id = $1
+    OR o.default_environment_id IN (SELECT e.id FROM execution_environments e WHERE e.organization_id = $1)
+    OR o.id IN (SELECT e.organization_id FROM execution_environments e JOIN credentials c ON c.id = e.credential_id
+                WHERE c.organization_id = $1)
+ORDER BY o.id FOR UPDATE
+`
+
+// 刪除組織之前，依 id 的順序一次鎖住它與受影響的組織：以它的 execution environment 為預設的，以及有
+// execution environment 使用它的 credential 的。刪除時會清除這些欄位；之後才鎖住會與修改那些組織的請求，
+// 或同時刪除它們的請求互相等待。
+func (q *Queries) LockOrganizationsForDelete(ctx context.Context, id int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockOrganizationsForDelete, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -411,33 +471,49 @@ func (q *Queries) ShareLockUser(ctx context.Context, id int64) (int64, error) {
 
 const updateOrganization = `-- name: UpdateOrganization :one
 UPDATE organizations
-SET name = $1, description = $2, max_hosts = $3, modified = now(), modified_by_id = $4
-WHERE id = $5
-RETURNING id, name, description, max_hosts, created, modified, created_by_id, modified_by_id
+SET name = $1, description = $2, max_hosts = $3,
+    default_environment_id = $4, modified = now(), modified_by_id = $5
+WHERE id = $6
+RETURNING id, name, description, max_hosts, default_environment_id, created, modified, created_by_id, modified_by_id
 `
 
 type UpdateOrganizationParams struct {
-	Name        string
-	Description string
-	MaxHosts    int32
-	ActorID     *int64
-	ID          int64
+	Name                 string
+	Description          string
+	MaxHosts             int32
+	DefaultEnvironmentID *int64
+	ActorID              *int64
+	ID                   int64
 }
 
-func (q *Queries) UpdateOrganization(ctx context.Context, arg UpdateOrganizationParams) (Organization, error) {
+type UpdateOrganizationRow struct {
+	ID                   int64
+	Name                 string
+	Description          string
+	MaxHosts             int32
+	DefaultEnvironmentID *int64
+	Created              time.Time
+	Modified             time.Time
+	CreatedByID          *int64
+	ModifiedByID         *int64
+}
+
+func (q *Queries) UpdateOrganization(ctx context.Context, arg UpdateOrganizationParams) (UpdateOrganizationRow, error) {
 	row := q.db.QueryRow(ctx, updateOrganization,
 		arg.Name,
 		arg.Description,
 		arg.MaxHosts,
+		arg.DefaultEnvironmentID,
 		arg.ActorID,
 		arg.ID,
 	)
-	var i Organization
+	var i UpdateOrganizationRow
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
 		&i.Description,
 		&i.MaxHosts,
+		&i.DefaultEnvironmentID,
 		&i.Created,
 		&i.Modified,
 		&i.CreatedByID,

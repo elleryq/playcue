@@ -12,6 +12,8 @@ const (
 	TypeTeam         = "team"
 	TypeCredential   = "credential"
 	TypeInventory    = "inventory"
+
+	TypeExecutionEnvironment = "execution_environment"
 )
 
 // PlatformAuditor 是內建的全域角色，擁有所有物件的 view permission。
@@ -41,12 +43,19 @@ const (
 	UseInventory       = "use_inventory"
 	AdhocInventory     = "adhoc_inventory"
 	UpdateInventory    = "update_inventory"
+
+	// 沒有 view：看得到組織就看得到它的 execution environment（ADR 0050）。
+	AddExecutionEnvironment    = "add_execution_environment"
+	ChangeExecutionEnvironment = "change_execution_environment"
+	DeleteExecutionEnvironment = "delete_execution_environment"
 )
 
 // resourceType 是一種 RBAC 物件。父資源上的角色涵蓋子資源（ADR 0025）。
 type resourceType struct {
 	name string
-	// service 是 API 的 slug（<service>.<name>）的前半，同 DAB：組織與團隊是 shared，
+	// model 是 API 的 slug 與 permission 中的名稱（DAB 的 model 名稱，沒有底線），空字串時同 name。
+	model string
+	// service 是 API 的 slug（<service>.<model>）的前半，同 DAB：組織與團隊是 shared，
 	// controller 的資源是 awx。
 	service string
 	// table 是資料表名稱，用於確認物件存在與取得父物件。
@@ -54,7 +63,8 @@ type resourceType struct {
 	// parent 是父資源類型，沒有時為空字串；parentColumn 是指向父物件的欄位。
 	parent       string
 	parentColumn string
-	// actions 是 add 以外的動作。add_<name> 由父資源上的角色（或全域）授予。
+	// actions 是 add 以外的動作。add_<name> 由父資源上的角色（或全域）授予。沒有 view 的類型看得到父物件就看得到，
+	// 沒有父物件的所有人都看得到（AWX 的 execution environment，見 viewableSQL）。
 	actions []string
 }
 
@@ -79,10 +89,29 @@ var types = map[string]*resourceType{
 		name: TypeInventory, service: "awx", table: "inventories", parent: TypeOrganization, parentColumn: "organization_id",
 		actions: []string{"view", "change", "delete", "use", "adhoc", "update"},
 	},
+	// organization_id 是 NULL 時是全域的（ADR 0050）。
+	TypeExecutionEnvironment: {
+		name: TypeExecutionEnvironment, model: "executionenvironment", service: "awx", table: "execution_environments",
+		parent: TypeOrganization, parentColumn: "organization_id", actions: []string{"change", "delete"},
+	},
+}
+
+// modelName 是 API 中的名稱。
+func (t *resourceType) modelName() string { return cmp.Or(t.model, t.name) }
+
+// hasView 回傳資源類型有沒有 view permission。
+func (t *resourceType) hasView() bool { return slices.Contains(t.actions, "view") }
+
+// viewPermission 是決定看不看得到物件的 permission：資源的 view，沒有時是父資源的。
+func (t *resourceType) viewPermission() string {
+	if t.hasView() {
+		return "view_" + t.name
+	}
+	return "view_" + t.parent
 }
 
 // typeOrder 是列出資源類型的順序。
-var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential, TypeInventory}
+var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential, TypeInventory, TypeExecutionEnvironment}
 
 // ContentTypes 回傳所有的資源類型。
 func ContentTypes() []string { return slices.Clone(typeOrder) }
@@ -123,29 +152,40 @@ func permissionType(perm string) *resourceType {
 // 不認得的類型（較新版本的 migration 加入）原樣回傳。
 func ContentTypeSlug(contentType string) string {
 	if t := types[contentType]; t != nil {
-		return t.service + "." + t.name
+		return t.service + "." + t.modelName()
 	}
 	return contentType
 }
 
 // ParseContentTypeSlug 是 ContentTypeSlug 的反向；不是已知的類型時 ok 為 false。
 func ParseContentTypeSlug(slug string) (contentType string, ok bool) {
-	_, name, _ := strings.Cut(slug, ".")
-	return name, types[name] != nil && ContentTypeSlug(name) == slug
+	for _, name := range typeOrder {
+		if ContentTypeSlug(name) == slug {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // PermissionSlug 回傳 permission 在 API 上的表示，例如 shared.view_team。不認得的 permission 原樣回傳。
 func PermissionSlug(perm string) string {
 	if t := permissionType(perm); t != nil {
-		return t.service + "." + perm
+		action, _, _ := strings.Cut(perm, "_")
+		return t.service + "." + action + "_" + t.modelName()
 	}
 	return perm
 }
 
 // ParsePermissionSlug 是 PermissionSlug 的反向；不是已知的 permission 時 ok 為 false。
 func ParsePermissionSlug(slug string) (perm string, ok bool) {
-	_, perm, _ = strings.Cut(slug, ".")
-	return perm, permissionType(perm) != nil && PermissionSlug(perm) == slug
+	for _, name := range typeOrder {
+		for _, p := range Permissions(name) {
+			if PermissionSlug(p) == slug {
+				return p, true
+			}
+		}
+	}
+	return "", false
 }
 
 // PermissionSlugs 回傳 perms 的 slug，依資源類型、permission 的名稱排序（DABPermission 的 ordering）。
@@ -188,7 +228,9 @@ func AllowedPermissions(contentType string) map[string][]string {
 	allowed := map[string][]string{}
 	if contentType == "" {
 		for _, name := range typeOrder {
-			allowed[name] = []string{"view_" + name}
+			if types[name].hasView() {
+				allowed[name] = []string{"view_" + name}
+			}
 		}
 		return allowed
 	}
@@ -219,7 +261,9 @@ type ManagedRole struct {
 func ManagedRoles() []ManagedRole {
 	var auditor []string
 	for _, name := range typeOrder {
-		auditor = append(auditor, "view_"+name)
+		if types[name].hasView() {
+			auditor = append(auditor, "view_"+name)
+		}
 	}
 	var orgAdmin []string
 	for _, perms := range AllowedPermissions(TypeOrganization) {
@@ -262,6 +306,14 @@ func ManagedRoles() []ManagedRole {
 		{
 			OrganizationInventoryAdmin, "Has all permissions to inventories within an organization",
 			TypeOrganization, sorted(append(Permissions(TypeInventory), ViewOrganization)),
+		},
+		{
+			ExecutionEnvironmentAdmin, "Has all permissions to a single execution environment",
+			TypeExecutionEnvironment, sorted(AllowedPermissions(TypeExecutionEnvironment)[TypeExecutionEnvironment]),
+		},
+		{
+			OrganizationExecutionEnvironmentAdmin, "Has all permissions to execution environments within an organization",
+			TypeOrganization, sorted(append(Permissions(TypeExecutionEnvironment), ViewOrganization)),
 		},
 	}
 }

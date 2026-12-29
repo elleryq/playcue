@@ -92,6 +92,8 @@ var objectPaths = map[string]string{
 	rbac.TypeTeam:         "teams",
 	rbac.TypeCredential:   "credentials",
 	rbac.TypeInventory:    "inventories",
+
+	rbac.TypeExecutionEnvironment: "execution_environments",
 }
 
 // kind 是指派的對象（使用者或團隊）不同的部分。

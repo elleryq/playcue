@@ -530,6 +530,74 @@
                   - r7 is changed
                   - r8 is not changed
 
+            # execution environment（ADR 0050）
+            - name: 建立 registry 的 credential
+              awx.awx.credential:
+                name: "{{ p }}-registry"
+                organization: "{{ p }}-org"
+                credential_type: Container Registry
+                inputs: {host: registry.example.com, username: puller, password: "{{ plain_password }}"}
+            - name: 建立 execution environment
+              awx.awx.execution_environment: &ee
+                name: "{{ p }}-ee"
+                image: registry.example.com/ee:1
+                organization: "{{ p }}-org"
+                credential: "{{ p }}-registry"
+                pull: always
+              register: r
+            - name: 再次建立 execution environment（沒有變更）
+              awx.awx.execution_environment: *ee
+              register: r2
+            - name: 修改 execution environment
+              awx.awx.execution_environment: &ee_changed
+                name: "{{ p }}-ee"
+                image: registry.example.com/ee:2
+                organization: "{{ p }}-org"
+                pull: missing
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.execution_environment: *ee_changed
+              register: r4
+            - name: 設為組織的預設
+              awx.awx.organization: &org_ee
+                name: "{{ p }}-org"
+                default_environment: "{{ p }}-ee"
+              register: r5
+            - name: 再次設為組織的預設（沒有變更）
+              awx.awx.organization: *org_ee
+              register: r6
+            - name: 指派 execution environment 的角色給組織的成員
+              awx.awx.role_user_assignment:
+                role_definition: ExecutionEnvironment Admin
+                user: "{{ p }}-member"
+                object_id: "{{ r.id }}"
+              register: r7
+            - name: 建立全域的 execution environment
+              awx.awx.execution_environment:
+                name: "{{ p }}-global"
+                image: quay.io/ansible/awx-ee:latest
+              register: r8
+            - name: 刪除 execution environment
+              awx.awx.execution_environment:
+                name: "{{ p }}-{{ item }}"
+                image: x
+                state: absent
+              loop: [ee, global]
+              register: r9
+            - name: 檢查 execution environment
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r.id == r3.id
+                  - r5 is changed
+                  - r6 is not changed
+                  - r7 is changed
+                  - r8 is changed
+                  - r9.results | selectattr('changed') | length == 2
+
             # token
             - name: 建立 read token
               awx.awx.token:

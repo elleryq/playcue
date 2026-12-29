@@ -44,3 +44,21 @@ var Schema = &query.Schema{
 	Search: []string{"name", "description"},
 	Order:  []string{"name"},
 }
+
+// refSchema 是經過關聯篩選 credential 時可以使用的欄位：只有 summary_fields 中的欄位，不再有關聯（ADR 0037）。
+var refSchema = &query.Schema{
+	Model: "Credential", Type: "credential", Table: "credentials {t}",
+	Fields: []query.Field{
+		{Name: "id", Column: "{t}.id", Type: query.Int},
+		{Name: "name", Column: "{t}.name", Type: query.String},
+		{Name: "description", Column: "{t}.description", Type: query.String},
+	},
+}
+
+// Ref 回傳指向 credential 的關聯欄位，column 是外鍵欄位。以 EXISTS 指向 credential 的關聯都要使用它。
+func Ref(name, column string) query.Field {
+	return query.Field{
+		Name: name, Column: "{t}." + column, Type: query.Ref,
+		Relation: &query.Relation{Schema: refSchema, From: "credentials {r}", Where: "{r}.id = {t}." + column},
+	}
+}

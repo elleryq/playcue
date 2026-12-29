@@ -47,6 +47,15 @@ var (
 			{Name: "description", Column: "{t}.description", Type: query.String},
 		},
 	}
+	environmentRefSchema = &query.Schema{
+		Model: "ExecutionEnvironment", Type: "execution_environment", Table: "execution_environments {t}",
+		Fields: []query.Field{
+			{Name: "id", Column: "{t}.id", Type: query.Int},
+			{Name: "name", Column: "{t}.name", Type: query.String},
+			{Name: "description", Column: "{t}.description", Type: query.String},
+			{Name: "image", Column: "{t}.image", Type: query.String},
+		},
+	}
 	teamRefSchema = &query.Schema{
 		Model: "Team", Type: "team", Table: "teams {t}",
 		Fields: []query.Field{
@@ -104,6 +113,13 @@ func init() {
 			{Name: "name", Column: "{t}.name", Type: query.String},
 			{Name: "description", Column: "{t}.description", Type: query.String},
 			{Name: "max_hosts", Column: "{t}.max_hosts", Type: query.Int},
+			// 看得到組織不表示看得到其他組織的 execution environment，但摘要中有這些欄位（ADR 0037）。
+			{
+				Name: "default_environment", Column: "{t}.default_environment_id", Type: query.Ref,
+				Relation: &query.Relation{
+					Schema: environmentRefSchema, From: "execution_environments {r}", Where: "{r}.id = {t}.default_environment_id",
+				},
+			},
 			{Name: "created", Column: "{t}.created", Type: query.Time},
 			{Name: "modified", Column: "{t}.modified", Type: query.Time},
 			UserRef("created_by", "created_by_id"),
