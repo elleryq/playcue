@@ -209,6 +209,7 @@ func (e *contentError) Error() string { return e.msg }
 // extract 把 zr 中安裝的 role 與 collection 解開到 root，其他的內容略過。內容來自執行節點，不可信任。
 func extract(ctx context.Context, root *os.Root, zr *zip.Reader, max limits) error {
 	left := max
+	dirs := map[string]bool{} // 已經計算過的目錄，包含沒有列在 zip 中的上層目錄
 	for _, f := range zr.File {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -222,7 +223,20 @@ func extract(ctx context.Context, root *os.Root, zr *zip.Reader, max limits) err
 		if !fs.ValidPath(name) || !nested && !mode.IsDir() {
 			return &contentError{fmt.Sprintf("invalid path %q", f.Name)}
 		}
-		if left.files--; left.files < 0 {
+		if len(name) > maxPath {
+			return &contentError{"a path is too long"}
+		}
+		dir := path.Dir(name)
+		if mode.IsDir() {
+			dir = name
+		} else {
+			left.files--
+		}
+		for ; dir != "." && !dirs[dir]; dir = path.Dir(dir) {
+			dirs[dir] = true
+			left.files--
+		}
+		if left.files < 0 {
 			return &contentError{fmt.Sprintf("there are more than %d files", max.files)}
 		}
 		if err := extractFile(root, name, mode, f, &left.size); err != nil {
@@ -240,8 +254,11 @@ func extract(ctx context.Context, root *os.Root, zr *zip.Reader, max limits) err
 
 var errTooLarge = errors.New("the content is too large")
 
-// maxLink 是 symlink 目標的長度上限。
-const maxLink = 4096
+// 路徑與 symlink 目標的長度上限。
+const (
+	maxPath = 4096
+	maxLink = 4096
+)
 
 func extractFile(root *os.Root, name string, mode fs.FileMode, f *zip.File, left *int64) (err error) {
 	if mode.IsDir() {
@@ -263,7 +280,7 @@ func extractFile(root *os.Root, name string, mode fs.FileMode, f *zip.File, left
 		if err != nil {
 			return err
 		}
-		if len(target) > maxLink {
+		if *left -= int64(len(target)); len(target) > maxLink || *left < 0 {
 			return errTooLarge
 		}
 		return root.Symlink(string(target), name)

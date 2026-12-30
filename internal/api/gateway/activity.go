@@ -28,6 +28,8 @@ var activitySlugs = [][2]string{
 	{audit.TypeGroup, "awx.group"},
 	{audit.TypeSetting, "shared.setting"},
 	{audit.TypeExecutionEnvironment, "awx.executionenvironment"},
+	{audit.TypeProject, "awx.project"},
+	{audit.TypeProjectUpdate, "awx.projectupdate"},
 }
 
 // activitySlug 回傳物件類型的 slug；不認得的類型（較新的版本寫入）原樣回傳。

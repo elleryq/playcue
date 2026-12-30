@@ -4,8 +4,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"io/fs"
@@ -24,6 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/credential"
@@ -89,7 +93,7 @@ func newEnv(t *testing.T) *env {
 	e.repo = filepath.Join(root, "demo.git")
 	must(t, os.Mkdir(e.repo, 0o755))
 	e.git("init", "-q", "-b", "main", ".")
-	backend, err := exec.Command("git", "--exec-path").Output()
+	backend, err := exec.CommandContext(t.Context(), "git", "--exec-path").Output()
 	must(t, err)
 	srv := httptest.NewServer(&cgi.Handler{
 		Path: filepath.Join(strings.TrimSpace(string(backend)), "git-http-backend"),
@@ -114,7 +118,7 @@ func (e *env) tx(f func(ctx context.Context, tx pgx.Tx) error) {
 
 func (e *env) git(args ...string) string {
 	e.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(e.Context(), "git", args...)
 	cmd.Dir = e.repo
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
@@ -388,14 +392,16 @@ func TestExtract(t *testing.T) {
 		"duplicate":     {[][2]string{{"requirements_roles/a", "1"}, {"requirements_roles/a", "2"}}, "more than once"},
 		"through link":  {[][2]string{{"@requirements_roles/a", "/tmp"}, {"requirements_roles/a/b", "2"}}, "extract"},
 		"too large":     {[][2]string{{"requirements_roles/a", strings.Repeat("x", 11)}}, "larger than 10 bytes"},
-		"too many":      {[][2]string{{"requirements_roles/a", ""}, {"requirements_roles/b", ""}, {"requirements_roles/c", ""}, {"requirements_roles/d", ""}}, "more than 3 files"},
+		"too many":      {[][2]string{{"requirements_roles/a", ""}, {"requirements_roles/b", ""}, {"requirements_roles/c", ""}, {"requirements_roles/d", ""}}, "more than 4 files"},
+		"deep":          {[][2]string{{"requirements_roles/a/b/c/d", ""}}, "more than 4 files"},
+		"long link":     {[][2]string{{"@requirements_roles/a", strings.Repeat("x", 11)}}, "larger than 10 bytes"},
 		"other ignored": {[][2]string{{"stdout", strings.Repeat("x", 11)}, {"requirements_roles/a", "1"}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, err := os.OpenRoot(t.TempDir())
 			must(t, err)
 			defer func() { _ = root.Close() }()
-			err = extract(t.Context(), root, archive(t, c.entries...), limits{size: 10, files: 3})
+			err = extract(t.Context(), root, archive(t, c.entries...), limits{size: 10, files: 4})
 			if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
 				t.Errorf("error = %v, want %q", err, c.want)
 			}
@@ -438,9 +444,25 @@ func TestCompatInstall(t *testing.T) {
 		"requirements.yml":       "collections:\n  - {source: ./coll, type: dir}\n",
 		"roles/requirements.yml": "- {src: " + roleRepo + ", scm: git, version: main, name: demo_role}\n",
 	})
-	e.exec("UPDATE projects SET scm_branch = 'project'")
+	// 私鑰載入 ssh-agent 之後就刪除，collection 中的 symlink 讀不到它。
+	must(t, os.Symlink("../../env/ssh_key", filepath.Join(e.repo, "coll", "leak")))
+	e.commit(nil)
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	must(t, err)
+	block, err := ssh.MarshalPrivateKey(key, "")
+	must(t, err)
+	private := string(pem.EncodeToMemory(block))
+	var typ int64
+	must(t, e.pool.QueryRow(t.Context(), "SELECT id FROM credential_types WHERE namespace = 'scm'").Scan(&typ))
+	cred, err := e.h.Credentials.Create(t.Context(), nil, credential.Credential{Name: "key", OrganizationID: &e.org, CredentialTypeID: typ},
+		credential.Inputs{"ssh_key_data": private}, 0)
+	must(t, err)
+	e.exec("UPDATE projects SET scm_branch = 'project', credential_id = $1", cred.ID)
 	u, p, err := e.prepare(t.Context())
 	must(t, err)
+	if !slices.Contains(p.Secrets, private) {
+		t.Error("the private key is not masked")
+	}
 	for _, k := range []string{"process_isolation", "process_isolation_executable", "container_image", "container_options"} {
 		delete(p.Job.Kwargs, k) // 直接在本機執行，不使用容器
 	}
@@ -466,8 +488,8 @@ func TestCompatInstall(t *testing.T) {
 		}
 	}
 	for name := range f {
-		if strings.Contains(name, "/tmp/") {
-			t.Errorf("temporary file %s", name)
+		if strings.Contains(name, "/tmp/") || strings.Contains(f[name], "PRIVATE KEY") {
+			t.Errorf("unexpected file %s", name)
 		}
 	}
 }

@@ -147,7 +147,7 @@ func (s *Server) listOrganizations(ctx context.Context, q *query.Query, limit, o
 
 func renderOrganization(c *resource.Context, o organization) any {
 	rel := related(c, "organizations", resource.NamedURL([]string{o.Name}), o.CreatedByID, o.ModifiedByID)
-	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "credentials", "inventories", eePath, "activity_stream")...)
+	rel = append(rel, sub(c, "organizations", o.ID, "users", "admins", "teams", "credentials", "projects", "inventories", eePath, "activity_stream")...)
 	if o.DefaultEnvironmentID != nil {
 		rel = append(rel, link{"default_environment", c.URL(eePath, *o.DefaultEnvironmentID)})
 	}

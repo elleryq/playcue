@@ -598,6 +598,102 @@
                   - r8 is changed
                   - r9.results | selectattr('changed') | length == 2
 
+            # project（ADR 0052）。測試環境沒有 worker，update 停在 pending，所以都不等待（wait: false），以取消結束。
+            - name: 建立 Source Control 的 credential
+              awx.awx.credential:
+                name: "{{ p }}-scm"
+                organization: "{{ p }}-org"
+                credential_type: Source Control
+                inputs: {username: git, password: "{{ plain_password }}"}
+            - name: 建立 project
+              awx.awx.project: &project
+                name: "{{ p }}-project"
+                organization: "{{ p }}-org"
+                scm_type: git
+                scm_url: https://git.example.com/repo.git
+                scm_branch: main
+                credential: "{{ p }}-scm"
+                scm_update_on_launch: true
+                scm_update_cache_timeout: 60
+                wait: false
+              register: r
+            - name: 再次建立 project（沒有變更）
+              awx.awx.project: *project
+              register: r2
+            - name: 修改 project
+              awx.awx.project: &project_changed
+                name: "{{ p }}-project"
+                organization: "{{ p }}-org"
+                scm_type: git
+                scm_url: https://git.example.com/repo.git
+                scm_branch: dev
+                allow_override: true
+                timeout: 300
+                wait: false
+              register: r3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.project: *project_changed
+              register: r4
+            - name: 啟動 project update
+              awx.awx.project_update:
+                name: "{{ p }}-project"
+                organization: "{{ p }}-org"
+                wait: false
+              register: r5
+            - name: 指派 project 的角色給組織的成員
+              awx.awx.role_user_assignment:
+                role_definition: Project Use
+                user: "{{ p }}-member"
+                object_id: "{{ r.id }}"
+              register: r6
+            - name: 有還沒結束的 update 時不能刪除 project
+              awx.awx.project: &project_absent
+                name: "{{ p }}-project"
+                organization: "{{ p }}-org"
+                state: absent
+              register: r7
+              failed_when: r7 is not failed
+            - name: 讀取 project update
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/projects/{{ r.id }}/project_updates/?order_by=id"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password }}"
+                force_basic_auth: true
+              register: updates
+            - name: 取消 project update
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}{{ item.related.cancel }}"
+                method: POST
+                status_code: 202
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password }}"
+                force_basic_auth: true
+              loop: "{{ updates.json.results }}"
+              loop_control: {label: "{{ item.id }}"}
+            - name: 刪除 project
+              awx.awx.project: *project_absent
+              register: r8
+            - name: 再次刪除 project（沒有變更）
+              awx.awx.project: *project_absent
+              register: r9
+            - name: 檢查 project
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is not changed
+                  - r.id == r3.id
+                  - r5 is changed
+                  - r5.status == 'pending'
+                  - r6 is changed
+                  - r7.msg is search('being used by running jobs')
+                  # 建立、修改分支與 project_update 各啟動一次。
+                  - updates.json.results | map(attribute='scm_branch') | list == ['main', 'dev', 'dev']
+                  - updates.json.results[-1].id == r5.id
+                  - r8 is changed
+                  - r9 is not changed
+
             # token
             - name: 建立 read token
               awx.awx.token:
@@ -962,6 +1058,21 @@
           module_defaults: *admin
           ignore_errors: true
           block:
+            - name: 查詢還沒結束的 project update（失敗時）
+              ansible.builtin.uri: &active_updates
+                url: "{{ playcue_url }}/api/v2/project_updates/?status=pending&project__name={{ p }}-project"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password }}"
+                force_basic_auth: true
+              register: updates
+            - name: 取消 project update，才能刪除組織（失敗時）
+              ansible.builtin.uri:
+                <<: *active_updates
+                url: "{{ playcue_url }}{{ item.related.cancel }}"
+                method: POST
+                status_code: 202
+              loop: "{{ updates.json.results | default([]) }}"
+              loop_control: {label: "{{ item.id }}"}
             - name: 刪除使用者（失敗時）
               awx.awx.user:
                 username: "{{ item }}"

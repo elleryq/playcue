@@ -17,8 +17,10 @@ import (
 	"github.com/elleryq/playcue/internal/api/apitest"
 	"github.com/elleryq/playcue/internal/api/controller"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/job"
+	"github.com/elleryq/playcue/internal/core/project"
 )
 
 type outputEnv struct {
@@ -32,7 +34,8 @@ func newOutputEnv(t *testing.T) *outputEnv {
 	t.Helper()
 	e := &outputEnv{Env: apitest.New(t), mux: http.NewServeMux(), hosts: map[string]int64{}}
 	s := &controller.Server{
-		DB: e.Pool, RBAC: e.RBAC, Users: e.IDs, Settings: e.Settings, Credentials: e.Credentials, Logger: slog.New(slog.DiscardHandler),
+		DB: e.Pool, RBAC: e.RBAC, Users: e.IDs, Settings: e.Settings, Credentials: e.Credentials,
+		Projects: project.New(e.Pool), Environments: executionenv.New(e.Pool, e.Credentials, e.Settings), Logger: slog.New(slog.DiscardHandler),
 	}
 	s.Register(e.mux, "/api/v2/")
 	s.RegisterTestJobs(e.mux, "/api/v2/")
@@ -59,6 +62,13 @@ func (e *outputEnv) run(typ job.Type, inputs ...job.EventInput) job.Job {
 	err := pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) (err error) {
 		if j, err = job.Create(ctx, tx, nil, job.Params{Type: typ, Name: "demo", OrganizationID: &e.OrgA.ID}); err != nil {
 			return err
+		}
+		if typ == job.TypeProjectUpdate {
+			if _, err = tx.Exec(ctx, `WITH p AS (INSERT INTO projects (name, organization_id, scm_url) VALUES ('demo', $2, 'https://git.example.com/r')
+				RETURNING *) INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, timeout)
+				SELECT $1, id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, timeout FROM p`, j.ID, e.OrgA.ID); err != nil {
+				return err
+			}
 		}
 		if err = job.Start(ctx, tx, j.ID); err != nil {
 			return err
@@ -224,6 +234,10 @@ func TestOtherJobEvents(t *testing.T) {
 	e := newOutputEnv(t)
 	update := e.run(job.TypeProjectUpdate, playbookRun()...)
 	command := e.run(job.TypeAdHocCommand, playbookRun()...)
+	m := apitest.Want(t, e.get(e.AdminA, "/api/v2/project_updates/"+apitest.ID(update.ID)+"/"), http.StatusOK)
+	if c := m["playbook_counts"].(map[string]any); c["play_count"] != 1.0 || c["task_count"] != 1.0 {
+		t.Errorf("playbook_counts = %v", c)
+	}
 
 	for _, p := range []string{"/api/v2/project_updates/" + apitest.ID(update.ID), "/api/v2/ad_hoc_commands/" + apitest.ID(command.ID)} {
 		for _, sub := range []string{"/events/", "/stdout/?format=txt"} {
@@ -245,7 +259,7 @@ func TestOtherJobEvents(t *testing.T) {
 	}
 
 	rec = e.get(e.AdminA, "/api/v2/ad_hoc_commands/"+apitest.ID(command.ID)+"/events/")
-	m := apitest.Want(t, rec, http.StatusOK)
+	m = apitest.Want(t, rec, http.StatusOK)
 	last := m["results"].([]any)[3].(map[string]any) // 預設由新到舊
 	if last["event"] != "playbook_on_play_start" || len(last["stdout"].(string)) > 1100 {
 		t.Errorf("first ad hoc event = %v", last)

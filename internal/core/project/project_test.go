@@ -264,7 +264,7 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-func TestSendsCredentialElsewhere(t *testing.T) {
+func TestRedirectsCredential(t *testing.T) {
 	with := func(url string, cred *int64) Project {
 		s := gitSettings(url)
 		s.CredentialID = cred
@@ -275,16 +275,14 @@ func TestSendsCredentialElsewhere(t *testing.T) {
 		cur, next Project
 		want      bool
 	}{
-		{with("https://a/x", one), with("https://a/y", one), false},
-		{with("https://a/x", one), with("https://a:443/x", one), false},
+		{with("https://a/x", one), with("https://a/x", new(int64(1))), false},
+		{with("https://a/x", one), with("https://a/y", one), true},
 		{with("https://a/x", one), with("https://b/x", one), true},
-		{with("https://a/x", one), with("http://a/x", one), true},
-		{with("git@a:x", one), with("git@b:x", one), true},
 		{with("https://a/x", nil), with("https://b/x", nil), false},
 		{with("https://a/x", one), with("https://b/x", nil), false},
 		{with("https://a/x", one), with("https://b/x", new(int64(2))), false}, // 新的 credential 另外檢查
 	} {
-		if got := SendsCredentialElsewhere(c.cur, c.next); got != c.want {
+		if got := RedirectsCredential(c.cur, c.next); got != c.want {
 			t.Errorf("%s → %s = %v", c.cur.SCMURL, c.next.SCMURL, got)
 		}
 	}

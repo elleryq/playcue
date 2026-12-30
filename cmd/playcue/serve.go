@@ -19,6 +19,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
@@ -47,6 +48,9 @@ type ServeCmd struct {
 	NodeName string `help:"Node name reported by the API (default: hostname)." env:"PLAYCUE_NODE_NAME" placeholder:"NAME"`
 	// 預設與 AWX 相同帶 Secure；以 HTTP 測試時關閉（ADR 0024）。
 	SessionCookieSecure bool `help:"Set the Secure attribute on the session cookie." env:"PLAYCUE_SESSION_COOKIE_SECURE" default:"true" negatable:""`
+
+	// 每個取得原始碼的子行程都會使用記憶體與網路，所以限制同時執行的數量（ADR 0052）。
+	MaxGitOperations int `help:"Maximum number of concurrent git operations per worker." env:"PLAYCUE_MAX_GIT_OPERATIONS" default:"2" placeholder:"N"`
 
 	Mesh MeshConfig `embed:""`
 }
@@ -95,7 +99,7 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) (err error) {
 	limiter := auth.NewLimiter(pool, logger)
 	if c.Role == RoleWorker || c.Role == RoleAll {
 		stopWorker, err := c.startWorker(ctx, fail, services{
-			pool: pool, settings: st, sessions: sessions, tokens: tokens, limiter: limiter, logger: logger, node: node,
+			pool: pool, settings: st, keys: keys, sessions: sessions, tokens: tokens, limiter: limiter, logger: logger, node: node,
 		})
 		if err != nil {
 			return err
@@ -125,6 +129,7 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) (err error) {
 		Credentials:  creds,
 		Inventories:  inventory.New(pool),
 		Environments: executionenv.New(pool, creds, st),
+		Projects:     project.New(pool),
 		Limiter:      limiter,
 		DB:           pool,
 		Logger:       logger,

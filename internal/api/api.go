@@ -16,6 +16,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/settings"
 )
@@ -35,6 +36,8 @@ type Options struct {
 	Inventories *inventory.Service
 	// Environments 是 execution environment 的讀寫（ADR 0050）。
 	Environments *executionenv.Service
+	// Projects 是 project 與 project update 的讀寫（ADR 0052）。
+	Projects *project.Service
 	// Limiter 限制以帳密驗證的失敗次數（ADR 0041）；nil 表示不限制。
 	Limiter *auth.Limiter
 	// DB 開啟需要交易的寫入（例如同時修改使用者與密碼）。
@@ -66,7 +69,7 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 	mux := http.NewServeMux()
 	c := &controller.Server{
 		Version: o.Version, Node: o.Node, Settings: o.Settings,
-		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Credentials: o.Credentials, Inventories: o.Inventories, Environments: o.Environments, Logger: o.Logger,
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Credentials: o.Credentials, Inventories: o.Inventories, Environments: o.Environments, Projects: o.Projects, Logger: o.Logger,
 	}
 	for _, prefix := range controller.Prefixes() {
 		c.Register(mux, prefix)

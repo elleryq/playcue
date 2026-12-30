@@ -11,11 +11,11 @@ import (
 	"github.com/elleryq/playcue/internal/store"
 )
 
-// RegisterTestJobs 掛上三種工作的事件與輸出端點，父資源是只有 id 的假資源，看得到組織就看得到工作。
-// 各類型實際的資源在 #61、#62、#63 加入。
+// RegisterTestJobs 掛上 job 與 ad hoc command 的事件與輸出端點，父資源是只有 id 的假資源，看得到組織就看得到工作。
+// 各類型實際的資源在 #62、#63 加入。
 func (s *Server) RegisterTestJobs(mux *http.ServeMux, prefix string) {
 	for typ, names := range map[job.Type][2]string{
-		job.TypeJob: {"jobs", "Job"}, job.TypeProjectUpdate: {"project_updates", "Project Update"}, job.TypeAdHocCommand: {"ad_hoc_commands", "Ad Hoc Command"},
+		job.TypeJob: {"jobs", "Job"}, job.TypeAdHocCommand: {"ad_hoc_commands", "Ad Hoc Command"},
 	} {
 		schema := &query.Schema{
 			Model: names[1], Type: string(typ), Table: "unified_jobs {t}",

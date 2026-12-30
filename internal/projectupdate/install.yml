@@ -5,6 +5,12 @@
   vars:
     out: "{{ lookup('ansible.builtin.env', 'AWX_ISOLATED_DATA_DIR') }}"
   tasks:
+    # ssh-agent 已經載入私鑰。留著檔案時，requirements.yml 或 repo 中的 symlink 可以把它帶進安裝的內容。
+    - name: Remove the private key
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../env/ssh_key"
+        state: absent
+
     - name: Install requirements
       ansible.builtin.command:
         argv: "{{ ['ansible-galaxy'] + item.command + ['-r', item.path] }}"

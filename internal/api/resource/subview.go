@@ -19,6 +19,16 @@ type SubView[P any] struct {
 	Serve func(w http.ResponseWriter, r *http.Request, parent P) error
 	// Update 處理 PUT 與 PATCH，回傳修改後的值；nil 時不提供。
 	Update func(ctx context.Context, parent P, p *Payload) (any, error)
+	// Post 處理 POST，例如啟動或取消工作，成功時回 202；nil 時不提供。不讀取請求的內容。
+	Post func(ctx context.Context, c *Context, parent P) (*Accepted, error)
+}
+
+// Accepted 是 SubView.Post 的結果。
+type Accepted struct {
+	// Location 是新的工作的網址，空字串時沒有這個 header。
+	Location string
+	// Body 是回應的內容，nil 時沒有內容。
+	Body any
 }
 
 // RegisterSubView 把子端點掛到 mux 的 prefix 之下。父物件不存在或看不到時回 404。
@@ -56,6 +66,23 @@ func RegisterSubView[P any](mux *http.ServeMux, a *API, prefix string, v *SubVie
 			return v.Update(r.Context(), parent, p)
 		})
 		m[http.MethodPut], m[http.MethodPatch] = update, update
+	}
+	if v.Post != nil {
+		m[http.MethodPost] = handle(func(w http.ResponseWriter, r *http.Request, parent P) (any, error) {
+			out, err := v.Post(r.Context(), &Context{Prefix: prefix}, parent)
+			if err != nil {
+				return nil, err
+			}
+			if out.Location != "" {
+				w.Header().Set("Location", out.Location)
+			}
+			if out.Body == nil {
+				w.WriteHeader(http.StatusAccepted)
+			} else {
+				render.JSON(w, http.StatusAccepted, out.Body)
+			}
+			return nil, nil
+		})
 	}
 	endpoint.Register(mux, prefix+v.Parent.Path+"/{key}/"+v.Path+"/{$}", endpoint.Endpoint{Name: v.Name, Handlers: m})
 }
