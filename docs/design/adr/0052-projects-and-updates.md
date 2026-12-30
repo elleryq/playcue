@@ -1,6 +1,6 @@
 # 0052. project update：worker 取得原始碼，EE 只安裝 requirements，與結果在同一個交易中更新 project
 
-- 狀態：提議中
+- 狀態：已採用
 - 日期：2026-12-30
 
 ## 脈絡
@@ -94,7 +94,7 @@ job 等待 update 的處理時機：
 - EE 依序是 project 的 `default_environment`、組織的預設、全域的預設（`executionenv.Service.Resolve`），與使用這個 project 的 job 大致相同，避免以不同版本的 ansible 安裝。AWX 固定使用控制平面的 EE，這裡沒有這種 EE。
 - 新增執行期設定，名稱與預設值同 AWX：`AWX_ROLES_ENABLED`、`AWX_COLLECTIONS_ENABLED`（預設 true）、`GALAXY_IGNORE_CERTS`（預設 false）、`GALAXY_TASK_ENV`（預設是空的，proxy 或其他 Galaxy 伺服器在這裡設定）。
 - 沒有設定時使用 EE 的預設伺服器（`galaxy.ansible.com`）。ansible-galaxy 在 project 的目錄中執行，所以 repo 的 `ansible.cfg` 也有作用。
-- 還沒有 Galaxy credential，需要 token 的伺服器（例如私有的 automation hub）暫時不能使用，另外開 issue 處理。`GALAXY_TASK_ENV` 沒有加密，不可放入 token。
+- 還沒有 Galaxy credential，需要 token 的伺服器（例如私有的 automation hub）暫時不能使用，由 #103 處理。`GALAXY_TASK_ENV` 沒有加密，不可放入 token。
 - `requirements.yml` 可能指向私有的 git repo，所以 project 的 SSH 私鑰會送到 EE，同 AWX。HTTPS 的帳號密碼不送。私鑰列入 `Prepared.Secrets`。
 
 ### 時間與資源
