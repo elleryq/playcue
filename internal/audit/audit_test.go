@@ -121,7 +121,8 @@ func TestCleaner(t *testing.T) {
 	if err := st.Reset(ctx, settings.ActivityRetentionDays); err != nil {
 		t.Fatal(err)
 	}
-	clean(2500, 2)
+	// 多出的 1 筆是 Reset 的紀錄。
+	clean(2500, 3)
 	set("1")
-	clean(1, 1)
+	clean(1, 2)
 }

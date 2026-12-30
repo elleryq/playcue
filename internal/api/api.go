@@ -72,7 +72,8 @@ func newHandler(o Options, register ...func(*http.ServeMux)) http.Handler {
 		c.Register(mux, prefix)
 	}
 	g := &gateway.Server{
-		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Settings: o.Settings, Logger: o.Logger,
+		DB: o.DB, Users: o.Users, RBAC: o.RBAC, Sessions: o.Sessions, Tokens: o.Tokens, Settings: o.Settings,
+		Environments: o.Environments, Logger: o.Logger,
 	}
 	g.Register(mux)
 	l := &loginHandler{users: o.Users, sessions: o.Sessions, settings: o.Settings, csrf: csrf, limiter: o.Limiter, failures: failures, logger: o.Logger}

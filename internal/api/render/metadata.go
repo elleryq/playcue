@@ -46,6 +46,8 @@ type FieldInfo struct {
 	MinValue  *int64
 	MaxValue  *int64
 	Category  string
+	// CategorySlug 是設定的分類（settings/<slug>/）。
+	CategorySlug string
 	// Filterable 表示可以用在列表的查詢參數；nil 表示不輸出。
 	Filterable *bool
 	// HasDefault 為 true 時輸出 Default（可以是 nil，輸出為 null）。
@@ -57,21 +59,22 @@ type FieldInfo struct {
 
 // fieldJSON 是 FieldInfo 的輸出格式，key 的順序與 AWX get_field_info 相同。
 type fieldJSON struct {
-	Type       string           `json:"type"`
-	Required   *bool            `json:"required,omitempty"`
-	Hidden     bool             `json:"hidden"`
-	ReadOnly   *bool            `json:"read_only,omitempty"`
-	Label      string           `json:"label,omitempty"`
-	HelpText   string           `json:"help_text,omitempty"`
-	MinLength  *int             `json:"min_length,omitempty"`
-	MaxLength  *int             `json:"max_length,omitempty"`
-	MinValue   *int64           `json:"min_value,omitempty"`
-	MaxValue   *int64           `json:"max_value,omitempty"`
-	Category   string           `json:"category,omitempty"`
-	Filterable *bool            `json:"filterable,omitempty"`
-	Default    *json.RawMessage `json:"default,omitempty"`
-	Choices    *[][2]any        `json:"choices,omitempty"`
-	WriteOnly  *bool            `json:"write_only,omitempty"`
+	Type         string           `json:"type"`
+	Required     *bool            `json:"required,omitempty"`
+	Hidden       bool             `json:"hidden"`
+	ReadOnly     *bool            `json:"read_only,omitempty"`
+	Label        string           `json:"label,omitempty"`
+	HelpText     string           `json:"help_text,omitempty"`
+	MinLength    *int             `json:"min_length,omitempty"`
+	MaxLength    *int             `json:"max_length,omitempty"`
+	MinValue     *int64           `json:"min_value,omitempty"`
+	MaxValue     *int64           `json:"max_value,omitempty"`
+	Category     string           `json:"category,omitempty"`
+	CategorySlug string           `json:"category_slug,omitempty"`
+	Filterable   *bool            `json:"filterable,omitempty"`
+	Default      *json.RawMessage `json:"default,omitempty"`
+	Choices      *[][2]any        `json:"choices,omitempty"`
+	WriteOnly    *bool            `json:"write_only,omitempty"`
 }
 
 // MarshalJSON 依方法輸出欄位，規則與 AWX Metadata.determine_actions 相同：
@@ -102,14 +105,15 @@ func (a Actions) MarshalJSON() ([]byte, error) {
 // forMethod 回傳欄位在 method 下的輸出；ok 為 false 表示這個方法不列出此欄位。
 func (f FieldInfo) forMethod(method string) (j fieldJSON, ok bool, err error) {
 	j = fieldJSON{
-		Type:       f.Type,
-		Hidden:     f.Hidden,
-		Label:      f.Label,
-		HelpText:   f.HelpText,
-		MinValue:   f.MinValue,
-		MaxValue:   f.MaxValue,
-		Category:   f.Category,
-		Filterable: f.Filterable,
+		Type:         f.Type,
+		Hidden:       f.Hidden,
+		Label:        f.Label,
+		HelpText:     f.HelpText,
+		MinValue:     f.MinValue,
+		MaxValue:     f.MaxValue,
+		Category:     f.Category,
+		CategorySlug: f.CategorySlug,
+		Filterable:   f.Filterable,
 	}
 	if f.Choices != nil {
 		j.Choices = &f.Choices

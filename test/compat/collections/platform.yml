@@ -552,6 +552,38 @@
               # 看不到別人的 token（404），模組視為已經不存在；清除時確認 token 還在（r8 is changed）。
               failed_when: r is failed or r is changed
 
+        # 全域的設定，結束時恢復原本的值。
+        - name: 設定
+          module_defaults: *admin
+          block:
+            - name: 修改設定
+              ansible.platform.settings:
+                settings:
+                  SESSIONS_PER_USER: 50
+              register: r
+            - name: 再次修改設定（沒有變更）
+              ansible.platform.settings:
+                settings:
+                  SESSIONS_PER_USER: 50
+              register: r2
+            - name: 恢復設定
+              ansible.platform.settings:
+                settings: "{{ r.settings.old_values }}"
+              register: r3
+            - name: 不存在的設定（失敗）
+              ansible.platform.settings:
+                settings:
+                  NO_SUCH_SETTING: 1
+              register: r4
+              ignore_errors: true
+            - name: 檢查設定
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4 is failed
+
         - name: 清除
           module_defaults: *admin
           block:

@@ -70,12 +70,17 @@ type Definition struct {
 	// CheckSet 只在 Store.Set 時、Check 之後檢查，例如拒絕不認得的 key；nil 表示不檢查。
 	CheckSet func(v any) error
 	// NoFallback 為 true 時，資料庫中的值不合格時 Store.Get 回傳錯誤，不改用預設值：給預設值是最寬鬆的
-	// 安全設定使用，避免管理者設定的限制失效後自動放寬。Store.List 仍顯示預設值。
+	// 安全設定使用，避免管理者設定的限制失效後自動放寬。Store.List 顯示資料庫中原本的值，讓人看得出需要修正。
 	NoFallback bool
 	// Encrypted 的設定加密後存入資料庫（ADR 0043）。只能是 String，預設值必須是空字串或 nil。
 	// 無法解密時 Store.Get 回傳錯誤，不改用預設值；Store.List 只回傳 secret.Placeholder。
 	Encrypted bool
 }
+
+// message 是值不合格的說明，由 API 原樣回傳給使用者，格式沿用 DRF。
+type message string
+
+func (m message) Error() string { return string(m) }
 
 var keyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
@@ -199,7 +204,7 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 		if d.AllowNull {
 			return nil, nil
 		}
-		return nil, errors.New("this field may not be null")
+		return nil, message("This field may not be null.")
 	}
 	v, err := d.decodeValue(raw)
 	if err != nil {
@@ -207,7 +212,7 @@ func (d *Definition) decode(raw json.RawMessage) (any, error) {
 	}
 	// PostgreSQL 的 jsonb 不接受 \u0000。
 	if containsNUL(v) {
-		return nil, errors.New("null characters are not allowed")
+		return nil, message("Null characters are not allowed.")
 	}
 	if d.Check != nil {
 		if err := d.Check(v); err != nil {
@@ -222,43 +227,44 @@ func (d *Definition) decodeValue(raw json.RawMessage) (any, error) {
 	case Bool:
 		var v bool
 		if err := json.Unmarshal(raw, &v); err != nil {
-			return nil, errors.New("must be a valid boolean")
+			return nil, message("Must be a valid boolean.")
 		}
 		return v, nil
 	case Int:
 		var v int64
 		if err := json.Unmarshal(raw, &v); err != nil {
-			return nil, errors.New("a valid integer is required")
+			return nil, message("A valid integer is required.")
 		}
 		if d.Min != nil && v < *d.Min {
-			return nil, fmt.Errorf("ensure this value is greater than or equal to %d", *d.Min)
+			return nil, message(fmt.Sprintf("Ensure this value is greater than or equal to %d.", *d.Min))
 		}
 		if d.Max != nil && v > *d.Max {
-			return nil, fmt.Errorf("ensure this value is less than or equal to %d", *d.Max)
+			return nil, message(fmt.Sprintf("Ensure this value is less than or equal to %d.", *d.Max))
 		}
 		return v, nil
 	case String:
 		var v string
 		if err := json.Unmarshal(raw, &v); err != nil {
-			return nil, errors.New("not a valid string")
+			return nil, message("Not a valid string.")
 		}
 		if len(d.Choices) > 0 && !slices.Contains(d.Choices, v) {
-			return nil, fmt.Errorf("%q is not a valid choice", v)
+			return nil, message(fmt.Sprintf("%q is not a valid choice.", v))
 		}
 		return v, nil
 	case StringList:
-		var v []string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return nil, errors.New("expected a list of strings")
+		var items []*string
+		if err := json.Unmarshal(raw, &items); err != nil || slices.Contains(items, nil) {
+			return nil, message("Expected a list of strings.")
 		}
-		if v == nil {
-			v = []string{}
+		v := make([]string, len(items))
+		for i, s := range items {
+			v[i] = *s
 		}
 		return v, nil
 	case Object:
 		var v map[string]any
 		if err := json.Unmarshal(raw, &v); err != nil || v == nil {
-			return nil, errors.New("expected a dictionary of items")
+			return nil, message("Expected a dictionary of items.")
 		}
 		return v, nil
 	default:

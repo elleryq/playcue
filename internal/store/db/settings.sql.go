@@ -79,12 +79,46 @@ func (q *Queries) ListSettings(ctx context.Context) ([]Setting, error) {
 	return items, nil
 }
 
+const lockSettingWrites = `-- name: LockSettingWrites :exec
+SELECT pg_advisory_xact_lock(hashtextextended('playcue:settings', 0))
+`
+
+// 讓修改設定的交易依序執行，直到交易結束。沒有修改過的設定沒有資料列可以鎖。
+func (q *Queries) LockSettingWrites(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, lockSettingWrites)
+	return err
+}
+
 const lockSettings = `-- name: LockSettings :many
 SELECT key, value, modified FROM settings ORDER BY key FOR UPDATE
 `
 
 func (q *Queries) LockSettings(ctx context.Context) ([]Setting, error) {
 	rows, err := q.db.Query(ctx, lockSettings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Setting
+	for rows.Next() {
+		var i Setting
+		if err := rows.Scan(&i.Key, &i.Value, &i.Modified); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockSettingsByKey = `-- name: LockSettingsByKey :many
+SELECT key, value, modified FROM settings WHERE key = ANY($1::text[]) ORDER BY key FOR UPDATE
+`
+
+func (q *Queries) LockSettingsByKey(ctx context.Context, keys []string) ([]Setting, error) {
+	rows, err := q.db.Query(ctx, lockSettingsByKey, keys)
 	if err != nil {
 		return nil, err
 	}

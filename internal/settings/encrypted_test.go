@@ -6,8 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -122,8 +125,9 @@ func TestEncryptedSetting(t *testing.T) {
 	}
 
 	// 沒有值時不加密。
+	set("OTHER_PASSWORD", `"x"`)
 	set("OTHER_PASSWORD", `null`)
-	if v := listed(t, s, "OTHER_PASSWORD"); v.Value != nil || v.IsDefault() {
+	if v := listed(t, s, "OTHER_PASSWORD"); v.Value != nil || !v.IsDefault() { // null 是預設值
 		t.Errorf("listed null = %+v", v)
 	}
 	set("OTHER_PASSWORD", `""`)
@@ -267,5 +271,36 @@ func TestRegisterRejectsInvalidEncrypted(t *testing.T) {
 		if err := newTestRegistry(t).Register(d); err == nil {
 			t.Errorf("%s: expected error", name)
 		}
+	}
+}
+
+// 修改設定與更換金鑰同時進行時不會 deadlock。金鑰已經移除時（ErrKeyRetired）拒絕寫入是預期的。
+func TestUpdateWhileRotating(t *testing.T) {
+	pool := migrated.NewPool(t)
+	logger := slog.New(slog.DiscardHandler)
+	rings := []*secret.Keyring{testKeys(t, 1, 2), testKeys(t, 2, 1)}
+	register(t, pool, rings[0])
+	var wg sync.WaitGroup
+	for w := range 4 {
+		s := NewStore(encryptedRegistry(t), pool, rings[w%2], logger)
+		wg.Go(func() {
+			for i := range 15 {
+				err := s.Set(t.Context(), map[string]json.RawMessage{
+					"BIND_PASSWORD": raw(fmt.Sprintf(`"%d-%d"`, w, i)), "DEFAULT_JOB_TIMEOUT": raw(strconv.Itoa(w*100 + i + 1)),
+				})
+				if err != nil && !errors.Is(err, secret.ErrKeyRetired) {
+					t.Errorf("Set: %v", err)
+				}
+			}
+		})
+	}
+	for i := range 10 {
+		if _, err := reencrypt(t, NewStore(encryptedRegistry(t), pool, rings[i%2], logger)); err != nil {
+			t.Errorf("Reencrypt: %v", err)
+		}
+	}
+	wg.Wait()
+	if _, err := NewStore(encryptedRegistry(t), pool, rings[0], logger).String(t.Context(), "BIND_PASSWORD"); err != nil {
+		t.Errorf("value cannot be decrypted: %v", err)
 	}
 }

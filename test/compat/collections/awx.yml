@@ -854,6 +854,45 @@
                   - r is changed
                   - r3 is changed
 
+        # 全域的設定，結束時恢復原本的值。
+        - name: 設定
+          module_defaults: *admin
+          block:
+            - name: 修改設定
+              awx.awx.settings:
+                settings:
+                  MAX_CONCURRENT_JOBS: 20
+              register: r
+            - name: 再次修改設定（沒有變更）
+              awx.awx.settings:
+                settings:
+                  MAX_CONCURRENT_JOBS: 20
+              register: r2
+            - name: 恢復設定
+              awx.awx.settings:
+                settings: "{{ r.old_values }}"
+              register: r3
+            # 模組不會送出不存在的設定，直接呼叫 API。
+            - name: 不存在的設定（400）
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/settings/all/"
+                method: PATCH
+                body_format: json
+                body: {NO_SUCH_SETTING: 1}
+                status_code: 400
+                headers: "{{ {'Authorization': 'Bearer ' + admin_auth.controller_oauthtoken} if auth == 'token' else {} }}"
+                force_basic_auth: "{{ auth == 'basic' }}"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password if auth == 'basic' else omit }}"
+              register: r4
+            - name: 檢查設定
+              ansible.builtin.assert:
+                that:
+                  - r is changed
+                  - r2 is not changed
+                  - r3 is changed
+                  - r4.json.NO_SUCH_SETTING is defined
+
         - name: 清除
           module_defaults: *admin
           block:
