@@ -162,10 +162,14 @@ func TestInject(t *testing.T) {
 	if i, err := Inject(crlf); err != nil || string(i.Files[SSHKeyFile]) != "A\nB\n" {
 		t.Errorf("CRLF key was not normalized: %v", err)
 	}
+	// Source Control 只注入私鑰，不注入帳號密碼。
+	scm := &Values{Namespace: NamespaceSCM, v: Inputs{"username": "u", "password": "p", "ssh_key_data": "KEY"}}
+	if i, err := Inject(scm); err != nil || len(i.Args)+len(i.Passwords)+len(i.Env)+len(i.ExtraVars) != 0 || string(i.Files[SSHKeyFile]) != "KEY\n" {
+		t.Errorf("unexpected injection of a source control credential: %v", err)
+	}
 	for name, values := range map[string][]*Values{
 		"two machine credentials": {machine, machine},
 		"same vault id":           {dev, dev},
-		"scm":                     {{ID: 4, Namespace: NamespaceSCM}},
 	} {
 		if _, err := Inject(values...); err == nil {
 			t.Errorf("%s: no error", name)

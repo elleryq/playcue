@@ -16,6 +16,7 @@ import (
 	"github.com/elleryq/playcue/internal/core"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/job"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/store"
 	"github.com/elleryq/playcue/internal/store/db"
@@ -241,6 +242,17 @@ func lock(ctx context.Context, tx pgx.Tx, id int64) (Project, error) {
 	return convert(row), notFound(err)
 }
 
+// SendsCredentialElsewhere 回報把 cur 改為 next 之後，是否會把原本的 credential 送到其他主機。這時需要 credential 的使用權限，
+// 否則只能修改 project 的人可以把網址指向自己的主機，取得 credential 的內容。
+func SendsCredentialElsewhere(cur, next Project) bool {
+	if cur.CredentialID == nil || next.CredentialID == nil || *cur.CredentialID != *next.CredentialID || cur.SCMURL == next.SCMURL {
+		return false
+	}
+	a, errA := parseRemote(cur.SCMURL)
+	b, errB := parseRemote(next.SCMURL)
+	return errA != nil || errB != nil || a.origin != b.origin
+}
+
 // Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
 func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Project, ch Changes) (Project, error) {
 	next := ch.Apply(cur)
@@ -295,6 +307,9 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, projects ...Project) e
 			e.Jobs = append(e.Jobs, core.ActiveJob{ID: id, Type: audit.TypeProjectUpdate})
 		}
 		return e
+	}
+	if _, err := job.FailDependents(ctx, tx); err != nil { // 原因見 job.Delete
+		return err
 	}
 	for _, p := range projects {
 		if err := q.DeleteProjectUpdates(ctx, p.ID); err != nil {

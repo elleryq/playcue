@@ -1,11 +1,15 @@
 package settings
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // 內建的分類。
@@ -108,6 +112,64 @@ func NewDefaultRegistry() *Registry {
 			Label:    "Project Snapshot Retention",
 			Help: "Number of recently used snapshots to keep for each project. Older snapshots are deleted, except those used within the last day. " +
 				"A deleted snapshot is created again when it is needed.",
+		},
+		// project update（ADR 0052）。AWX 有的設定名稱與說明沿用 AWX。
+		Definition{
+			Key:      RolesEnabled,
+			Category: CategoryJobs,
+			Type:     Bool,
+			Default:  true,
+			Label:    "Enable Role Download",
+			Help:     "Allows roles to be dynamically downloaded from a requirements.yml file for SCM projects.",
+		},
+		Definition{
+			Key:      CollectionsEnabled,
+			Category: CategoryJobs,
+			Type:     Bool,
+			Default:  true,
+			Label:    "Enable Collection(s) Download",
+			Help:     "Allows collections to be dynamically downloaded from a requirements.yml file for SCM projects.",
+		},
+		Definition{
+			Key:      GalaxyIgnoreCerts,
+			Category: CategoryJobs,
+			Type:     Bool,
+			Default:  false,
+			Label:    "Ignore Ansible Galaxy SSL Certificate Verification",
+			Help: "If set to true, certificate validation will not be done when installing content from any Galaxy " +
+				"server.",
+		},
+		Definition{
+			Key:      GalaxyTaskEnv,
+			Category: CategoryJobs,
+			Type:     Object,
+			Default:  map[string]any{},
+			Check:    checkEnvironment,
+			Label:    "Environment Variables for Galaxy Commands",
+			Help: "Additional environment variables set for invocations of ansible-galaxy within project updates. Useful if you must use a " +
+				"proxy server for ansible-galaxy but not git. The values are not encrypted; do not store tokens here.",
+		},
+		Definition{
+			Key:      DefaultProjectUpdateTimeout,
+			Category: CategoryJobs,
+			Type:     Int,
+			Default:  int64(3600),
+			Min:      new(int64(1)),
+			Max:      new(int64(86_400)),
+			Label:    "Default Project Update Timeout",
+			Help: "Maximum time in seconds to allow project updates to run, including fetching the source and installing requirements. " +
+				"A timeout set on an individual project will override this.",
+		},
+		Definition{
+			Key:        ProjectSSHKnownHosts,
+			Category:   CategoryJobs,
+			Type:       String,
+			Default:    "",
+			Check:      checkKnownHosts,
+			NoFallback: true, // 預設值接受任何主機金鑰
+			Label:      "Project SSH Known Hosts",
+			Help: "Host keys in known_hosts format that are accepted when project updates connect to git servers over SSH. " +
+				"When empty, any host key is accepted.",
 		},
 		// 驗證（ADR 0024）。名稱、範圍與說明沿用 AWX。
 		Definition{
@@ -226,6 +288,48 @@ const DefaultContainerRunOptions = "DEFAULT_CONTAINER_RUN_OPTIONS"
 
 // ProjectSnapshotRetention 是每個 project 保留的快照數量。
 const ProjectSnapshotRetention = "PROJECT_SNAPSHOT_RETENTION"
+
+// project update 的設定（ADR 0052）。
+const (
+	RolesEnabled                = "AWX_ROLES_ENABLED"
+	CollectionsEnabled          = "AWX_COLLECTIONS_ENABLED"
+	GalaxyIgnoreCerts           = "GALAXY_IGNORE_CERTS"
+	GalaxyTaskEnv               = "GALAXY_TASK_ENV"
+	DefaultProjectUpdateTimeout = "DEFAULT_PROJECT_UPDATE_TIMEOUT"
+	ProjectSSHKnownHosts        = "PROJECT_SSH_KNOWN_HOSTS"
+)
+
+// checkEnvironment 檢查環境變數的名稱與值，值只能是字串。
+func checkEnvironment(v any) error {
+	for name, value := range v.(map[string]any) {
+		s, ok := value.(string)
+		if name == "" || strings.ContainsAny(name, "=\x00") {
+			return fmt.Errorf("%q is not a valid environment variable name", name)
+		}
+		if !ok || strings.ContainsRune(s, 0) {
+			return fmt.Errorf("the value of %s must be a string", name)
+		}
+	}
+	return nil
+}
+
+// checkKnownHosts 檢查 known_hosts 的格式；只有註解時也不合格，否則會擋住所有的主機。
+func checkKnownHosts(v any) error {
+	rest := []byte(v.(string))
+	if len(rest) == 0 {
+		return nil
+	}
+	for n := 0; ; n++ {
+		_, _, _, _, next, err := ssh.ParseKnownHosts(rest)
+		if errors.Is(err, io.EOF) && n > 0 {
+			return nil
+		}
+		if err != nil {
+			return errors.New("the value must be in known_hosts format, with at least one host key")
+		}
+		rest = next
+	}
+}
 
 // AccessTokenExpireSeconds 是 OAUTH2_PROVIDER 中 token 的有效秒數，從建立時起算。
 const AccessTokenExpireSeconds = "ACCESS_TOKEN_EXPIRE_SECONDS"

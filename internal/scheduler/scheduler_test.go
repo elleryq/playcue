@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -247,4 +248,82 @@ func TestScheduleReachable(t *testing.T) {
 	if a, b := get(t, pool, ids[2]), get(t, pool, command); a.ExecutionNode != "a" || b.ExecutionNode != "a" {
 		t.Errorf("execution nodes = %q, %q", a.ExecutionNode, b.ExecutionNode)
 	}
+}
+
+// 等待相依的工作結束才指派；相依的工作沒有成功時標為失敗。同一個 project 的 update 依序執行。
+func TestDependencies(t *testing.T) {
+	pool := migrated.NewPool(t)
+	newWorker(t, pool, "w", both, 0)
+	s := newScheduler(pool, 10, Node{Name: "a"})
+	depend := func(id, on int64) {
+		t.Helper()
+		must(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error { return job.DependOn(t.Context(), tx, id, on) }))
+	}
+	set := func(id int64, status job.Status) {
+		t.Helper()
+		_, err := pool.Exec(t.Context(), "UPDATE unified_jobs SET status = $2, finished = now(), worker_id = NULL WHERE id = $1", id, status)
+		must(t, err)
+	}
+	check := func(id int64, want job.Status) job.Job {
+		t.Helper()
+		j := get(t, pool, id)
+		if j.Status != want {
+			t.Errorf("job %d = %s, want %s", id, j.Status, want)
+		}
+		return j
+	}
+
+	good, bad := newJob(t, pool, job.TypeProjectUpdate), newJob(t, pool, job.TypeProjectUpdate)
+	afterGood, afterBad := newJob(t, pool, job.TypeJob), newJob(t, pool, job.TypeJob)
+	chained := newJob(t, pool, job.TypeJob)
+	depend(afterGood, good)
+	depend(afterBad, good)
+	depend(afterBad, bad)
+	depend(chained, afterBad)
+	_, err := pool.Exec(t.Context(), "UPDATE unified_jobs SET created = now() - interval '1 minute' WHERE id = $1", afterGood)
+	must(t, err)
+	must(t, s.schedule(t.Context()))
+	check(good, job.Waiting)
+	if j := check(afterGood, job.Pending); j.Explanation != fmt.Sprintf("waiting for projectupdate-%d to finish", good) {
+		t.Errorf("explanation = %q", j.Explanation)
+	}
+	set(good, job.Successful)
+	set(bad, job.Canceled)
+	must(t, s.schedule(t.Context()))
+	if j := check(afterGood, job.Waiting); j.Explanation != "" {
+		t.Errorf("explanation after scheduling = %q", j.Explanation)
+	}
+	want := fmt.Sprintf(`Previous Task Failed: {"job_type": "project_update", "job_name": "j", "job_id": "%d"}`, bad)
+	if j := check(afterBad, job.Failed); j.Explanation != want {
+		t.Errorf("explanation = %q, want %q", j.Explanation, want)
+	}
+	check(chained, job.Failed)
+
+	// 刪除失敗的工作時，等待它的不能因此執行。
+	failed, waiter := newJob(t, pool, job.TypeProjectUpdate), newJob(t, pool, job.TypeJob)
+	depend(waiter, failed)
+	set(failed, job.Failed)
+	must(t, pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		j, err := job.Lock(t.Context(), tx, failed)
+		if err != nil {
+			return err
+		}
+		return job.Delete(t.Context(), tx, j)
+	}))
+	must(t, s.schedule(t.Context()))
+	check(waiter, job.Failed)
+
+	var project int64
+	must(t, pool.QueryRow(t.Context(), `WITH o AS (INSERT INTO organizations (name) VALUES ('o') RETURNING id)
+		INSERT INTO projects (name, organization_id, scm_url) SELECT 'p', id, 'u' FROM o RETURNING id`).Scan(&project))
+	first, second := newJob(t, pool, job.TypeProjectUpdate), newJob(t, pool, job.TypeProjectUpdate)
+	_, err = pool.Exec(t.Context(), `INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, timeout)
+		SELECT unnest($1::bigint[]), $2, 'git', '', '', '', false, false, 0`, []int64{first, second}, project)
+	must(t, err)
+	must(t, s.schedule(t.Context()))
+	check(first, job.Waiting)
+	check(second, job.Pending)
+	set(first, job.Failed) // 不影響下一個
+	must(t, s.schedule(t.Context()))
+	check(second, job.Waiting)
 }

@@ -262,7 +262,7 @@ func (r *run) process(ctx, jobCtx context.Context, work executor.Work) (runner.R
 		return runner.Result{}, err
 	}
 	defer func() { _ = stream.Close() }()
-	last := ""
+	last, received := "", false
 	h := runner.Handler{Event: func(e runner.Event) error { return r.events.add(ctx, e) }, Status: func(st runner.Status) error {
 		last = st.Status
 		if st.Status != "starting" {
@@ -287,10 +287,15 @@ func (r *run) process(ctx, jobCtx context.Context, work executor.Work) (runner.R
 			if err := r.artifacts(jobCtx, zr); err != nil {
 				return &artifactsError{err}
 			}
+			received = true
 			return nil
 		}
 	}
-	return runner.Process(stream, h)
+	res, err := runner.Process(stream, h)
+	if err == nil && r.artifacts != nil && res.Status.Status == "successful" && !received {
+		err = errors.New("the execution node reported success without returning the artifacts")
+	}
+	return res, err
 }
 
 // outcome 把 ansible-runner 回報的結果轉成工作的結果。取消與結束同時發生時，以回報的結果為準。

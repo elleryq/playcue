@@ -61,6 +61,12 @@ func CheckURL(raw string) error {
 	return err
 }
 
+// DisplayURL 回傳可以顯示的網址，不含帳號密碼（ssh 的帳號除外）；不是合法的 git 網址時是空字串。
+func DisplayURL(raw string) string {
+	r, _ := parseRemote(raw)
+	return r.url
+}
+
 func parseRemote(raw string) (remote, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

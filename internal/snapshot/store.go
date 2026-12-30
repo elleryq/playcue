@@ -84,7 +84,9 @@ func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) error {
 }
 
 // Replace 實作 Store。新的快照有新的 id，Cache 因此不會使用舊的內容。
-func (s *Postgres) Replace(ctx context.Context, k Key, fsys fs.FS) error { return s.put(ctx, k, fsys, true) }
+func (s *Postgres) Replace(ctx context.Context, k Key, fsys fs.FS) error {
+	return s.put(ctx, k, fsys, true)
+}
 
 // Find 實作 Store。
 func (s *Postgres) Find(ctx context.Context, projectID int64, revision string) (Key, error) {

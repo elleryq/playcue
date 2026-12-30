@@ -302,9 +302,13 @@ func Lock(ctx context.Context, tx pgx.Tx, id int64) (Job, error) {
 }
 
 // Delete 刪除已經結束的工作 j（以 Lock 鎖住），還沒結束時回傳 *core.ActiveJobsError。事件由 Cleaner 之後清除。
+// 等待它的工作在它沒有成功時先標為失敗：相依的紀錄會一起刪除，之後排程就看不出來了。
 func Delete(ctx context.Context, tx pgx.Tx, j Job) error {
 	if !j.Status.Done() {
 		return &core.ActiveJobsError{Jobs: []core.ActiveJob{{ID: j.ID, Type: string(j.Type)}}}
+	}
+	if _, err := FailDependents(ctx, tx); err != nil {
+		return err
 	}
 	return affected(db.New(tx).DeleteUnifiedJob(ctx, j.ID))
 }

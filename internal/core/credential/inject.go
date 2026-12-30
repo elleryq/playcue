@@ -120,11 +120,12 @@ func (i *Injection) GoString() string { return i.String() }
 // LogValue 不輸出內容。
 func (i *Injection) LogValue() slog.Value { return slog.StringValue(i.String()) }
 
-// injectors 是各內建類型的注入方式。Source Control 由 git checkout、Container Registry 由拉取映像檔的
-// 執行器直接使用 Values，不注入到 ansible。
+// injectors 是各內建類型的注入方式。Source Control 只注入私鑰，給 project update 安裝
+// requirements.yml 中私有的 git repo（ADR 0052）；Container Registry 由拉取映像檔的執行器直接使用 Values。
 var injectors = map[string]func(*Injection, *Values){
 	NamespaceMachine: injectMachine,
 	NamespaceVault:   injectVault,
+	NamespaceSCM:     injectSSHKey,
 }
 
 // Inject 合併各 credential 注入的內容。同一種類型只能有一個，Vault 則是同一個 vault_id 只能有一個。
@@ -165,6 +166,10 @@ func injectMachine(i *Injection, v *Values) {
 		i.Args = append(i.Args, "--ask-become-pass")
 		i.Passwords[`BECOME password.*:\s*?$`] = p
 	}
+	injectSSHKey(i, v)
+}
+
+func injectSSHKey(i *Injection, v *Values) {
 	if key := v.Get("ssh_key_data"); key != "" {
 		i.Files[SSHKeyFile] = unixLines(key)
 		if p := v.Get("ssh_key_unlock"); p != "" {
