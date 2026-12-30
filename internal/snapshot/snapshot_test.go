@@ -42,6 +42,17 @@ func count(t *testing.T, pool *pgxpool.Pool, sql string) (n int64) {
 	return n
 }
 
+// newPool 建立有兩個 project（id 為 1 與 2）的資料庫。
+func newPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := migrated.NewPool(t)
+	if _, err := pool.Exec(t.Context(), `WITH o AS (INSERT INTO organizations (name) VALUES ('snapshots') RETURNING id)
+		INSERT INTO projects (id, name, organization_id, scm_url) SELECT g, g::text, o.id, 'https://example.com/r.git' FROM o, generate_series(1, 2) g`); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
 const largeObjects = "SELECT count(*) FROM pg_largeobject_metadata"
 
 func newCache(t *testing.T, s Store, size int64) *Cache {
@@ -55,7 +66,7 @@ func newCache(t *testing.T, s Store, size int64) *Cache {
 }
 
 func TestRoundTrip(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	k := Key{ProjectID: 1, Revision: "r1"}
 	c := newCache(t, s, 0)
@@ -98,7 +109,7 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestConcurrentPut(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	var wg sync.WaitGroup
 	for range 4 {
@@ -115,7 +126,7 @@ func TestConcurrentPut(t *testing.T) {
 }
 
 func TestCorrupted(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	k := Key{ProjectID: 1, Revision: "r"}
 	if err := s.Put(t.Context(), k, content("")); err != nil {
@@ -139,7 +150,7 @@ func TestCorrupted(t *testing.T) {
 }
 
 func TestPrune(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	small := fstest.MapFS{"a": {Data: []byte("a")}}
 	for _, k := range []Key{{1, "a", ""}, {1, "b", ""}, {1, "c", ""}, {1, "c", "req"}, {2, "a", ""}} {
@@ -179,6 +190,10 @@ type memory struct {
 
 func (*memory) Use(_ context.Context, k Key) (int64, error) { return int64(k.Revision[0]), nil }
 func (*memory) Put(context.Context, Key, fs.FS) error       { return nil }
+func (*memory) Replace(context.Context, Key, fs.FS) error   { return nil }
+func (*memory) Find(context.Context, int64, string) (Key, error) {
+	return Key{}, core.ErrNotFound
+}
 func (*memory) Prune(context.Context, int64) (int64, error) { return 0, nil }
 func (m *memory) Get(ctx context.Context, id int64, read func(io.Reader) error) error {
 	m.gets.Add(1)
@@ -270,7 +285,7 @@ func TestCacheConcurrentOpen(t *testing.T) {
 
 // 等待刪除結束，不回傳已經刪除的快照；重新產生的快照不使用舊的快取。
 func TestReplaced(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	k := Key{ProjectID: 1, Revision: "r"}
 	put := func(text string) {
@@ -321,7 +336,7 @@ func TestReplaced(t *testing.T) {
 }
 
 func TestPruneBatches(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	const n = 2*pruneBatch + 5
 	if _, err := pool.Exec(t.Context(), `INSERT INTO project_snapshots (project_id, revision, requirements, data, size, digest, last_used)
 		SELECT 1, g::text, '', lo_from_bytea(0, 'x'), 1, 'x', now() - interval '2 days' FROM generate_series(1, $1::int) g`, n); err != nil {

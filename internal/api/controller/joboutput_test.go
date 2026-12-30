@@ -83,7 +83,7 @@ func (e *outputEnv) run(typ job.Type, inputs ...job.EventInput) job.Job {
 		err = job.SaveEvents(ctx, e.Pool, j, e.workerID, events)
 	}
 	if err == nil {
-		err = job.Finish(ctx, e.Pool, j.ID, e.workerID, job.Outcome{Status: job.Successful})
+		err = job.Finish(ctx, e.Pool, j.ID, e.workerID, job.Outcome{Status: job.Successful}, nil)
 	}
 	if err != nil {
 		e.T.Fatal(err)

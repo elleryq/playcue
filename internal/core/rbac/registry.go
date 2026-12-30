@@ -14,6 +14,7 @@ const (
 	TypeInventory    = "inventory"
 
 	TypeExecutionEnvironment = "execution_environment"
+	TypeProject              = "project"
 )
 
 // PlatformAuditor 是內建的全域角色，擁有所有物件的 view permission。
@@ -48,6 +49,14 @@ const (
 	AddExecutionEnvironment    = "add_execution_environment"
 	ChangeExecutionEnvironment = "change_execution_environment"
 	DeleteExecutionEnvironment = "delete_execution_environment"
+
+	AddProject    = "add_project"
+	ViewProject   = "view_project"
+	ChangeProject = "change_project"
+	DeleteProject = "delete_project"
+	UseProject    = "use_project"
+	// UpdateProject 是啟動 project update。
+	UpdateProject = "update_project"
 )
 
 // resourceType 是一種 RBAC 物件。父資源上的角色涵蓋子資源（ADR 0025）。
@@ -94,6 +103,11 @@ var types = map[string]*resourceType{
 		name: TypeExecutionEnvironment, model: "executionenvironment", service: "awx", table: "execution_environments",
 		parent: TypeOrganization, parentColumn: "organization_id", actions: []string{"change", "delete"},
 	},
+	// project update 的權限來自 project（ADR 0052）。
+	TypeProject: {
+		name: TypeProject, service: "awx", table: "projects", parent: TypeOrganization, parentColumn: "organization_id",
+		actions: []string{"view", "change", "delete", "use", "update"},
+	},
 }
 
 // modelName 是 API 中的名稱。
@@ -111,7 +125,7 @@ func (t *resourceType) viewPermission() string {
 }
 
 // typeOrder 是列出資源類型的順序。
-var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential, TypeInventory, TypeExecutionEnvironment}
+var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential, TypeInventory, TypeExecutionEnvironment, TypeProject}
 
 // ContentTypes 回傳所有的資源類型。
 func ContentTypes() []string { return slices.Clone(typeOrder) }
@@ -314,6 +328,13 @@ func ManagedRoles() []ManagedRole {
 		{
 			OrganizationExecutionEnvironmentAdmin, "Has all permissions to execution environments within an organization",
 			TypeOrganization, sorted(append(Permissions(TypeExecutionEnvironment), ViewOrganization)),
+		},
+		{ProjectAdmin, "Has all permissions to a single project", TypeProject, sorted(AllowedPermissions(TypeProject)[TypeProject])},
+		{ProjectUse, "Has use permissions to a single project", TypeProject, sorted([]string{ViewProject, UseProject})},
+		{ProjectUpdate, "Has update permissions to a single project", TypeProject, sorted([]string{ViewProject, UpdateProject})},
+		{
+			OrganizationProjectAdmin, "Has all permissions to projects within an organization",
+			TypeOrganization, sorted(append(Permissions(TypeProject), ViewOrganization)),
 		},
 	}
 }

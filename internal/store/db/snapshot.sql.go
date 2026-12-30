@@ -41,6 +41,38 @@ func (q *Queries) CreateSnapshot(ctx context.Context, arg CreateSnapshotParams) 
 	return result.RowsAffected(), nil
 }
 
+const deleteSnapshot = `-- name: DeleteSnapshot :exec
+DELETE FROM project_snapshots WHERE project_id = $1 AND revision = $2 AND requirements = $3
+`
+
+type DeleteSnapshotParams struct {
+	ProjectID    int64
+	Revision     string
+	Requirements string
+}
+
+func (q *Queries) DeleteSnapshot(ctx context.Context, arg DeleteSnapshotParams) error {
+	_, err := q.db.Exec(ctx, deleteSnapshot, arg.ProjectID, arg.Revision, arg.Requirements)
+	return err
+}
+
+const findRevisionSnapshot = `-- name: FindRevisionSnapshot :one
+SELECT requirements FROM project_snapshots WHERE project_id = $1 AND revision = $2 ORDER BY last_used DESC, id DESC LIMIT 1
+`
+
+type FindRevisionSnapshotParams struct {
+	ProjectID int64
+	Revision  string
+}
+
+// 同一個 revision 任何一個快照的 requirements；原始碼相同，用來避免重新下載。
+func (q *Queries) FindRevisionSnapshot(ctx context.Context, arg FindRevisionSnapshotParams) (string, error) {
+	row := q.db.QueryRow(ctx, findRevisionSnapshot, arg.ProjectID, arg.Revision)
+	var requirements string
+	err := row.Scan(&requirements)
+	return requirements, err
+}
+
 const getSnapshot = `-- name: GetSnapshot :one
 SELECT data, size, digest FROM project_snapshots WHERE id = $1
 `
@@ -65,6 +97,8 @@ DELETE FROM project_snapshots WHERE id IN (
         FROM project_snapshots p
     ) s
     WHERE s.n > $1::bigint AND s.last_used < now() - interval '1 day'
+        AND NOT EXISTS (SELECT FROM projects j JOIN project_snapshots c
+            ON c.project_id = j.id AND c.revision = j.scm_revision AND c.requirements = j.requirements WHERE c.id = s.id)
     ORDER BY s.id LIMIT $2::bigint
 ) AND last_used < now() - interval '1 day'
 `
@@ -74,7 +108,7 @@ type PruneSnapshotsParams struct {
 	Batch int64
 }
 
-// 每個 project 保留最近使用的 @keep 個，以及最近一天內使用過的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
+// 每個 project 保留目前使用的、最近使用的 @keep 個，以及最近一天內使用過的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
 func (q *Queries) PruneSnapshots(ctx context.Context, arg PruneSnapshotsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, pruneSnapshots, arg.Keep, arg.Batch)
 	if err != nil {

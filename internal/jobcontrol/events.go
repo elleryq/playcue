@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/elleryq/playcue/internal/core/job"
@@ -36,6 +37,8 @@ type eventWriter struct {
 	*run
 	job   job.Job
 	hosts map[string]int64
+	// counter 與 lines 是 log 已經使用的編號與行數，執行端的事件接在後面。
+	counter, lines int64
 
 	in       chan job.Event
 	done     chan struct{}
@@ -50,14 +53,41 @@ type eventWriter struct {
 }
 
 func (r *run) newEventWriter(ctx context.Context, j job.Job) *eventWriter {
-	w := &eventWriter{run: r, job: j, hosts: r.hosts, in: make(chan job.Event), done: make(chan struct{})}
+	w := &eventWriter{run: r, job: j, in: make(chan job.Event), done: make(chan struct{})}
 	w.ctx, w.giveUp = context.WithCancel(context.WithoutCancel(ctx))
 	go w.loop()
 	return w
 }
 
-// add 交出一個事件，ctx 取消時不再等待。
+// setHosts 設定 inventory 的 host，在 add 之前呼叫。
+func (w *eventWriter) setHosts(hosts map[string]int64) { w.hosts = hosts }
+
+// log 把控制平面的一段輸出寫成 verbose 事件，在 add 之前呼叫。
+func (w *eventWriter) log(ctx context.Context, text string) {
+	text = strings.TrimRight(w.mask.text(job.Clean(text)), "\r\n")
+	n := int64(strings.Count(text, "\n") + 1)
+	e, err := job.NewEvent(job.EventInput{
+		Event: "verbose", Counter: w.counter + 1, UUID: uuid.NewString(), Stdout: text,
+		StartLine: w.lines, EndLine: w.lines + n, Created: time.Now(),
+	}, nil)
+	if err != nil {
+		w.logger.WarnContext(ctx, "discard invalid job event", "error", err)
+		w.invalid = true
+		return
+	}
+	w.counter++
+	w.lines += n
+	select {
+	case w.in <- e:
+	case <-ctx.Done():
+	}
+}
+
+// add 交出執行端的一個事件，ctx 取消時不再等待。
 func (w *eventWriter) add(ctx context.Context, ev runner.Event) error {
+	ev.Counter += w.counter
+	ev.StartLine += w.lines
+	ev.EndLine += w.lines
 	e, err := w.convert(ev)
 	if err != nil {
 		w.logger.WarnContext(ctx, "discard invalid job event", "counter", ev.Counter, "error", err)

@@ -40,9 +40,14 @@ type Store interface {
 	Use(ctx context.Context, k Key) (id int64, err error)
 	// Put 儲存 fsys 的內容，呼叫期間 fsys 不可以改變。相同的快照已經存在時保留原本的。
 	Put(ctx context.Context, k Key, fsys fs.FS) error
+	// Replace 同 Put，但取代已經存在的快照。使用中的內容不受影響。
+	Replace(ctx context.Context, k Key, fsys fs.FS) error
+	// Find 回傳 project 在 revision 的任何一個快照，它們的原始碼相同。
+	Find(ctx context.Context, projectID int64, revision string) (Key, error)
 	// Get 把快照的封存檔交給 read，read 要讀到結尾。內容與儲存時不同時回傳錯誤，此時不可使用 read 的結果。
 	Get(ctx context.Context, id int64, read func(io.Reader) error) error
-	// Prune 刪除舊的快照，每個 project 保留最近使用的 keep 個，回傳刪除的數量。最近一天內使用過的一律保留。
+	// Prune 刪除舊的快照，每個 project 保留最近使用的 keep 個，回傳刪除的數量。project 目前使用的與最近一天內使用過的
+	// 一律保留。
 	Prune(ctx context.Context, keep int64) (int64, error)
 }
 
@@ -71,10 +76,26 @@ func (s *Postgres) Use(ctx context.Context, k Key) (int64, error) {
 }
 
 // Put 實作 Store。先在本機寫好封存檔再上傳，避免打包期間佔用交易。
-func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) (err error) {
+func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) error {
 	if _, err := s.Use(ctx, k); !errors.Is(err, core.ErrNotFound) {
 		return err
 	}
+	return s.put(ctx, k, fsys, false)
+}
+
+// Replace 實作 Store。新的快照有新的 id，Cache 因此不會使用舊的內容。
+func (s *Postgres) Replace(ctx context.Context, k Key, fsys fs.FS) error { return s.put(ctx, k, fsys, true) }
+
+// Find 實作 Store。
+func (s *Postgres) Find(ctx context.Context, projectID int64, revision string) (Key, error) {
+	requirements, err := db.New(s.conn).FindRevisionSnapshot(ctx, db.FindRevisionSnapshotParams{ProjectID: projectID, Revision: revision})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = core.ErrNotFound
+	}
+	return Key{ProjectID: projectID, Revision: revision, Requirements: requirements}, err
+}
+
+func (s *Postgres) put(ctx context.Context, k Key, fsys fs.FS, replace bool) (err error) {
 	tmp, err := tempdir.New(s.TempDir)
 	if err != nil {
 		return err
@@ -108,6 +129,11 @@ func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) (err error) {
 		}
 		if err := copyChunks(o, f); err != nil {
 			return err
+		}
+		if replace {
+			if err := db.New(tx).DeleteSnapshot(ctx, db.DeleteSnapshotParams(k)); err != nil {
+				return err
+			}
 		}
 		n, err := db.New(tx).CreateSnapshot(ctx, db.CreateSnapshotParams{
 			ProjectID: k.ProjectID, Revision: k.Revision, Requirements: k.Requirements,

@@ -40,7 +40,49 @@ WHERE execution_nodes <> '{}' AND last_heartbeat > now() - make_interval(secs =>
 ORDER BY id FOR KEY SHARE;
 
 -- name: LockPendingJobs :many
-SELECT * FROM unified_jobs WHERE status = 'pending' ORDER BY id LIMIT @max_jobs FOR UPDATE SKIP LOCKED;
+-- 不包含要等待其他工作的，條件與 ListBlockedJobs 相同。
+SELECT * FROM unified_jobs j WHERE j.status = 'pending'
+    AND NOT EXISTS (SELECT FROM unified_job_dependencies d JOIN unified_jobs b ON b.id = d.depends_on_id
+        WHERE d.job_id = j.id AND b.status NOT IN ('successful', 'failed', 'error', 'canceled'))
+    AND NOT EXISTS (SELECT FROM project_updates u JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id
+        JOIN unified_jobs b ON b.id = e.id
+        WHERE u.id = j.id AND b.status IN ('new', 'pending', 'waiting', 'running'))
+ORDER BY j.id LIMIT @max_jobs FOR UPDATE SKIP LOCKED;
+
+-- name: ListBlockedJobs :many
+-- 要等待其他工作的工作：相依的工作還沒結束，或同一個 project 有較早的 update（ADR 0052）。
+SELECT DISTINCT ON (x.job_id) x.job_id::bigint AS id, x.blocker_id::bigint AS blocker_id, x.blocker_type::text AS blocker_type FROM (
+    SELECT j.id AS job_id, b.id AS blocker_id, b.type AS blocker_type
+    FROM unified_jobs j JOIN unified_job_dependencies d ON d.job_id = j.id JOIN unified_jobs b ON b.id = d.depends_on_id
+    WHERE j.status = 'pending' AND b.status NOT IN ('successful', 'failed', 'error', 'canceled')
+    UNION ALL
+    SELECT j.id, b.id, b.type
+    FROM unified_jobs j JOIN project_updates u ON u.id = j.id
+        JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id JOIN unified_jobs b ON b.id = e.id
+    WHERE j.status = 'pending' AND b.status IN ('new', 'pending', 'waiting', 'running')
+) x ORDER BY x.job_id, x.blocker_id;
+
+-- name: FailDependentJobs :many
+-- 相依的工作沒有成功時不能執行；說明同 AWX。
+UPDATE unified_jobs j SET status = 'failed', finished = now(), modified = now(), job_explanation =
+    'Previous Task Failed: {"job_type": "' || b.dep_type || '", "job_name": "' || b.dep_name || '", "job_id": "' || b.dep_id || '"}'
+FROM (
+    SELECT DISTINCT ON (d.job_id) d.job_id, u.id AS dep_id, u.type AS dep_type, u.name AS dep_name
+    FROM unified_job_dependencies d JOIN unified_jobs u ON u.id = d.depends_on_id
+    WHERE u.status IN ('failed', 'error', 'canceled') ORDER BY d.job_id, u.id
+) b
+WHERE b.job_id = j.id AND j.status = 'pending'
+RETURNING j.id;
+
+-- name: AddJobDependency :exec
+INSERT INTO unified_job_dependencies (job_id, depends_on_id) VALUES (@job_id, @depends_on_id) ON CONFLICT DO NOTHING;
+
+-- name: SetJobExecutionEnvironment :execrows
+UPDATE unified_jobs j SET execution_environment_id = (SELECT e.id FROM execution_environments e WHERE e.id = @execution_environment_id::bigint)
+WHERE j.id = @id AND j.status = 'running' AND j.worker_id = @worker_id::bigint;
+
+-- name: DeleteUnifiedJob :execrows
+DELETE FROM unified_jobs WHERE id = @id;
 
 -- name: AssignJob :exec
 UPDATE unified_jobs SET status = 'waiting', worker_id = @worker_id::bigint, controller_node = @controller_node,
@@ -126,8 +168,13 @@ SELECT * FROM unified_jobs WHERE id = ANY(@ids::bigint[]);
 SELECT id, name, description FROM hosts WHERE id = ANY(@ids::bigint[]);
 
 -- name: DeleteOldJobs :execrows
--- 只刪除已經結束的工作；事件由刪除分割清除。
+-- 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒開始的
+-- 工作等待的也保留，排程要看它的結果。
 DELETE FROM unified_jobs WHERE id IN (
     SELECT j.id FROM unified_jobs j
     WHERE j.created < now() - make_interval(days => @days::int) AND j.status IN ('successful', 'failed', 'error', 'canceled')
+        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id
+            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id))
+        AND NOT EXISTS (SELECT FROM unified_job_dependencies d JOIN unified_jobs w ON w.id = d.job_id
+            WHERE d.depends_on_id = j.id AND w.status = 'pending')
     ORDER BY j.created LIMIT @batch FOR UPDATE SKIP LOCKED);

@@ -11,6 +11,17 @@ import (
 // ErrNotFound 表示物件不存在。API 層轉成 404。
 var ErrNotFound = errors.New("not found")
 
+// ActiveJob 是還沒結束的工作。
+type ActiveJob struct {
+	ID   int64  `json:"id"`
+	Type string `json:"type"`
+}
+
+// ActiveJobsError 表示物件還有沒結束的工作，不能刪除。API 層轉成 409。
+type ActiveJobsError struct{ Jobs []ActiveJob }
+
+func (e *ActiveJobsError) Error() string { return "resource is being used by running jobs" }
+
 // ValidationError 是領域規則的驗證錯誤（例如名稱格式、唯一性）。API 層轉成 400，
 // 欄位錯誤以欄位名稱為 key；NonField 是不屬於特定欄位的錯誤，key 由各 API 決定
 // （controller API 為 __all__，gateway API 為 non_field_errors）。

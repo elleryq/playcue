@@ -95,7 +95,9 @@ func status(s string) string { return `{"status": "` + s + `"}` }
 
 type handlerFunc func(ctx context.Context, j job.Job) (*Prepared, error)
 
-func (f handlerFunc) Prepare(ctx context.Context, j job.Job) (*Prepared, error) { return f(ctx, j) }
+func (f handlerFunc) Prepare(ctx context.Context, j job.Job, _ func(string)) (*Prepared, error) {
+	return f(ctx, j)
+}
 
 func prepared(context.Context, job.Job) (*Prepared, error) {
 	return &Prepared{Job: runner.Job{PrivateDataDir: fstest.MapFS{}}, Secrets: []string{"hunter2"}}, nil
