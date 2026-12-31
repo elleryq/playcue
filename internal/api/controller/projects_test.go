@@ -221,10 +221,13 @@ func TestProjectPermissions(t *testing.T) {
 	// 不能使用 credential 的人不能把它送到其他網址，移除之後也不能加回來。
 	want(t, e.Do(&admin, http.MethodPatch, path, obj{"description": "x", "scm_branch": "dev", "credential": c}), http.StatusOK)
 	e.status(admin, http.MethodPatch, path, obj{"scm_url": "https://evil.example.com/r.git"}, http.StatusForbidden, "")
+	env, _ := e.ee(e.Super, obj{"name": "global", "organization": nil})
+	e.status(admin, http.MethodPatch, path, obj{"default_environment": num(env)}, http.StatusForbidden, "")
 	want(t, e.Do(&admin, http.MethodPatch, path, obj{"scm_url": "https://other.example.com/r.git", "credential": nil}), http.StatusOK)
 	e.status(admin, http.MethodPatch, path, obj{"credential": c}, http.StatusBadRequest, "credential") // 看不到
 	e.assign(rbac.CredentialUse, admin, fmt.Sprint(c))
 	want(t, e.Do(&admin, http.MethodPatch, path, obj{"credential": c}), http.StatusOK)
+	want(t, e.Do(&admin, http.MethodPatch, path, obj{"default_environment": num(env)}), http.StatusOK)
 }
 
 func TestProjectUpdateLaunch(t *testing.T) {

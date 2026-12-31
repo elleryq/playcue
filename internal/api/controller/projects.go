@@ -487,7 +487,7 @@ func (s *Server) createProject(ctx context.Context, p *resource.Payload) (proj, 
 }
 
 // updateProject 修改 project。需要 change_project；移到其他組織時另外需要新組織的 add_project，使用新的 credential 或把
-// credential 用在其他網址時需要 use_credential。
+// credential 用在其他網址或 execution environment 時需要 use_credential。
 func (s *Server) updateProject(ctx context.Context, cur proj, p *resource.Payload) (proj, error) {
 	rb, err := s.RBAC.PinSettings(ctx)
 	if err != nil {

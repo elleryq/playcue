@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -270,7 +272,12 @@ func TestRedirectsCredential(t *testing.T) {
 		s.CredentialID = cred
 		return Project{Settings: s}
 	}
+	in := func(p Project, org int64, env *int64) Project {
+		p.OrganizationID, p.DefaultEnvironmentID = org, env
+		return p
+	}
 	one := new(int64(1))
+	x := with("https://a/x", one)
 	for _, c := range []struct {
 		cur, next Project
 		want      bool
@@ -281,10 +288,39 @@ func TestRedirectsCredential(t *testing.T) {
 		{with("https://a/x", nil), with("https://b/x", nil), false},
 		{with("https://a/x", one), with("https://b/x", nil), false},
 		{with("https://a/x", one), with("https://b/x", new(int64(2))), false}, // 新的 credential 另外檢查
+		{in(x, 1, one), in(x, 1, new(int64(1))), false},
+		{in(x, 1, one), in(x, 1, new(int64(2))), true},
+		{in(x, 1, nil), in(x, 1, one), true},
+		{in(x, 1, one), in(x, 1, nil), true},
+		{in(x, 1, nil), in(x, 2, nil), true}, // 改用新組織的預設
+		{in(x, 1, one), in(x, 2, one), false},
 	} {
 		if got := RedirectsCredential(c.cur, c.next); got != c.want {
-			t.Errorf("%s → %s = %v", c.cur.SCMURL, c.next.SCMURL, got)
+			t.Errorf("%+v → %+v = %v", c.cur, c.next, got)
 		}
+	}
+}
+
+// roles 與 collections 不是可以讀取的目錄時，視為沒有 requirements.yml。
+func TestRequirementsWithoutDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for _, err := range []error{
+		os.WriteFile(filepath.Join(dir, "collections"), nil, 0o600),
+		os.Symlink("/etc", filepath.Join(dir, "roles")),
+		os.WriteFile(filepath.Join(dir, "requirements.yml"), []byte("a"), 0o600),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	files, _, err := Requirements(root.FS(), true, true)
+	if err != nil || len(files) != 1 || files[0].Path != "requirements.yml" {
+		t.Errorf("requirements = %v, %v", files, err)
 	}
 }
 

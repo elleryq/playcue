@@ -242,10 +242,17 @@ func lock(ctx context.Context, tx pgx.Tx, id int64) (Project, error) {
 	return convert(row), notFound(err)
 }
 
-// RedirectsCredential 回報把 cur 改為 next 之後，是否會把原本的 credential 用在其他網址。這時需要 credential 的使用權限，
-// 否則只能修改 project 的人可以把網址指向自己的主機或 repo，取得 credential 的內容。
+// RedirectsCredential 回報把 cur 改為 next 之後，是否會把原本的 credential 送到其他網址或 execution environment（安裝
+// requirements.yml 時會送出 SSH 私鑰）。這時需要 credential 的使用權限，否則只能修改 project 的人可以指向自己的主機、
+// repo 或映像檔，取得 credential 的內容。
 func RedirectsCredential(cur, next Project) bool {
-	return cur.CredentialID != nil && next.CredentialID != nil && *cur.CredentialID == *next.CredentialID && cur.SCMURL != next.SCMURL
+	if cur.CredentialID == nil || next.CredentialID == nil || *cur.CredentialID != *next.CredentialID {
+		return false
+	}
+	a, b := cur.DefaultEnvironmentID, next.DefaultEnvironmentID
+	sameEnvironment := a == nil && b == nil && cur.OrganizationID == next.OrganizationID || // 使用組織的預設
+		a != nil && b != nil && *a == *b
+	return cur.SCMURL != next.SCMURL || !sameEnvironment
 }
 
 // Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。

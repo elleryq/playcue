@@ -94,12 +94,34 @@ var requirementSources = []struct {
 
 const maxRequirements = 1 << 20
 
+// isDir 回報 name 是不是可以讀取的目錄。無法跟隨的 symlink（例如指向 repo 之外）不是。
+func isDir(fsys fs.FS, name string) (bool, error) {
+	info, err := fs.Lstat(fsys, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", name, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		if info, err = fs.Stat(fsys, name); err != nil {
+			return false, nil //nolint:nilerr // 見上面的說明
+		}
+	}
+	return info.IsDir(), nil
+}
+
 // Requirements 找出 fsys 中要安裝的 requirements.yml，並回傳它們的路徑與內容的雜湊；沒有時是空字串。roles 與
 // collections 是設定允許安裝的內容。
 func Requirements(fsys fs.FS, roles, collections bool) (files []RequirementsFile, hash string, err error) {
 	sum := sha256.New()
 	for _, src := range requirementSources {
 		if src.roles && !roles || src.collections && !collections {
+			continue
+		}
+		if ok, err := isDir(fsys, path.Dir(src.names[0])); err != nil {
+			return nil, "", err
+		} else if !ok {
 			continue
 		}
 		for _, name := range src.names {

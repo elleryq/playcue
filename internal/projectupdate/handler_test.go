@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
 	"os"
@@ -425,6 +426,37 @@ func TestSnapshotDeleted(t *testing.T) {
 }
 
 // 以實際的 ansible-runner worker 安裝 role 與 collection，指令由 PLAYCUE_TEST_RUNNER_WORKER 指定，未設定時略過。
+// 伺服器不回應時，安裝在 update 的期限結束。
+func TestCompatInstallTimeout(t *testing.T) {
+	argv := strings.Fields(os.Getenv("PLAYCUE_TEST_RUNNER_WORKER"))
+	if len(argv) == 0 {
+		t.Skip("PLAYCUE_TEST_RUNNER_WORKER is not set; skipping compatibility test with ansible-runner worker")
+	}
+	e := newEnv(t)
+	hang := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	defer srv.Close()
+	defer close(hang)
+	e.commit(map[string]string{"site.yml": playbook, "requirements.yml": "collections:\n  - {name: " + srv.URL + "/x.tar.gz, type: url}\n"})
+	e.exec("UPDATE projects SET timeout = 8")
+	u, p, err := e.prepare(t.Context())
+	must(t, err)
+	defer func() { _ = p.Close() }()
+	for _, k := range []string{"process_isolation", "process_isolation_executable", "container_image", "container_options"} {
+		delete(p.Job.Kwargs, k) // 直接在本機執行，不使用容器
+	}
+	work, err := (&executortest.Local{Command: argv, Dir: t.TempDir()}).Submit(t.Context(), executor.NewID(u.ID), p.Job)
+	must(t, err)
+	defer func() { _ = work.Release(context.WithoutCancel(t.Context())) }()
+	out, err := work.Results(t.Context())
+	must(t, err)
+	defer func() { _ = out.Close() }()
+	res, err := runner.Process(out, runner.Handler{})
+	if err != nil || res.Status.Status != "timeout" {
+		t.Errorf("result = %+v, %v, want timeout", res.Status, err)
+	}
+}
+
 func TestCompatInstall(t *testing.T) {
 	argv := strings.Fields(os.Getenv("PLAYCUE_TEST_RUNNER_WORKER"))
 	if len(argv) == 0 {
