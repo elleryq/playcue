@@ -16,11 +16,14 @@ import (
 	"github.com/elleryq/playcue/internal/bus"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/executionenv"
+	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/core/job"
+	"github.com/elleryq/playcue/internal/core/jobtemplate"
 	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/executor"
 	"github.com/elleryq/playcue/internal/executor/receptor"
 	"github.com/elleryq/playcue/internal/jobcontrol"
+	"github.com/elleryq/playcue/internal/jobrun"
 	"github.com/elleryq/playcue/internal/projectupdate"
 	"github.com/elleryq/playcue/internal/scheduler"
 	"github.com/elleryq/playcue/internal/secret"
@@ -135,14 +138,19 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 	}()
 
 	creds := credential.New(s.pool, s.keys)
+	projects, environments := project.New(s.pool), executionenv.New(s.pool, creds, s.settings)
 	updates := projectupdate.New(projectupdate.Config{
-		Projects: project.New(s.pool), Credentials: creds, Environments: executionenv.New(s.pool, creds, s.settings), Settings: s.settings,
+		Projects: projects, Credentials: creds, Environments: environments, Settings: s.settings,
 		Snapshots: snapshots, Cache: cache, MaxGitOperations: c.MaxGitOperations,
 	})
+	runs := &jobrun.Handler{
+		Jobs: jobtemplate.New(s.pool, s.keys, s.settings), Projects: projects, Inventories: inventory.New(s.pool), Credentials: creds,
+		Environments: environments, Settings: s.settings, Cache: cache,
+	}
 	b := bus.New(s.pool, s.logger)
 	jobs := &jobcontrol.Controller{
 		Conn: s.pool, Logger: s.logger, Wake: b.Subscribe(job.ChannelWorker),
-		Handlers: map[job.Type]jobcontrol.Handler{job.TypeProjectUpdate: updates}, // 其他類型在 #62、#63 加入
+		Handlers: map[job.Type]jobcontrol.Handler{job.TypeProjectUpdate: updates, job.TypeJob: runs}, // ad hoc command 在 #63 加入
 		Executor: func(node string) (executor.Executor, error) {
 			return mesh.Executor(receptor.Target{Node: node, WorkType: c.Mesh.WorkType})
 		},

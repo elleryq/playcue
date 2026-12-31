@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/query"
@@ -100,6 +103,22 @@ func TestReencrypt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 啟動時輸入的密碼，job 還沒結束。
+	var jobID int64
+	if err := pool.QueryRow(ctx, "INSERT INTO unified_jobs (type, name, launch_type, status) VALUES ('job', 'j', 'manual', 'pending') RETURNING id").Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+	ref := secret.Ref{Type: "job", ID: strconv.FormatInt(jobID, 10), Field: "passwords"}
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		data, err := k1.Encrypt(ctx, tx, ref, []byte("{}"))
+		if err == nil {
+			_, err = tx.Exec(ctx, "INSERT INTO job_passwords (job_id, data) VALUES ($1, $2)", jobID, data)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := reencrypt(ctx, pool, k2, reg, logger); err == nil {
 		t.Error("reencrypt succeeded without the old key")
 	}
@@ -117,5 +136,12 @@ func TestReencrypt(t *testing.T) {
 	}
 	if v, err := credential.New(pool, k2).Resolve(ctx, cred.ID, nil); err != nil || v.Get("password") != "s3cret" {
 		t.Errorf("credential was not re-encrypted: %v", err)
+	}
+	var data string
+	if err := pool.QueryRow(ctx, "SELECT data FROM job_passwords").Scan(&data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k2.Decrypt(ref, data); err != nil {
+		t.Errorf("job passwords were not re-encrypted: %v", err)
 	}
 }

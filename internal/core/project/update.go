@@ -145,6 +145,20 @@ func LatestUpdate(ctx context.Context, conn store.Conn, projectID int64) (Latest
 	return Latest{ID: r.ID, Status: job.Status(r.Status)}, notFound(err)
 }
 
+// Latest 回傳 project 最近一次的 update，同 LatestUpdate。
+func (s *Service) Latest(ctx context.Context, projectID int64) (Latest, error) {
+	return LatestUpdate(ctx, s.conn, projectID)
+}
+
+// UpdateByID 回傳 update，不存在時回傳 core.ErrNotFound。
+func (s *Service) UpdateByID(ctx context.Context, id int64) (Update, error) {
+	j, err := job.Get(ctx, s.conn, id)
+	if err != nil {
+		return Update{}, err
+	}
+	return updateOf(ctx, s.conn, j)
+}
+
 // DependOnUpdate 讓還沒啟動的工作 jobID 等待 project 的 update，在啟動工作的交易中呼叫。scm_update_on_launch 沒有設定，或
 // 最近一次的 update 成功且還沒超過 scm_update_cache_timeout 時不需要等待；沒有可以等待的 update 時啟動新的，啟動者是 actor。
 func (s *Service) DependOnUpdate(ctx context.Context, tx pgx.Tx, actor *int64, projectID, jobID int64) error {

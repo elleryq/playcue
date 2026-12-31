@@ -82,7 +82,12 @@ func TestSaveEvents(t *testing.T) {
 		newEvent(t, 7, "runner_on_failed", "r3", "task2", `{"host": "other", "res": "text"}`, hosts),
 	}
 	last := []job.Event{newEvent(t, 8, "playbook_on_stats", "stats", "p", `{
-		"ok": {"web": 2, "gone": 1}, "changed": {"web": 1}, "failures": {"other": 1}, "ignored": {"gone": 1}, "processed": {"web": 1, "gone": 1, "other": 1}}`, hosts)}
+		"ok": {"web": 2, "gone": 1}, "changed": {"web": 1}, "failures": {"other": 1}, "ignored": {"gone": 1}, "processed": {"web": 1, "gone": 1, "other": 1},
+		"artifact_data": {"version": 12345678901234567890}}`, hosts)}
+	_, err = pool.Exec(t.Context(), `INSERT INTO jobs (id, job_type, playbook, scm_branch, forks, host_limit, verbosity, extra_vars, job_tags,
+		skip_tags, start_at_task, force_handlers, become_enabled, diff_mode, allow_simultaneous, timeout, credential_count)
+		VALUES ($1, 'run', 'site.yml', '', 0, '', 0, '', '', '', '', false, false, false, false, 0, 0)`, j.ID)
+	must(t, err)
 	must(t, job.SaveEvents(t.Context(), pool, j, w, first))
 	must(t, job.SaveEvents(t.Context(), pool, j, w, first)) // 結果不明時重試
 	must(t, job.SaveEvents(t.Context(), pool, j, w, last))
@@ -112,6 +117,11 @@ func TestSaveEvents(t *testing.T) {
 	must(t, json.Unmarshal(get(t, pool, j.ID).HostStatusCounts, &counts))
 	if len(counts) != 3 || counts["changed"] != 1 || counts["ok"] != 1 || counts["failures"] != 1 {
 		t.Errorf("host status counts = %v", counts)
+	}
+	var artifacts string
+	must(t, pool.QueryRow(t.Context(), "SELECT artifacts FROM jobs WHERE id = $1", j.ID).Scan(&artifacts))
+	if artifacts != `{"version": 12345678901234567890}` {
+		t.Errorf("artifacts = %s", artifacts)
 	}
 	q := query.New(job.HostSummarySchema)
 	sums, err := job.ListHostSummaries(t.Context(), pool, q, -1, 0)
