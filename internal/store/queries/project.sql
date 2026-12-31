@@ -55,9 +55,9 @@ ORDER BY j.id;
 -- 依賴 allow_override 的 job template。
 SELECT id FROM job_templates WHERE project_id = @project_id::bigint AND (ask_scm_branch_on_launch OR scm_branch <> '') ORDER BY id;
 
--- name: MoveProjectJobTemplates :exec
+-- name: MoveProjectJobTemplates :many
 -- job template 的組織是 project 的組織。
-UPDATE job_templates SET organization_id = @organization_id WHERE project_id = @project_id::bigint;
+UPDATE job_templates SET organization_id = @organization_id WHERE project_id = @project_id::bigint RETURNING id, name;
 
 -- name: DeleteProjectUpdates :exec
 -- 刪除 project 之前刪除它所有的 update，事件由刪除分割清除。

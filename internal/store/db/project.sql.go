@@ -352,8 +352,8 @@ func (q *Queries) LockProject(ctx context.Context, id int64) (Project, error) {
 	return i, err
 }
 
-const moveProjectJobTemplates = `-- name: MoveProjectJobTemplates :exec
-UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint
+const moveProjectJobTemplates = `-- name: MoveProjectJobTemplates :many
+UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint RETURNING id, name
 `
 
 type MoveProjectJobTemplatesParams struct {
@@ -361,10 +361,30 @@ type MoveProjectJobTemplatesParams struct {
 	ProjectID      int64
 }
 
+type MoveProjectJobTemplatesRow struct {
+	ID   int64
+	Name string
+}
+
 // job template 的組織是 project 的組織。
-func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJobTemplatesParams) error {
-	_, err := q.db.Exec(ctx, moveProjectJobTemplates, arg.OrganizationID, arg.ProjectID)
-	return err
+func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJobTemplatesParams) ([]MoveProjectJobTemplatesRow, error) {
+	rows, err := q.db.Query(ctx, moveProjectJobTemplates, arg.OrganizationID, arg.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MoveProjectJobTemplatesRow
+	for rows.Next() {
+		var i MoveProjectJobTemplatesRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const saveProjectResult = `-- name: SaveProjectResult :exec

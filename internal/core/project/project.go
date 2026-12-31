@@ -255,7 +255,8 @@ func RedirectsCredential(cur, next Project) bool {
 	return cur.SCMURL != next.SCMURL || !sameEnvironment
 }
 
-// Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
+// Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。改變組織時，使用它的 job template 也一起移動，新組織的管理者因此可以
+// 執行它們；呼叫端要檢查 actor 對每個 job template 的權限（ADR 0053）。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
 func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Project, ch Changes) (Project, error) {
 	next := ch.Apply(cur)
 	// credential 被刪除之後，仍然可以修改其他欄位。
@@ -286,8 +287,18 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 	}
 	out := convert(row)
 	if out.OrganizationID != cur.OrganizationID {
-		if err := q.MoveProjectJobTemplates(ctx, db.MoveProjectJobTemplatesParams{ProjectID: out.ID, OrganizationID: out.OrganizationID}); err != nil {
+		moved, err := q.MoveProjectJobTemplates(ctx, db.MoveProjectJobTemplatesParams{ProjectID: out.ID, OrganizationID: out.OrganizationID})
+		if err != nil {
 			return Project{}, constraintError(err)
+		}
+		for _, t := range moved {
+			if err := audit.Record(ctx, tx, actor, audit.Entry{
+				Operation: audit.Update, Object: audit.Object{Type: audit.TypeJobTemplate, ID: t.ID, Name: t.Name},
+				Organizations: []int64{cur.OrganizationID, out.OrganizationID},
+				Changes:       audit.Changes{"organization": [2]any{cur.OrganizationID, out.OrganizationID}},
+			}); err != nil {
+				return Project{}, err
+			}
 		}
 	}
 	if changes := auditSchema.Diff(cur, out); len(changes) > 0 {

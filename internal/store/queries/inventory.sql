@@ -132,3 +132,9 @@ WITH RECURSIVE d AS (
     SELECT gc.child_id FROM group_children gc JOIN d ON d.id = gc.parent_id
 )
 SELECT EXISTS (SELECT 1 FROM d WHERE d.id = @descendant::bigint);
+
+-- name: InventoryHostUsage :one
+-- inventory 的組織的 max_hosts 與不重複的 host 名稱數。
+SELECT o.max_hosts, (SELECT count(DISTINCT h.name) FROM hosts h JOIN inventories x ON x.id = h.inventory_id
+    WHERE x.organization_id = o.id) AS active
+FROM inventories i JOIN organizations o ON o.id = i.organization_id WHERE i.id = @inventory_id;

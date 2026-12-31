@@ -70,9 +70,9 @@ func updateOf(ctx context.Context, conn store.Conn, j job.Job) (Update, error) {
 	r, err := db.New(conn).GetProjectUpdate(ctx, j.ID)
 	return Update{Job: j, ProjectID: r.ProjectID, SCMRevision: r.ScmRevision, Sync: r.Sync, Requirements: r.Requirements,
 		DefaultEnvironmentID: r.DefaultEnvironmentID, Settings: Settings{
-		SCMType: r.ScmType, SCMURL: r.ScmUrl, SCMBranch: r.ScmBranch, SCMRefspec: r.ScmRefspec, SCMClean: r.ScmClean,
-		SCMDeleteOnUpdate: r.ScmDeleteOnUpdate, CredentialID: r.CredentialID, Timeout: r.Timeout,
-	}}, notFound(err)
+			SCMType: r.ScmType, SCMURL: r.ScmUrl, SCMBranch: r.ScmBranch, SCMRefspec: r.ScmRefspec, SCMClean: r.ScmClean,
+			SCMDeleteOnUpdate: r.ScmDeleteOnUpdate, CredentialID: r.CredentialID, Timeout: r.Timeout,
+		}}, notFound(err)
 }
 
 // UpdateOf 回傳工作 j（類型是 job.TypeProjectUpdate）的 update。

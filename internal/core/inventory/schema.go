@@ -47,6 +47,16 @@ func HostRef(name, column string) query.Field {
 	}
 }
 
+var inventoryRefSchema = refSchema("Inventory", "inventory", "inventories {t}")
+
+// Ref 是其他資源指向 inventory 的關聯，只能以 id、name、description 篩選與排序（ADR 0037）。
+func Ref(name, column string) query.Field {
+	return query.Field{
+		Name: name, Column: "{t}." + column, Type: query.Ref,
+		Relation: &query.Relation{Schema: inventoryRefSchema, From: "inventories {r}", Where: "{r}.id = {t}." + column},
+	}
+}
+
 func commonFields() []query.Field {
 	return []query.Field{
 		{Name: "variables", Column: "{t}.variables", Type: query.String},
