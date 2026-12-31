@@ -1,6 +1,6 @@
 # 0053. job template：啟動時固定執行的內容，另外記下使用者提供的值，會改變執行內容的修改需要 credential 的使用權限
 
-- 狀態：提議中
+- 狀態：已採用
 - 日期：2026-12-31
 
 ## 脈絡
@@ -14,7 +14,7 @@ AWX 的做法：
 - 啟動時才輸入的密碼加密後存在 job 中。
 - extra vars 的字串預設標為 `!unsafe`，ansible 不會當作 Jinja2 範本；只有 job template 中定義的例外（`ALLOW_JINJA_IN_EXTRA_VARS`）。
 - 有 job template 管理權限的人，沒有 inventory、project 的使用權限時只能修改部分欄位，包含 `extra_vars`。不檢查 job template 已有的 credential。
-- 啟動時指定其他 branch，由執行 job 的節點在 job 中另外同步一次 project。
+- job template 或啟動時可以指定其他 branch，由執行 job 的節點在 job 中另外同步一次 project。
 - project 最近一次的 update 失敗，而且沒有設定 `scm_update_on_launch` 時，不能啟動 job。
 - job template 沒有自己的組織欄位，組織就是 project 的組織。
 - project 與 job template 共用一組 id（`unified_job_templates`），workflow 與 schedule 以這個 id 指向它們。
@@ -34,7 +34,7 @@ AWX 的做法：
 | A1 | 另外的 launch config 資料表（AWX） | schedule 與 workflow 之後可以共用 | 與 job 的欄位重複，關聯也要重複一份 |
 | A2 | job 存放最後的值，另外記下哪些欄位是啟動時提供的 | 沒有重複的內容 | schedule 要另外存放它的值 |
 
-啟動時指定其他 branch：
+使用 project 以外的 branch（job template 的 `scm_branch`，或啟動時指定）：
 
 | 選項 | 做法 | 優點 | 缺點 |
 | --- | --- | --- | --- |
@@ -50,13 +50,13 @@ AWX 的做法：
 
 ## 決策
 
-採用 A2、B2 與 C2。
+採用 A2、B1 與 C2。
 
 ### job template
 
 - 組織是 project 的組織，唯讀；請求中的 `organization` 忽略（同 AWX，`awx.awx.job_template` 會送出它）。project 移到其他組織時，在同一個交易中一起移動。project 刪除後保留原本的組織。
 - 名稱在同一個組織中不可重複。移動 project 會造成重複時回 400。
-- `project` 與 `playbook` 必填。`inventory` 可以是 null，但這時 `ask_inventory_on_launch` 必須是 true。playbook 必須在 project 的 `playbooks/` 中，project 設定 `allow_override` 時不檢查。訊息同 AWX。
+- `project` 與 `playbook` 必填。`inventory` 可以是 null，但這時 `ask_inventory_on_launch` 必須是 true。playbook 必須在 project 的 `playbooks/` 中，訊息同 AWX。AWX 在 project 設定 `allow_override` 時不檢查，這裡不能使用其他 branch，所以一律檢查。
 - 刪除 inventory、project、EE 時，job template 保留並清除該欄位；刪除 credential 時移除關聯。同 AWX。
 - `credentials` 以 `job_templates/<id>/credentials/` 設定，只接受 Machine 與 Vault。每種類型一個，Vault 則是每個 `vault_id` 一個。
 - PUT 沒有送出 `inventory`、`project`、`execution_environment` 時保留原本的值，理由同 ADR 0044。
@@ -66,6 +66,7 @@ AWX 的做法：
 
 | 功能 | 欄位 |
 | --- | --- |
+| 使用其他 branch | `scm_branch`、`ask_scm_branch_on_launch` |
 | survey | `survey_enabled` |
 | fact cache | `use_fact_cache` |
 | 分割 job | `job_slice_count`、`ask_job_slice_count_on_launch` |
@@ -76,8 +77,8 @@ AWX 的做法：
 
 ### 啟動
 
-- 可以提供的欄位：`extra_vars`、`inventory`、`credentials`、`execution_environment`、`scm_branch`、`limit`、`job_tags`、`skip_tags`、`job_type`、`verbosity`、`diff_mode`、`forks`、`timeout`，以及 `credential_passwords`。
-- 沒有開放的欄位列在 `ignored_fields`，不影響啟動。與 job template 相同的值視為沒有提供。
+- 可以提供的欄位：`extra_vars`、`inventory`、`credentials`、`execution_environment`、`limit`、`job_tags`、`skip_tags`、`job_type`、`verbosity`、`diff_mode`、`forks`、`timeout`，以及 `credential_passwords`。
+- 沒有開放的欄位，以及還沒有支援的欄位（例如 `scm_branch`），列在 `ignored_fields`，不影響啟動。與 job template 相同的值視為沒有提供。
 - `credentials` 是完整的清單：可以加入，或以相同類型的取代，不能只移除。
 - 在一個交易中建立 job：鎖住使用的物件、重新檢查權限、複製欄位、建立相依關係。之後修改 job template 不影響已經啟動的 job。鎖的順序是組織 → credential → execution environment → project → inventory → job template → 工作。inventory 的內容、credential 的值與 project 目前的快照在開始執行時才讀取。
 - project 的內容：
@@ -87,16 +88,11 @@ AWX 的做法：
   | 設定 `scm_update_on_launch` | 依 ADR 0052 等待或建立 update |
   | 從來沒有成功同步過，有還沒結束的 update | 等待它 |
   | 從來沒有成功同步過，也沒有進行中的 update | 400，訊息同 AWX |
-  | 有內容，但最近一次的 update 失敗 | 使用上一次成功的內容，`scm_revision` 記下實際使用的 commit |
+  | 有內容，但 project 的 `status` 是 `failed` 或 `error` | 400，同 AWX |
+  | 其他 | 使用目前的內容，`scm_revision` 記下實際使用的 commit |
 
-- 最後一項與 AWX 不同，AWX 不能啟動。ADR 0052 已決定失敗時保留上一次的內容，git 伺服器暫時無法使用時不應該讓所有的 job 停擺。需要最新內容時設定 `scm_update_on_launch`，update 失敗時 job 也會失敗。
+- 開始執行時再檢查一次 project 的 `status`，等待期間同步失敗時 job 也失敗，同 AWX。避免在不知情時以舊的內容執行。有 `scm_update_on_launch` 時由相依的 update 決定，不看之前的失敗。
 - 組織的 host 數超過 `max_hosts` 時回 403。
-
-### 使用其他 branch
-
-- job template 的 `scm_branch`，或啟動時提供的值，與 project 的不同時，建立 `launch_type` 是 `sync` 的 update，job 記在 `project_update` 並等待它。需要 project 的 `allow_override`；啟動時不允許的回 400。
-- 這種 update 不修改 project 的 `scm_revision`、`playbooks/` 與 `status`，也不當作 project 最近一次的 update。已經有相同的快照時不必下載。
-- job 使用這個 update 的快照。還沒結束的 job 需要的快照不會被清除。
 
 ### 啟動時輸入的密碼
 
@@ -182,9 +178,9 @@ private data dir 與參數對照 AWX 的 `RunJob`：
 
 - 能修改 project、它的 repo、使用的 EE 或 inventory 變數的人，可以取得執行時注入的 credential。把 credential 加入 job template 的人要信任他們；這裡的檢查只避免 job template 本身被改用在其他地方。
 - 沒有 credential 使用權限的 JobTemplate Admin 不能修改 `extra_vars` 等欄位，從 AWX 移過來的權限設定可能要另外給予 Credential Use。
-- job 的 `extra_vars` 看得到 job 的人都看得到，沒有 survey 的密碼欄位。機密要放在 credential。
-- project 同步失敗時 job 仍會以舊的內容執行，要從 `scm_revision` 或 project 的 `status` 得知。
-- 使用其他 branch 的 job，每次啟動都要連到 git 伺服器，並與同一個 project 的其他 update 依序執行。
+- job 的 `extra_vars`（job template 的加上啟動時提供的）看得到 job 的人都看得到，沒有 survey 的密碼欄位。機密要放在 credential。job 的紀錄刪除之後（`JOB_RETENTION_DAYS`，預設 120 天）就查不到內容，稽核紀錄只留下有提供。
+- git 伺服器暫時無法使用而讓 project 同步失敗時，使用它的 job 都不能啟動，要等同步成功。只有啟動 job 不會觸發同步，除非設定 `scm_update_on_launch`。
+- project 的 `allow_override` 仍然保存，但沒有作用。要使用其他 branch 時，另外建立一個 project。之後要支援時，以選項 B2 的方式加入。
 - 使用 fact cache 的 job template 不能直接移過來，要關閉 `use_fact_cache`。
 - `AWX_TASK_ENV` 沒有加密，不可放入機密。
 - 內建角色使用了三個新的名稱；已有同名的自訂角色時 `migrate` 會失敗並列出它們。
