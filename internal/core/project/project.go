@@ -255,9 +255,18 @@ func RedirectsCredential(cur, next Project) bool {
 	return cur.SCMURL != next.SCMURL || !sameEnvironment
 }
 
-// Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。改變組織時，使用它的 job template 也一起移動，新組織的管理者因此可以
-// 執行它們；呼叫端要檢查 actor 對每個 job template 的權限（ADR 0053）。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
-func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Project, ch Changes) (Project, error) {
+// MovedTemplate 是隨著 project 移到其他組織的 job template。
+type MovedTemplate struct {
+	ID          int64
+	InventoryID *int64
+	Credentials []int64
+}
+
+// Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
+//
+// 改變組織時，使用它的 job template 也一起移動，新組織的管理者因此可以執行它們並使用它們的 credential。allowMove 對每個這種
+// job template 檢查 actor 的權限（ADR 0053），回傳錯誤時整個交易要失敗；是 nil 時不允許移動有 job template 的 project。
+func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Project, ch Changes, allowMove func(context.Context, MovedTemplate) error) (Project, error) {
 	next := ch.Apply(cur)
 	// credential 被刪除之後，仍然可以修改其他欄位。
 	source := next.SCMURL != cur.SCMURL || cur.CredentialID != nil && next.CredentialID == nil
@@ -291,7 +300,24 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 		if err != nil {
 			return Project{}, constraintError(err)
 		}
+		// job template 已經被上面的 UPDATE 鎖住，之後讀取的 credential 不會再改變。
+		creds, err := q.ListProjectTemplateCredentials(ctx, out.ID)
+		if err != nil {
+			return Project{}, err
+		}
 		for _, t := range moved {
+			m := MovedTemplate{ID: t.ID, InventoryID: t.InventoryID}
+			for _, c := range creds {
+				if c.JobTemplateID == t.ID {
+					m.Credentials = append(m.Credentials, c.CredentialID)
+				}
+			}
+			if allowMove == nil {
+				return Project{}, errors.New("moving a project with job templates requires an authorization check")
+			}
+			if err := allowMove(ctx, m); err != nil {
+				return Project{}, err
+			}
 			if err := audit.Record(ctx, tx, actor, audit.Entry{
 				Operation: audit.Update, Object: audit.Object{Type: audit.TypeJobTemplate, ID: t.ID, Name: t.Name},
 				Organizations: []int64{cur.OrganizationID, out.OrganizationID},

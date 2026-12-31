@@ -411,7 +411,7 @@ func TestLaunchBranch(t *testing.T) {
 		ch := project.Changes{AllowOverride: new(false)}
 		cur, err := e.projects.Lock(ctx, tx, p, ch)
 		if err == nil {
-			_, err = e.projects.Update(ctx, tx, nil, cur, ch)
+			_, err = e.projects.Update(ctx, tx, nil, cur, ch, nil)
 		}
 		return err
 	})
@@ -515,6 +515,18 @@ func TestRelaunch(t *testing.T) {
 		t.Errorf("job = %+v, unprompted %v", j, unprompted)
 	}
 	e.finish(j.ID, job.Successful)
+
+	// 失敗的 host 可能已經被之後修改的 limit 排除。
+	e.must(e.update(tpl.ID, Changes{Options: OptionChanges{Limit: new("web")}}))
+	if j, unprompted, err = e.relaunch(first.ID, true); err != nil || !unprompted {
+		t.Errorf("relaunch outside the current limit = %+v, %v, %v", j, unprompted, err)
+	}
+	e.finish(j.ID, job.Successful)
+	e.must(e.update(tpl.ID, Changes{Options: OptionChanges{Limit: new("")}}))
+	e.exec("UPDATE job_host_summaries SET host_name = 'all' WHERE host_name = 'bad'")
+	_, _, err = e.relaunch(first.ID, true)
+	e.wantField(err, "hosts", "would be interpreted as a pattern")
+
 	e.must(e.update(tpl.ID, Changes{Ask: AskChanges{Variables: new(false)}}))
 	if j, unprompted, err = e.relaunch(first.ID, false); err != nil || !unprompted || j.ExtraVars != `{"a":2,"b":"x"}` {
 		t.Errorf("relaunch without the prompt = %+v, %v, %v", j, unprompted, err)
@@ -528,6 +540,17 @@ func TestRelaunch(t *testing.T) {
 	e.must(e.remove(tpl.ID))
 	if j, _, err = e.relaunch(first.ID, false); err != nil || j.TemplateID != nil || j.ExtraVars != `{"a":1,"b":"x"}` {
 		t.Errorf("relaunch without the template = %+v, %v", j, err)
+	}
+}
+
+func TestIsPattern(t *testing.T) {
+	for name, want := range map[string]bool{
+		"web1.example.com": false, "fe80::1": false, "10.0.0.1": false, "a_b-c": false, "all": true, "a,b": true, "web*": true,
+		"!web": true, "&web": true, "~web": true, "@file": true, "a:b": true, "web[0]": true, " a": true, "": true,
+	} {
+		if got := isPattern(name); got != want {
+			t.Errorf("isPattern(%q) = %v", name, got)
+		}
 	}
 }
 

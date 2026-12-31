@@ -267,6 +267,31 @@ func (q *Queries) ListProjectPlaybooks(ctx context.Context, id int64) ([]string,
 	return playbook_files, err
 }
 
+const listProjectTemplateCredentials = `-- name: ListProjectTemplateCredentials :many
+SELECT c.job_template_id, c.credential_id FROM job_template_credentials c JOIN job_templates t ON t.id = c.job_template_id
+WHERE t.project_id = $1::bigint ORDER BY c.job_template_id, c.credential_id
+`
+
+func (q *Queries) ListProjectTemplateCredentials(ctx context.Context, projectID int64) ([]JobTemplateCredential, error) {
+	rows, err := q.db.Query(ctx, listProjectTemplateCredentials, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []JobTemplateCredential
+	for rows.Next() {
+		var i JobTemplateCredential
+		if err := rows.Scan(&i.JobTemplateID, &i.CredentialID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockOrganizationProjects = `-- name: LockOrganizationProjects :many
 SELECT id, name, description, organization_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, scm_update_on_launch, scm_update_cache_timeout, allow_override, credential_id, default_environment_id, timeout, scm_revision, requirements, playbook_files, created, modified, created_by_id, modified_by_id FROM projects WHERE organization_id = $1 ORDER BY id FOR UPDATE
 `
@@ -353,7 +378,7 @@ func (q *Queries) LockProject(ctx context.Context, id int64) (Project, error) {
 }
 
 const moveProjectJobTemplates = `-- name: MoveProjectJobTemplates :many
-UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint RETURNING id, name
+UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint RETURNING id, name, inventory_id
 `
 
 type MoveProjectJobTemplatesParams struct {
@@ -362,8 +387,9 @@ type MoveProjectJobTemplatesParams struct {
 }
 
 type MoveProjectJobTemplatesRow struct {
-	ID   int64
-	Name string
+	ID          int64
+	Name        string
+	InventoryID *int64
 }
 
 // job template 的組織是 project 的組織。
@@ -376,7 +402,7 @@ func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJo
 	var items []MoveProjectJobTemplatesRow
 	for rows.Next() {
 		var i MoveProjectJobTemplatesRow
-		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+		if err := rows.Scan(&i.ID, &i.Name, &i.InventoryID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

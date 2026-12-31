@@ -239,6 +239,48 @@ func TestProjectPermissions(t *testing.T) {
 	want(t, e.Do(&admin, http.MethodPatch, path, obj{"default_environment": num(env)}), http.StatusOK)
 }
 
+// 移動 project 會讓新組織的管理者得到 job template 的執行權限。
+func TestProjectMoveWithTemplates(t *testing.T) {
+	e := newProjectEnv(t)
+	p, _ := e.create(e.Super, nil)
+	path := projectsPath + p + "/"
+	e.finish("successful")
+	typ := e.get(e.Super, "credential_types/?namespace=ssh")["results"].([]any)[0].(obj)["id"]
+	cred, _ := e.post(e.Super, "credentials/", obj{"name": "m", "credential_type": typ, "organization": e.OrgA.ID, "inputs": obj{}})
+	inv, _ := e.post(e.Super, "inventories/", obj{"name": "i", "organization": e.OrgA.ID})
+	var tpl int64
+	if err := e.Pool.QueryRow(t.Context(), `INSERT INTO job_templates (name, organization_id, project_id, inventory_id, playbook)
+		VALUES ('t', $1, $2, $3, 'a.yml') RETURNING id`, e.OrgA.ID, num(p), num(inv)).Scan(&tpl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Pool.Exec(t.Context(), "INSERT INTO job_template_credentials (job_template_id, credential_id) VALUES ($1, $2)", tpl, num(cred)); err != nil {
+		t.Fatal(err)
+	}
+	mover := e.User("mover", false)
+	e.assign(rbac.ProjectAdmin, mover, p)
+	e.assign(rbac.OrganizationAdmin, mover, id(e.OrgB.ID))
+	move := obj{"organization": e.OrgB.ID}
+	organization := func() (org int64) {
+		if err := e.Pool.QueryRow(t.Context(), "SELECT organization_id FROM job_templates WHERE id = $1", tpl).Scan(&org); err != nil {
+			t.Fatal(err)
+		}
+		return org
+	}
+	for _, grant := range []struct{ role, id string }{
+		{rbac.JobTemplateAdmin, id(tpl)}, {rbac.InventoryUse, inv}, {rbac.CredentialUse, cred},
+	} {
+		e.status(mover, http.MethodPatch, path, move, http.StatusForbidden, "")
+		if organization() != e.OrgA.ID {
+			t.Fatal("the job template was moved without permission")
+		}
+		e.assign(grant.role, mover, grant.id)
+	}
+	want(t, e.Do(&mover, http.MethodPatch, path, move), http.StatusOK)
+	if organization() != e.OrgB.ID {
+		t.Error("the job template was not moved")
+	}
+}
+
 func TestProjectUpdateLaunch(t *testing.T) {
 	e := newProjectEnv(t)
 	p, _ := e.create(e.AdminA, nil)

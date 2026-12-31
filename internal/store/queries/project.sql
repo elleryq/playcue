@@ -57,7 +57,11 @@ SELECT id FROM job_templates WHERE project_id = @project_id::bigint AND (ask_scm
 
 -- name: MoveProjectJobTemplates :many
 -- job template 的組織是 project 的組織。
-UPDATE job_templates SET organization_id = @organization_id WHERE project_id = @project_id::bigint RETURNING id, name;
+UPDATE job_templates SET organization_id = @organization_id WHERE project_id = @project_id::bigint RETURNING id, name, inventory_id;
+
+-- name: ListProjectTemplateCredentials :many
+SELECT c.job_template_id, c.credential_id FROM job_template_credentials c JOIN job_templates t ON t.id = c.job_template_id
+WHERE t.project_id = @project_id::bigint ORDER BY c.job_template_id, c.credential_id;
 
 -- name: DeleteProjectUpdates :exec
 -- 刪除 project 之前刪除它所有的 update，事件由刪除分割清除。

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -233,6 +234,9 @@ func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedH
 		if len(names) == 0 {
 			return nil, core.FieldError("hosts", fmt.Sprintf("Cannot relaunch because previous job had 0 %s hosts.", "failed"))
 		}
+		if i := slices.IndexFunc(names, isPattern); i >= 0 {
+			return nil, core.FieldError("hosts", fmt.Sprintf("Cannot retry on %s hosts, the host name %q would be interpreted as a pattern.", "failed", names[i]))
+		}
 		limit = new(strings.Join(names, ","))
 	}
 	var l *Launch
@@ -246,9 +250,27 @@ func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedH
 		return nil, err
 	}
 	if limit != nil { // 不是使用者提供的值，不放進 Prompts
+		// 失敗的 host 來自 j 的範圍，job template 之後改變的 limit 可能已經排除它們。
+		if l.Template != nil && !l.Template.Ask.Limit && l.Options.Limit != j.Options.Limit {
+			l.Unprompted = true
+		}
 		l.Options.Limit = *limit
 	}
 	return l, nil
+}
+
+// isPattern 回報 host 的名稱放在 limit 中時會不會被 ansible 當作 pattern，選到其他的 host。名稱來自執行端回報的結果，也
+// 可能是 add_host 加入的。
+func isPattern(name string) bool {
+	if name == "" || name == "all" || name == "ungrouped" || strings.ContainsAny(name, ",*?[]") || strings.ContainsAny(name[:1], "!&~@") ||
+		strings.TrimSpace(name) != name {
+		return true
+	}
+	if strings.Contains(name, ":") { // pattern 的分隔字元，IPv6 位址除外
+		_, err := netip.ParseAddr(name)
+		return err != nil
+	}
+	return false
 }
 
 func (s *Service) copyJob(ctx context.Context, tx pgx.Tx, j Job) (*Launch, error) {

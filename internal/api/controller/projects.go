@@ -530,7 +530,9 @@ func (s *Server) updateProject(ctx context.Context, cur proj, p *resource.Payloa
 		func(ctx context.Context, tx pgx.Tx, rb *rbac.Service, actor identity.User) error {
 			err := check(ctx, rb, actor, locked)
 			if err == nil {
-				_, err = s.Projects.Update(ctx, tx, &actor.ID, locked, ch)
+				_, err = s.Projects.Update(ctx, tx, &actor.ID, locked, ch, func(ctx context.Context, t project.MovedTemplate) error {
+					return requireTemplateMove(ctx, rb, actor, t)
+				})
 			}
 			return err
 		})
