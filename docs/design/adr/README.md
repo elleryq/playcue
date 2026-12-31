@@ -66,3 +66,4 @@
 | [0050](0050-execution-environments.md) | execution environment：檢視權限沿用組織，選擇的順序同 AWX，預設是最早建立的全域 execution environment | 已採用 |
 | [0051](0051-settings-api.md) | 設定的端點兩套 API 共用，沒有送出的設定不變，拒絕不存在的名稱，每個改變的設定各有一筆稽核紀錄 | 已採用 |
 | [0052](0052-projects-and-updates.md) | project update：worker 取得原始碼，EE 只安裝 requirements，與結果在同一個交易中更新 project | 已採用 |
+| [0053](0053-job-templates-and-jobs.md) | job template：啟動時固定執行的內容，另外記下使用者提供的值，會改變執行內容的修改需要 credential 的使用權限 | 已採用 |
