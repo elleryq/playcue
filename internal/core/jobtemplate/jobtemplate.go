@@ -97,9 +97,9 @@ func Harmless(cur, next Template) bool {
 	for _, t := range []*Template{&cur, &next} {
 		t.Name, t.Description, t.Modified, t.ModifiedByID = "", "", time.Time{}, nil
 		t.Options.Forks, t.Options.Limit, t.Options.Verbosity, t.Options.Timeout = 0, "", 0, 0
-		t.Options.JobTags, t.Options.SkipTags, t.Options.ForceHandlers, t.Options.DiffMode = "", "", false, false
+		t.JobTags, t.Options.SkipTags, t.ForceHandlers, t.Options.DiffMode = "", "", false, false
 		t.Ask.Forks, t.Ask.Limit, t.Ask.Verbosity, t.Ask.Timeout = false, false, false, false
-		t.Ask.Tags, t.Ask.SkipTags, t.Ask.DiffMode = false, false, false
+		t.Tags, t.Ask.SkipTags, t.Ask.DiffMode = false, false, false
 	}
 	a, b := auditSchema.Values(cur), auditSchema.Values(next)
 	return len(a) == len(b) && len(auditSchema.Diff(cur, next)) == 0
@@ -166,6 +166,12 @@ func (s *Service) RecentJobs(ctx context.Context, ids []int64) (map[int64][]Rece
 // Credentials 回傳每個 job template 的 credential 的 id。
 func (s *Service) Credentials(ctx context.Context, ids []int64) (map[int64][]int64, error) {
 	return templateCredentials(ctx, db.New(s.conn), ids...)
+}
+
+// LockedCredentials 在交易 tx 中回傳 t 的 credential 的 id。t 是 Lock 的結果，所以之後不會增加。
+func (s *Service) LockedCredentials(ctx context.Context, tx pgx.Tx, t Template) ([]int64, error) {
+	ids, err := templateCredentials(ctx, db.New(tx), t.ID)
+	return ids[t.ID], err
 }
 
 func templateCredentials(ctx context.Context, q *db.Queries, ids ...int64) (map[int64][]int64, error) {
@@ -457,9 +463,9 @@ func (s *Service) validate(ctx context.Context, cur *Template, t Template) error
 		maxForks = 0
 	}
 	checkOptions(ve, t.Options, maxForks)
-	if t.InventoryID == nil && !t.Ask.Inventory {
+	if t.InventoryID == nil && !t.Inventory {
 		// 使用的 inventory 被刪除之後，仍然可以修改其他欄位。
-		if cur == nil || cur.InventoryID != nil || cur.Ask.Inventory {
+		if cur == nil || cur.InventoryID != nil || cur.Inventory {
 			ve.AddField("inventory", "You must either set a default value or ask to prompt on launch.")
 		}
 	}

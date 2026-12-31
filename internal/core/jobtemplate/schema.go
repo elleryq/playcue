@@ -91,6 +91,20 @@ var JobSchema = &query.Schema{
 	Order:  []string{"id"},
 }
 
+// TemplateCredentials 是 job template 的 credential，加在 credential.Schema 的查詢上。
+func TemplateCredentials(id int64) query.Cond {
+	return query.SQL(func(arg func(any) string, t string) string {
+		return t + ".id IN (SELECT tc.credential_id FROM job_template_credentials tc WHERE tc.job_template_id = " + arg(id) + ")"
+	})
+}
+
+// JobCredentials 是 job 使用的 credential，加在 credential.Schema 的查詢上。
+func JobCredentials(id int64) query.Cond {
+	return query.SQL(func(arg func(any) string, t string) string {
+		return t + ".id IN (SELECT jc.credential_id FROM job_credentials jc WHERE jc.job_id = " + arg(id) + ")"
+	})
+}
+
 // jobRef 把關聯 f 的外鍵改為 unified_jobs 的 column。
 func jobRef(f query.Field, column string) query.Field {
 	rel := *f.Relation

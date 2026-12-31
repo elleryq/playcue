@@ -143,6 +143,23 @@ func (f *fixture) projectUpdate() string {
 	return f.lastID("project_updates")
 }
 
+// template 建立使用新的 project 與 inventory 的 job template。
+func (f *fixture) template(org int64) string {
+	f.T.Helper()
+	p := f.project(org)
+	if _, err := f.Pool.Exec(f.T.Context(), "UPDATE projects SET playbook_files = '{site.yml}', scm_revision = 'abc' WHERE id = "+p); err != nil {
+		f.T.Fatal(err)
+	}
+	return f.create("job_templates", obj{"name": f.name(), "project": num(p), "inventory": num(f.inventory()), "playbook": "site.yml"})
+}
+
+// job 啟動新的 job 並回傳它的 id。
+func (f *fixture) job() string {
+	f.T.Helper()
+	apitest.Want(f.T, f.Do(&f.Super, http.MethodPost, "/api/v2/job_templates/"+f.template(f.OrgA.ID)+"/launch/", nil), http.StatusCreated)
+	return f.lastID("jobs")
+}
+
 type hostKeys struct {
 	host      string
 	inventory int64
@@ -372,6 +389,43 @@ var writes = map[string]write{
 		f.finishJobs()
 		return u, nil
 	}, []string{"delete project_update"}},
+	"POST job_templates/": {noKey(func(f *fixture) any {
+		p := f.project(f.OrgA.ID)
+		if _, err := f.Pool.Exec(f.T.Context(), "UPDATE projects SET playbook_files = '{site.yml}' WHERE id = "+p); err != nil {
+			f.T.Fatal(err)
+		}
+		return obj{"name": f.name(), "project": num(p), "inventory": num(f.inventory()), "playbook": "site.yml"}
+	}), []string{"create job_template"}},
+	"PUT job_templates/{key}/": {func(f *fixture) (string, any) {
+		return f.template(f.OrgA.ID), obj{"name": f.name(), "extra_vars": "a: 1"}
+	}, []string{"update job_template"}},
+	"PATCH job_templates/{key}/":  {func(f *fixture) (string, any) { return f.template(f.OrgA.ID), obj{"name": f.name()} }, []string{"update job_template"}},
+	"DELETE job_templates/{key}/": {func(f *fixture) (string, any) { return f.template(f.OrgA.ID), nil }, []string{"delete job_template"}},
+	"POST job_templates/{key}/credentials/": {func(f *fixture) (string, any) {
+		c, _ := f.credential()
+		return f.template(f.OrgA.ID), obj{"id": num(c)}
+	}, []string{"associate job_template"}},
+	"POST job_templates/{key}/credentials/#remove": {func(f *fixture) (string, any) {
+		c, _ := f.credential()
+		t := f.template(f.OrgA.ID)
+		if rec := f.Do(&f.Super, http.MethodPost, "/api/v2/job_templates/"+t+"/credentials/", obj{"id": num(c)}); rec.Code != http.StatusNoContent {
+			f.T.Fatalf("add credential = %d %s", rec.Code, rec.Body)
+		}
+		return t, obj{"id": num(c), "disassociate": true}
+	}, []string{"disassociate job_template"}},
+	"POST job_templates/{key}/launch/": {func(f *fixture) (string, any) { return f.template(f.OrgA.ID), nil }, []string{"create job"}},
+	"POST jobs/{key}/cancel/":          {func(f *fixture) (string, any) { return f.job(), nil }, []string{"update job"}},
+	"POST jobs/{key}/relaunch/":        {func(f *fixture) (string, any) { return f.job(), nil }, []string{"create job"}},
+	"DELETE jobs/{key}/": {func(f *fixture) (string, any) {
+		j := f.job()
+		f.finishJobs()
+		return j, nil
+	}, []string{"delete job"}},
+	"DELETE organizations/{key}/#job_templates": {func(f *fixture) (string, any) {
+		o := f.org()
+		f.template(o.ID)
+		return apitest.ID(o.ID), nil
+	}, []string{"delete project", "delete job_template", "delete organization"}},
 	"DELETE organizations/{key}/#projects": {func(f *fixture) (string, any) {
 		o := f.org()
 		f.project(o.ID)
@@ -683,6 +737,7 @@ func TestWriteFailsWithoutActivity(t *testing.T) {
 	tables := []string{
 		"users", "organizations", "execution_environments", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
 		"role_team_assignments", "tokens", "sessions", "credentials", "settings", "projects", "project_updates", "unified_jobs",
+		"job_templates", "job_template_credentials", "jobs",
 	}
 	snapshot := func() string {
 		t.Helper()

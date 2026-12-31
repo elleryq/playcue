@@ -149,7 +149,7 @@ func (s *Service) accept(ctx context.Context, tx pgx.Tx, t Template, p Prompts, 
 		}
 		return true
 	}
-	if len(p.ExtraVars) > 0 && ok("extra_vars", t.Ask.Variables) {
+	if len(p.ExtraVars) > 0 && ok("extra_vars", t.Variables) {
 		vars, err := inventory.ParseVariables(t.ExtraVars)
 		if err != nil {
 			return nil, core.FieldError("extra_vars", err.Error())
@@ -161,15 +161,15 @@ func (s *Service) accept(ctx context.Context, tx pgx.Tx, t Template, p Prompts, 
 		}
 		l.Options.ExtraVars, l.Prompts.ExtraVars = string(merged), p.ExtraVars
 	}
-	if p.InventoryID != nil && !same(t.InventoryID, p.InventoryID) && ok("inventory", t.Ask.Inventory) {
+	if p.InventoryID != nil && !same(t.InventoryID, p.InventoryID) && ok("inventory", t.Inventory) {
 		l.Options.InventoryID, l.Prompts.InventoryID = p.InventoryID, p.InventoryID
 	}
-	if p.EnvironmentID != nil && !same(t.EnvironmentID, p.EnvironmentID) && ok("execution_environment", t.Ask.ExecutionEnvironment) {
+	if p.EnvironmentID != nil && !same(t.EnvironmentID, p.EnvironmentID) && ok("execution_environment", t.ExecutionEnvironment) {
 		l.Options.EnvironmentID, l.Prompts.EnvironmentID = p.EnvironmentID, p.EnvironmentID
 	}
 	prompt(&l.Options.SCMBranch, &l.Prompts.SCMBranch, p.SCMBranch, t.Ask.SCMBranch, "scm_branch", ok)
 	prompt(&l.Options.Limit, &l.Prompts.Limit, p.Limit, t.Ask.Limit, "limit", ok)
-	prompt(&l.Options.JobTags, &l.Prompts.JobTags, p.JobTags, t.Ask.Tags, "job_tags", ok)
+	prompt(&l.Options.JobTags, &l.Prompts.JobTags, p.JobTags, t.Tags, "job_tags", ok)
 	prompt(&l.Options.SkipTags, &l.Prompts.SkipTags, p.SkipTags, t.Ask.SkipTags, "skip_tags", ok)
 	prompt(&l.Options.JobType, &l.Prompts.JobType, p.JobType, t.Ask.JobType, "job_type", ok)
 	prompt(&l.Options.Verbosity, &l.Prompts.Verbosity, p.Verbosity, t.Ask.Verbosity, "verbosity", ok)
@@ -190,7 +190,7 @@ func (s *Service) accept(ctx context.Context, tx pgx.Tx, t Template, p Prompts, 
 	if l.creds, err = loadCredentials(ctx, s.creds.WithTx(tx), slices.Concat(l.templateCreds, added)); err != nil {
 		return nil, err
 	}
-	if len(added) > 0 && ok("credentials", t.Ask.Credential) {
+	if len(added) > 0 && ok("credentials", t.Credential) {
 		l.Prompts.Credentials = added
 		l.Credentials = nil
 		for _, id := range l.templateCreds { // 同類型的由提供的取代
@@ -253,7 +253,7 @@ func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedH
 	}
 	if limit != nil { // 不是使用者提供的值，不放進 Prompts
 		// 失敗的 host 來自 j 的範圍，job template 之後改變的 limit 可能已經排除它們。
-		if l.Template != nil && !l.Template.Ask.Limit && l.Options.Limit != j.Options.Limit {
+		if l.Template != nil && !l.Template.Ask.Limit && l.Options.Limit != j.Limit {
 			l.Unprompted = true
 		}
 		l.Options.Limit = *limit
@@ -407,8 +407,8 @@ func (l *Launch) Run(ctx context.Context, actor *int64, passwords map[string]str
 // check 檢查能不能啟動。waitFor 是還沒有成功同步過的 project 要等待的 update，used 是需要的密碼。
 func (l *Launch) check(ctx context.Context, passwords map[string]string) (waitFor *int64, used map[string]string, err error) {
 	ve := &core.ValidationError{}
-	switch {
-	case l.project == nil:
+	switch l.project {
+	case nil:
 		ve.AddField("project", requiredProject)
 	default:
 		if waitFor, err = l.checkProject(ctx, ve); err != nil {
@@ -429,6 +429,9 @@ func (l *Launch) check(ctx context.Context, passwords map[string]string) (waitFo
 		forks = 0
 	}
 	checkOptions(ve, l.Options, forks)
+	if hasNUL(l.Prompts.ExtraVars) { // jsonb 不接受
+		ve.AddField("extra_vars", "Null characters are not allowed.")
+	}
 	l.checkCredentials(ve)
 	needed, err := l.Passwords()
 	if err != nil {
@@ -446,6 +449,23 @@ func (l *Launch) check(ctx context.Context, passwords map[string]string) (waitFo
 		return nil, nil, err
 	}
 	return waitFor, used, l.checkHostLimit(ctx)
+}
+
+// hasNUL 回報 JSON 的值 v 中有沒有含有 NUL 的字串。
+func hasNUL(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.ContainsRune(v, 0)
+	case []any:
+		return slices.ContainsFunc(v, hasNUL)
+	case map[string]any:
+		for k, x := range v {
+			if strings.ContainsRune(k, 0) || hasNUL(x) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkProject 檢查 project 有沒有可以使用的內容（ADR 0053）。

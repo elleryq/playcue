@@ -71,6 +71,34 @@ func EventChildren(j Job, uuid string) query.Cond {
 	}))
 }
 
+// HostEvents 是 host 的事件，加在 TypeJob 的 EventSchema 的查詢上。只有 host 已經有結果的 job（ADR 0053）。
+func HostEvents(hostID int64) query.Cond { return hostEvents(oneHostSQL, hostID) }
+
+// GroupEvents 同 HostEvents，是屬於 group 或它任何一層子 group 的 host。
+func GroupEvents(groupID int64) query.Cond { return hostEvents(inventory.AllGroupHostsSQL, groupID) }
+
+// HostResults 是 host 的結果，加在 HostSummarySchema 的查詢上。
+func HostResults(hostID int64) query.Cond { return hostResults(oneHostSQL, hostID) }
+
+// GroupResults 同 HostResults，是屬於 group 或它任何一層子 group 的 host。
+func GroupResults(groupID int64) query.Cond { return hostResults(inventory.AllGroupHostsSQL, groupID) }
+
+func oneHostSQL(id string) string { return "SELECT " + id + "::bigint" }
+
+func hostResults(hosts func(id string) string, id int64) query.Cond {
+	return query.SQL(func(arg func(any) string, t string) string { return t + ".host_id IN (" + hosts(arg(id)) + ")" })
+}
+
+func hostEvents(hosts func(id string) string, id int64) query.Cond {
+	return query.SQL(func(arg func(any) string, t string) string {
+		in := hosts(arg(id))
+		from := " FROM job_host_summaries hs JOIN unified_jobs hj ON hj.id = hs.job_id WHERE hs.host_id IN (" + in + ")"
+		// 建立時間的範圍讓查詢只讀取需要的分割：在開始執行時就可以排除其他的。
+		return t + ".host_id IN (" + in + ") AND (" + t + ".job_id, " + t + ".job_created) IN (SELECT hj.id, hj.created" + from + ")" +
+			" AND " + t + ".job_created BETWEEN (SELECT min(hj.created)" + from + ") AND (SELECT max(hj.created)" + from + ")"
+	})
+}
+
 const (
 	// StdoutPreview 是沒有要求完整內容時，Stdout 最多讀取的字元數；AWX 的 EVENT_STDOUT_MAX_BYTES_DISPLAY 再加一個，
 	// 讓呼叫端知道有沒有超過。

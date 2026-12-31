@@ -40,7 +40,9 @@ type jobOutput[P any] struct {
 //   - job：job_events/、job_host_summaries/，以及 job_events/<id>/、job_events/<id>/children/、job_host_summaries/<id>/
 //   - project update：events/
 //   - ad hoc command：events/，以及 ad_hoc_command_events/<id>/
-func registerJobOutput[P any](s *Server, mux *http.ServeMux, prefix string, o jobOutput[P]) {
+//
+// 回傳事件與 host 結果的資源，給 host、group 的子端點使用；host 結果只有 job 有。
+func registerJobOutput[P any](s *Server, mux *http.ServeMux, prefix string, o jobOutput[P]) (*resource.Resource[event], *resource.Resource[hostResult]) {
 	resource.RegisterSubView(mux, s.api, prefix, &resource.SubView[P]{
 		Name: o.Name + " Stdout", Parent: o.Parent, Path: "stdout",
 		Serve: func(w http.ResponseWriter, r *http.Request, p P) error { return s.serveStdout(w, r, o.Job(p)) },
@@ -59,11 +61,11 @@ func registerJobOutput[P any](s *Server, mux *http.ServeMux, prefix string, o jo
 		resource.Register(mux, s.api, prefix, events)
 	}
 	if o.Type != job.TypeJob {
-		return
+		return events, nil
 	}
 	resource.RegisterSubList(mux, s.api, prefix, &resource.SubList[event, event]{
 		Name: "Job Event Children List", Parent: events, Child: events, Path: "children",
-		Filter: func(e event) query.Cond { return job.EventChildren(e.job, e.UUID) },
+		Filter: func(e event) query.Cond { return job.EventChildren(e.job.Job, e.UUID) },
 	})
 	summaries := jobHostSummaries(s, o)
 	resource.Register(mux, s.api, prefix, summaries)
@@ -71,6 +73,7 @@ func registerJobOutput[P any](s *Server, mux *http.ServeMux, prefix string, o jo
 		Name: "Job Host Summaries List", Parent: o.Parent, Child: summaries, Path: "job_host_summaries",
 		Filter: func(p P) query.Cond { return job.HostSummarySchema.Eq("job", o.Job(p).ID) },
 	})
+	return events, summaries
 }
 
 // visibleThroughJob 是屬於工作的資料（有 job_id 欄位）的可見範圍：看得到工作就看得到。
@@ -93,7 +96,7 @@ func visibleThroughJob[P any](parent *resource.Resource[P]) func(context.Context
 // event 是事件與它的工作、host。
 type event struct {
 	job.Event
-	job  job.Job
+	job  relatedJob
 	host *objectSummary
 }
 
@@ -117,12 +120,22 @@ type jobSummaryExtra struct {
 	Elapsed    float64    `json:"elapsed"`
 	Type       job.Type   `json:"type"`
 	CanceledOn *time.Time `json:"canceled_on"`
+	// 沒有 job template（例如已經刪除）時省略。
+	JobTemplateID   *int64  `json:"job_template_id,omitempty"`
+	JobTemplateName *string `json:"job_template_name,omitempty"`
 }
 
-func summarizeJob(j job.Job) jobSummary {
+// relatedJob 是事件或 host 結果的工作與它的 job template。
+type relatedJob struct {
+	job.Job
+	templateID   *int64
+	templateName *string
+}
+
+func summarizeJob(j relatedJob) jobSummary {
 	s := jobSummary{objectSummary: objectSummary{j.ID, j.Name, j.Description}, Status: j.Status, Failed: j.Failed}
 	if j.Type == job.TypeJob {
-		s.jobSummaryExtra = &jobSummaryExtra{j.Elapsed, j.Type, j.CanceledOn}
+		s.jobSummaryExtra = &jobSummaryExtra{j.Elapsed, j.Type, j.CanceledOn, j.templateID, j.templateName}
 	}
 	return s
 }
@@ -362,7 +375,7 @@ func truncateStdout(s string, size int) string {
 // hostResult 是 host 的結果與它的工作、host。
 type hostResult struct {
 	job.HostSummary
-	job  job.Job
+	job  relatedJob
 	host *objectSummary
 }
 
@@ -453,7 +466,7 @@ func (m hostSummaries) get(id *int64) *objectSummary {
 }
 
 // jobsAndHosts 回傳 n 筆資料的工作與 host。
-func (s *Server) jobsAndHosts(ctx context.Context, n int, ids func(int) (jobID int64, hostID *int64)) (map[int64]job.Job, hostSummaries, error) {
+func (s *Server) jobsAndHosts(ctx context.Context, n int, ids func(int) (jobID int64, hostID *int64)) (map[int64]relatedJob, hostSummaries, error) {
 	var jobIDs, hostIDs []int64
 	seen := map[int64]bool{}
 	for i := range n {
@@ -466,9 +479,22 @@ func (s *Server) jobsAndHosts(ctx context.Context, n int, ids func(int) (jobID i
 			hostIDs = append(hostIDs, *h)
 		}
 	}
-	jobs, err := job.ByID(ctx, s.DB, jobIDs)
+	found, err := job.ByID(ctx, s.DB, jobIDs)
 	if err != nil {
 		return nil, nil, err
+	}
+	templates, err := db.New(s.DB).ListJobTemplatesOfJobs(ctx, jobIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	jobs := make(map[int64]relatedJob, len(found))
+	for id, j := range found {
+		jobs[id] = relatedJob{Job: j}
+	}
+	for _, t := range templates {
+		j := jobs[t.JobID]
+		j.templateID, j.templateName = &t.ID, &t.Name
+		jobs[t.JobID] = j
 	}
 	rows, err := db.New(s.DB).ListHostNames(ctx, hostIDs)
 	hosts := make(hostSummaries, len(rows))

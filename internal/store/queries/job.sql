@@ -189,3 +189,18 @@ DELETE FROM unified_jobs WHERE id IN (
         AND NOT EXISTS (SELECT FROM unified_job_dependencies d JOIN unified_jobs w ON w.id = d.job_id
             WHERE d.depends_on_id = j.id AND w.status IN ('pending', 'waiting', 'running'))
     ORDER BY j.created LIMIT @batch FOR UPDATE SKIP LOCKED);
+
+-- name: ListJobTemplatesOfJobs :many
+-- 工作的 job template，給事件與 host 結果的摘要使用。
+SELECT r.id AS job_id, t.id, t.name FROM jobs r JOIN job_templates t ON t.id = r.job_template_id WHERE r.id = ANY(@ids::bigint[]);
+
+-- name: ListHostRecentJobs :many
+-- 每個 host 最近有結果的 5 個 job，新的在前。
+SELECT s.host_id::bigint AS host_id, s.id AS summary_id, s.failed AS host_failed, j.id, j.name, j.description, j.status, j.failed,
+    j.finished, j.canceled_on, t.id AS template_id, t.name AS template_name
+FROM unnest(@ids::bigint[]) AS h(id)
+    JOIN LATERAL (SELECT x.* FROM job_host_summaries x WHERE x.host_id = h.id ORDER BY x.id DESC LIMIT 5) s ON true
+    JOIN unified_jobs j ON j.id = s.job_id
+    LEFT JOIN jobs r ON r.id = j.id
+    LEFT JOIN job_templates t ON t.id = r.job_template_id
+ORDER BY s.host_id, s.id DESC;

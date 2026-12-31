@@ -132,6 +132,10 @@ CREATE TRIGGER unified_jobs_delete_passwords AFTER UPDATE OF status ON unified_j
     FOR EACH ROW WHEN (NEW.type = 'job' AND NEW.status IN ('successful', 'failed', 'error', 'canceled'))
     EXECUTE FUNCTION job_passwords_delete();
 
+-- 依 host 取出最近的結果。
+DROP INDEX job_host_summaries_host_id_idx;
+CREATE INDEX job_host_summaries_host_id_idx ON job_host_summaries (host_id, id);
+
 -- 角色的名稱不可重複，同 00013。
 -- +goose StatementBegin
 DO $$
@@ -178,6 +182,8 @@ WHERE rd.managed;
 DELETE FROM role_definitions WHERE managed AND name = 'Organization JobTemplate Admin';
 DELETE FROM role_definitions WHERE content_type = 'job_template';
 DELETE FROM role_definition_permissions WHERE permission LIKE '%\_job\_template';
+DROP INDEX job_host_summaries_host_id_idx;
+CREATE INDEX job_host_summaries_host_id_idx ON job_host_summaries (host_id);
 DROP TRIGGER unified_jobs_delete_passwords ON unified_jobs;
 DROP FUNCTION job_passwords_delete();
 DROP TABLE job_passwords;

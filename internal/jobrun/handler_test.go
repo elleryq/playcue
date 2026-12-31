@@ -137,7 +137,7 @@ func (e *env) credential(namespace string, in credential.Inputs) int64 {
 	e.Helper()
 	var typ int64
 	must(e.T, e.pool.QueryRow(e.Context(), "SELECT id FROM credential_types WHERE namespace = $1", namespace).Scan(&typ))
-	c, err := e.h.Credentials.Create(e.Context(), nil, credential.Credential{Name: namespace, OrganizationID: &e.org, CredentialTypeID: typ}, in, 0)
+	c, err := e.h.Credentials.Create(e.Context(), nil, credential.Credential{Name: namespace + strconv.Itoa(int(e.count("credentials"))), OrganizationID: &e.org, CredentialTypeID: typ}, in, 0)
 	must(e.T, err)
 	return c.ID
 }
@@ -146,7 +146,7 @@ func (e *env) credential(namespace string, in credential.Inputs) int64 {
 func (e *env) launch(t jobtemplate.Template, p jobtemplate.Prompts, passwords map[string]string, creds ...int64) (j jobtemplate.Job) {
 	e.Helper()
 	t.Name = "t" + strconv.Itoa(len(e.Name())+int(e.count("job_templates")))
-	t.Options.JobType, t.Options.InventoryID, t.Options.ProjectID = jobtemplate.TypeRun, &e.inv, &e.project.ID
+	t.Options.JobType, t.InventoryID, t.ProjectID = jobtemplate.TypeRun, &e.inv, &e.project.ID
 	if t.Playbook == "" {
 		t.Playbook = "site.yml"
 	}
@@ -285,8 +285,11 @@ func TestExtraVars(t *testing.T) {
 // 等待期間使用的物件被刪除，或 project 同步失敗。
 func TestFailures(t *testing.T) {
 	e := newEnv(t)
-	jinja := e.credential("ssh", credential.Inputs{"username": "{{ lookup('pipe', 'id') }}"})
-	e.wantFailure(e.launch(jobtemplate.Template{}, jobtemplate.Prompts{}, nil, jinja), "Inline Jinja")
+	for i, field := range []string{"username", "become_method", "become_username"} {
+		v := []string{"{{ lookup('pipe', 'id') }}", "{{ {'a': 1}['a'] }}", "{% set a = '%' %}x"}[i]
+		c := e.credential("ssh", credential.Inputs{field: v})
+		e.wantFailure(e.launch(jobtemplate.Template{}, jobtemplate.Prompts{}, nil, c), "Inline Jinja")
+	}
 
 	j := e.launch(jobtemplate.Template{}, jobtemplate.Prompts{}, nil)
 	e.exec("UPDATE jobs SET credential_count = 1 WHERE id = $1", j.ID)

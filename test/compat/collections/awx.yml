@@ -646,6 +646,131 @@
                 user: "{{ p }}-member"
                 object_id: "{{ r.id }}"
               register: r6
+
+            # job template 與 job（ADR 0053）。job 等待 project 的 update，停在 pending。project 有 allow_override，
+            # 所以還沒有取得原始碼時也可以指定 playbook。
+            - name: 建立 job template 使用的 inventory
+              awx.awx.inventory: &job_inventory
+                name: "{{ p }}-jobs"
+                organization: "{{ p }}-org"
+              register: jt_inventory
+            - name: 建立 Machine 的 credential
+              awx.awx.credential: &job_credential
+                name: "{{ p }}-machine"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                inputs: {username: root, password: ASK}
+              register: jt_credential
+            - name: 建立 job template
+              awx.awx.job_template: &job_template
+                name: "{{ p }}-jt"
+                organization: "{{ p }}-org"
+                project: "{{ p }}-project"
+                inventory: "{{ p }}-jobs"
+                playbook: site.yml
+                credentials: ["{{ p }}-machine"]
+                extra_vars: {color: red}
+                ask_limit_on_launch: true
+                ask_variables_on_launch: true
+              register: jt
+            - name: 再次建立 job template（沒有變更）
+              awx.awx.job_template: *job_template
+              register: jt2
+            - name: 修改 job template
+              awx.awx.job_template: &job_template_changed
+                name: "{{ p }}-jt"
+                organization: "{{ p }}-org"
+                project: "{{ p }}-project"
+                playbook: site.yml
+                credentials: ["{{ p }}-machine"]
+                verbosity: 1
+                become_enabled: true
+              register: jt3
+            - name: 修改後再次執行（沒有變更）
+              awx.awx.job_template: *job_template_changed
+              register: jt4
+            - name: 指派 job template 的角色給組織的成員
+              awx.awx.role_user_assignment:
+                role_definition: JobTemplate Execute
+                user: "{{ p }}-member"
+                object_id: "{{ jt.id }}"
+              register: jt5
+            - name: 沒有輸入密碼時不能啟動 job
+              awx.awx.job_launch:
+                name: "{{ p }}-jt"
+                organization: "{{ p }}-org"
+              register: jt6
+              failed_when: jt6 is not failed
+            - name: 啟動 job
+              awx.awx.job_launch:
+                name: "{{ p }}-jt"
+                organization: "{{ p }}-org"
+                limit: web
+                extra_vars: {size: 3}
+                credential_passwords: {ssh_password: "{{ plain_password }}"}
+              register: job
+            - name: 讀取 job
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/jobs/{{ job.id }}/"
+                url_username: "{{ playcue_admin_username }}"
+                url_password: "{{ playcue_admin_password }}"
+                force_basic_auth: true
+              register: job_detail
+            - name: 有還沒結束的 job 時不能刪除 job template
+              awx.awx.job_template: &job_template_absent
+                name: "{{ p }}-jt"
+                organization: "{{ p }}-org"
+                state: absent
+              register: jt7
+              failed_when: jt7 is not failed
+            - name: 取消 job
+              awx.awx.job_cancel: &job_cancel
+                job_id: "{{ job.id }}"
+              register: jt8
+            - name: 再次取消 job（沒有變更）
+              awx.awx.job_cancel: *job_cancel
+              register: jt9
+            - name: 刪除 job template
+              awx.awx.job_template: *job_template_absent
+              register: jt10
+            - name: 再次刪除 job template（沒有變更）
+              awx.awx.job_template: *job_template_absent
+              register: jt11
+            - name: 刪除 job template 使用的 inventory
+              awx.awx.inventory:
+                name: "{{ p }}-jobs"
+                organization: "{{ p }}-org"
+                state: absent
+            - name: 刪除 Machine 的 credential
+              awx.awx.credential:
+                name: "{{ p }}-machine"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                state: absent
+            - name: 檢查 job template 與 job
+              ansible.builtin.assert:
+                that:
+                  - jt is changed
+                  - jt2 is not changed
+                  - jt3 is changed
+                  - jt4 is not changed
+                  - jt.id == jt3.id
+                  - jt5 is changed
+                  - jt6.response.status_code == 400
+                  - jt6.response.json.passwords_needed_to_start == ['ssh_password']
+                  - job is changed
+                  - job.status == 'pending'
+                  - job_detail.json.limit == 'web'
+                  - job_detail.json.verbosity == 1
+                  - 'job_detail.json.extra_vars | from_json == {"color": "red", "size": 3}'
+                  - job_detail.json.summary_fields.credentials | map(attribute='id') | list == [jt_credential.id]
+                  - job_detail.json.inventory == jt_inventory.id
+                  - jt7.msg is search('being used by running jobs')
+                  - jt8 is changed
+                  - jt9 is not changed
+                  - jt10 is changed
+                  - jt11 is not changed
+
             - name: 有還沒結束的 update 時不能刪除 project
               awx.awx.project: &project_absent
                 name: "{{ p }}-project"

@@ -138,8 +138,8 @@ var jobAudit = audit.Define(audit.TypeJob, []audit.Field[Job]{
 	{Name: "inventory", Get: func(j Job) any { return j.InventoryID }},
 	{Name: "project", Get: func(j Job) any { return j.ProjectID }},
 	{Name: "playbook", Get: func(j Job) any { return j.Playbook }},
-	{Name: "scm_branch", Get: func(j Job) any { return j.Options.SCMBranch }},
-	{Name: "limit", Get: func(j Job) any { return j.Options.Limit }},
+	{Name: "scm_branch", Get: func(j Job) any { return j.SCMBranch }},
+	{Name: "limit", Get: func(j Job) any { return j.Limit }},
 	{Name: "credentials", Get: func(j Job) any { return j.Credentials }},
 	{Name: "prompts", Get: func(j Job) any { // extra_vars 常被用來傳遞密碼，另外只記錄有提供
 		p := j.Prompts

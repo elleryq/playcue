@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"maps"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -131,7 +130,7 @@ func (h *Handler) Prepare(ctx context.Context, uj job.Job, _ func(string)) (_ *j
 	if err != nil {
 		return nil, err
 	}
-	timeout := int64(j.Options.Timeout)
+	timeout := int64(j.Timeout)
 	if timeout == 0 {
 		if timeout, err = h.Settings.Int(ctx, settings.DefaultJobTimeout); err != nil {
 			return nil, err
@@ -265,7 +264,10 @@ func (h *Handler) credentials(ctx context.Context, j jobtemplate.Job) ([]*creden
 	return out, nil
 }
 
-var jinja = regexp.MustCompile(`\{\{[^}]+}}|\{%[^%]+%}`)
+// hasJinja 只看開頭的分隔字元：以完整的運算式比對時，運算式中的 } 或 % 會讓它漏掉。
+func hasJinja(v string) bool {
+	return strings.Contains(v, "{{") || strings.Contains(v, "{%") || strings.Contains(v, "{#")
+}
 
 // args 是 ansible-playbook 的參數。使用者提供的值都以 --name=value 傳遞，不會被當作其他參數。
 func (h *Handler) args(ctx context.Context, j jobtemplate.Job, creds []*credential.Values, injected *credential.Injection) ([]string, error) {
@@ -277,14 +279,14 @@ func (h *Handler) args(ctx context.Context, j jobtemplate.Job, creds []*credenti
 	}
 	value := func(name, v string) { flag(name+"="+v, v != "") }
 
-	flag("--check", j.Options.JobType == "check")
+	flag("--check", j.JobType == "check")
 	user := "root" // ansible 的預設是執行的使用者，在 execution environment 中沒有意義
 	for _, c := range creds {
 		if c.Namespace != credential.NamespaceMachine {
 			continue
 		}
 		for _, field := range []string{"username", "become_method", "become_username"} {
-			if jinja.MatchString(c.Get(field)) { // ansible 會把它們當作範本
+			if hasJinja(c.Get(field)) { // ansible 會把它們當作範本
 				return nil, &jobcontrol.Failure{Explanation: explainJinja}
 			}
 		}
@@ -295,8 +297,8 @@ func (h *Handler) args(ctx context.Context, j jobtemplate.Job, creds []*credenti
 	value("--user", user)
 	args = append(args, injected.Args...)
 	flag("--become", j.BecomeEnabled)
-	flag("--diff", j.Options.DiffMode)
-	forks := int64(j.Options.Forks)
+	flag("--diff", j.DiffMode)
+	forks := int64(j.Forks)
 	limit, err := h.Settings.Int(ctx, settings.MaxForks)
 	if err != nil {
 		return nil, err
@@ -306,10 +308,10 @@ func (h *Handler) args(ctx context.Context, j jobtemplate.Job, creds []*credenti
 	}
 	flag("--forks="+strconv.FormatInt(forks, 10), forks > 0)
 	flag("--force-handlers", j.ForceHandlers)
-	value("--limit", j.Options.Limit)
-	flag("-"+strings.Repeat("v", max(int(min(j.Options.Verbosity, 5)), 0)), j.Options.Verbosity > 0)
+	value("--limit", j.Limit)
+	flag("-"+strings.Repeat("v", max(int(min(j.Verbosity, 5)), 0)), j.Verbosity > 0)
 	value("--tags", j.JobTags)
-	value("--skip-tags", j.Options.SkipTags)
+	value("--skip-tags", j.SkipTags)
 	value("--start-at-task", j.StartAtTask)
 	return args, nil
 }

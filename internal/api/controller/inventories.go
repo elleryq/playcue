@@ -209,7 +209,7 @@ func renderInventory(c *resource.Context, i inv) any {
 		orgName = []string{i.org.Name}
 	}
 	rel := related(c, "inventories", resource.NamedURL([]string{i.Name}, orgName), i.CreatedByID, i.ModifiedByID)
-	rel = append(rel, sub(c, "inventories", i.ID, "hosts", "variable_data", "script", "activity_stream", "groups", "root_groups")...)
+	rel = append(rel, sub(c, "inventories", i.ID, "hosts", "variable_data", "script", "activity_stream", "job_templates", "groups", "root_groups")...)
 	rel = append(rel, link{"organization", c.URL("organizations", i.OrganizationID)})
 	return inventoryJSON{
 		ID: i.ID, Type: "inventory", URL: c.URL("inventories", i.ID), Related: rel,
@@ -262,7 +262,7 @@ func commonInput(p *resource.Payload) (name, description, variables *string) {
 
 // textInput 取出預設值是空字串的欄位。前後的空白對 YAML 有意義，variables 原樣保留。
 func textInput(p *resource.Payload, name string, limit int) *string {
-	f := resource.StringField{AllowBlank: true, NullAsEmpty: true, MaxLength: limit, KeepWhitespace: name == "variables"}
+	f := resource.StringField{AllowBlank: true, NullAsEmpty: true, MaxLength: limit, KeepWhitespace: name == "variables" || name == "extra_vars"}
 	if v, ok := p.String(name, f); ok {
 		return &v
 	}
@@ -532,8 +532,8 @@ func (s *Server) inventoryScript(r *http.Request, i inv) (any, error) {
 }
 
 // registerInventories 掛上 inventories/、hosts/、groups/ 與它們的子端點（ADR 0045）。
-func (s *Server) registerInventories(mux *http.ServeMux, prefix string, orgs *resource.Resource[organization], activity *resource.Resource[activityapi.Entry]) {
-	invs, hosts, groups := s.inventories(), s.hosts(), s.groups()
+func (s *Server) registerInventories(mux *http.ServeMux, prefix string, orgs *resource.Resource[organization], activity *resource.Resource[activityapi.Entry]) (invs *resource.Resource[inv], hosts *resource.Resource[host], groups *resource.Resource[group]) {
+	invs, hosts, groups = s.inventories(), s.hosts(), s.groups()
 	resource.Register(mux, s.api, prefix, invs)
 	resource.Register(mux, s.api, prefix, hosts)
 	resource.Register(mux, s.api, prefix, groups)
@@ -581,4 +581,5 @@ func (s *Server) registerInventories(mux *http.ServeMux, prefix string, orgs *re
 		Name: "Group Activity Stream List", Parent: groups, Child: activity, Path: "activity_stream",
 		Filter: func(g group) query.Cond { return audit.ObjectIs(audit.TypeGroup, g.ID) },
 	})
+	return invs, hosts, groups
 }

@@ -407,17 +407,8 @@ func (s *Server) projectInput(ctx context.Context, p *resource.Payload, cur *pro
 	if cur != nil {
 		was, curOrg = *cur, &cur.OrganizationID
 	}
-	// ref 取出關聯物件，除了目前的以外都要看得到。
 	ref := func(name, typ string, f resource.RefField, cur *int64) (*int64, bool, error) {
-		id, ok := p.Ref(name, f)
-		if !ok || id == nil || cur != nil && *cur == *id {
-			return id, ok, nil
-		}
-		visible, err := s.RBAC.CanViewObject(ctx, currentUser(ctx), rbac.Object{Type: typ, ID: *id})
-		if err == nil && !visible {
-			p.RefNotFound(name, *id)
-		}
-		return id, true, err
+		return s.visibleRef(ctx, p, name, typ, f, cur)
 	}
 	org, _, err := ref("organization", rbac.TypeOrganization, resource.RefField{Required: cur == nil}, curOrg)
 	if err != nil {
@@ -435,6 +426,19 @@ func (s *Server) projectInput(ctx context.Context, p *resource.Payload, cur *pro
 		ch.DefaultEnvironment = &id
 	}
 	return ch, p.Err()
+}
+
+// visibleRef 取出請求中的關聯物件 name，除了目前的 cur 以外都要看得到。ok 表示請求中有合格的值。
+func (s *Server) visibleRef(ctx context.Context, p *resource.Payload, name, typ string, f resource.RefField, cur *int64) (id *int64, ok bool, err error) {
+	id, ok = p.Ref(name, f)
+	if !ok || id == nil || cur != nil && *cur == *id {
+		return id, ok, nil
+	}
+	visible, err := s.RBAC.CanViewObject(ctx, currentUser(ctx), rbac.Object{Type: typ, ID: *id})
+	if err == nil && !visible {
+		p.RefNotFound(name, *id)
+	}
+	return id, true, err
 }
 
 // secondsInput 取出秒數，建立與 PUT 時沒有送出則是 0。

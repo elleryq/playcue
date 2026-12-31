@@ -8,6 +8,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"time"
 )
 
 const abandonWorkUnit = `-- name: AbandonWorkUnit :exec
@@ -611,6 +612,97 @@ func (q *Queries) ListHostNames(ctx context.Context, ids []int64) ([]ListHostNam
 	for rows.Next() {
 		var i ListHostNamesRow
 		if err := rows.Scan(&i.ID, &i.Name, &i.Description); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostRecentJobs = `-- name: ListHostRecentJobs :many
+SELECT s.host_id::bigint AS host_id, s.id AS summary_id, s.failed AS host_failed, j.id, j.name, j.description, j.status, j.failed,
+    j.finished, j.canceled_on, t.id AS template_id, t.name AS template_name
+FROM unnest($1::bigint[]) AS h(id)
+    JOIN LATERAL (SELECT x.id, x.job_id, x.host_id, x.host_name, x.changed, x.dark, x.failures, x.ignored, x.ok, x.processed, x.rescued, x.skipped, x.failed, x.created, x.modified FROM job_host_summaries x WHERE x.host_id = h.id ORDER BY x.id DESC LIMIT 5) s ON true
+    JOIN unified_jobs j ON j.id = s.job_id
+    LEFT JOIN jobs r ON r.id = j.id
+    LEFT JOIN job_templates t ON t.id = r.job_template_id
+ORDER BY s.host_id, s.id DESC
+`
+
+type ListHostRecentJobsRow struct {
+	HostID       int64
+	SummaryID    int64
+	HostFailed   bool
+	ID           int64
+	Name         string
+	Description  string
+	Status       string
+	Failed       bool
+	Finished     *time.Time
+	CanceledOn   *time.Time
+	TemplateID   *int64
+	TemplateName *string
+}
+
+// 每個 host 最近有結果的 5 個 job，新的在前。
+func (q *Queries) ListHostRecentJobs(ctx context.Context, ids []int64) ([]ListHostRecentJobsRow, error) {
+	rows, err := q.db.Query(ctx, listHostRecentJobs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostRecentJobsRow
+	for rows.Next() {
+		var i ListHostRecentJobsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.SummaryID,
+			&i.HostFailed,
+			&i.ID,
+			&i.Name,
+			&i.Description,
+			&i.Status,
+			&i.Failed,
+			&i.Finished,
+			&i.CanceledOn,
+			&i.TemplateID,
+			&i.TemplateName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listJobTemplatesOfJobs = `-- name: ListJobTemplatesOfJobs :many
+SELECT r.id AS job_id, t.id, t.name FROM jobs r JOIN job_templates t ON t.id = r.job_template_id WHERE r.id = ANY($1::bigint[])
+`
+
+type ListJobTemplatesOfJobsRow struct {
+	JobID int64
+	ID    int64
+	Name  string
+}
+
+// 工作的 job template，給事件與 host 結果的摘要使用。
+func (q *Queries) ListJobTemplatesOfJobs(ctx context.Context, ids []int64) ([]ListJobTemplatesOfJobsRow, error) {
+	rows, err := q.db.Query(ctx, listJobTemplatesOfJobs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListJobTemplatesOfJobsRow
+	for rows.Next() {
+		var i ListJobTemplatesOfJobsRow
+		if err := rows.Scan(&i.JobID, &i.ID, &i.Name); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

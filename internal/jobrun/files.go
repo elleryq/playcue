@@ -104,7 +104,7 @@ func (h *Handler) extraVars(ctx context.Context, j jobtemplate.Job, inventoryNam
 		"job_id": j.ID, "job_launch_type": j.LaunchType, "inventory_id": *j.InventoryID, "inventory_name": inventoryName,
 		"project_revision": p.key.Revision, "project_scm_branch": p.SCMBranch, "execution_node": j.ExecutionNode,
 	}
-	if b := j.Options.SCMBranch; b != "" {
+	if b := j.SCMBranch; b != "" {
 		meta["job_scm_branch"] = b
 	}
 	if j.TemplateID != nil {

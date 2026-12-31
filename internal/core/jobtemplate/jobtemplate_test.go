@@ -115,7 +115,7 @@ func (e *env) template(t Template) (out Template, err error) {
 	if t.ProjectID == nil {
 		t.ProjectID = &e.project
 	}
-	if t.InventoryID == nil && !t.Ask.Inventory {
+	if t.InventoryID == nil && !t.Inventory {
 		t.InventoryID = &e.inv
 	}
 	err = e.tx(func(ctx context.Context, tx pgx.Tx) (err error) {
@@ -271,11 +271,11 @@ func TestHarmless(t *testing.T) {
 	}{
 		"name":          {func(t *Template) { t.Name = "x" }, true},
 		"limit":         {func(t *Template) { t.Options.Limit, t.Ask.Limit = "x", true }, true},
-		"tags":          {func(t *Template) { t.Options.JobTags, t.Ask.Tags, t.Options.SkipTags = "x", true, "y" }, true},
+		"tags":          {func(t *Template) { t.JobTags, t.Tags, t.Options.SkipTags = "x", true, "y" }, true},
 		"same project":  {func(t *Template) { t.ProjectID = new(int64(1)) }, true},
 		"extra vars":    {func(t *Template) { t.ExtraVars = "a: 1" }, false},
-		"ask variables": {func(t *Template) { t.Ask.Variables = true }, false},
-		"ask inventory": {func(t *Template) { t.Ask.Inventory = true }, false},
+		"ask variables": {func(t *Template) { t.Variables = true }, false},
+		"ask inventory": {func(t *Template) { t.Inventory = true }, false},
 		"playbook":      {func(t *Template) { t.Playbook = "b.yml" }, false},
 		"organization":  {func(t *Template) { t.OrganizationID = 2 }, false},
 		"job type":      {func(t *Template) { t.Options.JobType = "check" }, false},
@@ -302,7 +302,7 @@ func TestLaunchPrompts(t *testing.T) {
 	if !slices.Equal(ignored, []string{"forks"}) {
 		t.Errorf("ignored = %v", ignored)
 	}
-	if j.Options.Limit != "db" || j.Options.Forks != 3 || j.Status != job.Pending || j.LaunchType != LaunchManual || *j.TemplateID != tpl.ID {
+	if j.Limit != "db" || j.Forks != 3 || j.Status != job.Pending || j.LaunchType != LaunchManual || *j.TemplateID != tpl.ID {
 		t.Errorf("job = %+v", j)
 	}
 	if want := `{"a":1,"b":"{{ x }}","n":12345678901234567890}`; j.ExtraVars != want {
@@ -319,8 +319,8 @@ func TestLaunchPrompts(t *testing.T) {
 	e.must(e.update(tpl.ID, Changes{Options: OptionChanges{Limit: new("other")}}))
 	got, err := e.svc.GetJob(t.Context(), j.ID)
 	e.must(err)
-	if got.Options.Limit != "db" {
-		t.Errorf("limit = %q", got.Options.Limit)
+	if got.Limit != "db" {
+		t.Errorf("limit = %q", got.Limit)
 	}
 	_, _, err = e.launch(9999, Prompts{}, nil)
 	if !errors.Is(err, core.ErrNotFound) {
@@ -511,7 +511,7 @@ func TestRelaunch(t *testing.T) {
 	e.must(e.update(tpl.ID, Changes{Options: OptionChanges{ExtraVars: new("a: 2")}}))
 	j, unprompted, err := e.relaunch(first.ID, true)
 	e.must(err)
-	if j.ExtraVars != `{"a":2,"b":"x"}` || j.Options.Limit != "bad,gone" || j.Prompts.Limit != nil || j.LaunchType != LaunchRelaunch || unprompted {
+	if j.ExtraVars != `{"a":2,"b":"x"}` || j.Limit != "bad,gone" || j.Prompts.Limit != nil || j.LaunchType != LaunchRelaunch || unprompted {
 		t.Errorf("job = %+v, unprompted %v", j, unprompted)
 	}
 	e.finish(j.ID, job.Successful)

@@ -144,9 +144,12 @@ func GroupHosts(groupID int64) query.Cond {
 
 // AllGroupHosts 是屬於 group 或它任何一層子 group 的 host，加在 HostSchema 的查詢上。
 func AllGroupHosts(groupID int64) query.Cond {
-	return subquery(func(id string) string {
-		return "SELECT gh.host_id FROM group_hosts gh WHERE gh.group_id IN (" + descendantsSQL(id) + ")"
-	}, groupID)
+	return subquery(AllGroupHostsSQL, groupID)
+}
+
+// AllGroupHostsSQL 是 AllGroupHosts 的 host 的 id 的查詢，id 是 group 的 id 的佔位符。
+func AllGroupHostsSQL(id string) string {
+	return "SELECT gh.host_id FROM group_hosts gh WHERE gh.group_id IN (" + descendantsSQL(id) + ")"
 }
 
 // HostGroups 是 host 直接所屬的 group，加在 GroupSchema 的查詢上。

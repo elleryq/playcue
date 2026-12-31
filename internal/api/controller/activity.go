@@ -52,6 +52,8 @@ type activityRelated struct {
 	ExecutionEnvironment []string `json:"execution_environment,omitempty"`
 	Project              []string `json:"project,omitempty"`
 	ProjectUpdate        []string `json:"project_update,omitempty"`
+	JobTemplate          []string `json:"job_template,omitempty"`
+	Job                  []string `json:"job,omitempty"`
 
 	// Setting 是設定所屬的分類的網址，同 AWX 不是陣列。
 	Setting string `json:"setting,omitempty"`
@@ -72,6 +74,8 @@ type activitySummary struct {
 	ExecutionEnvironment []activityObject  `json:"execution_environment,omitempty"`
 	Project              []activityObject  `json:"project,omitempty"`
 	ProjectUpdate        []activityObject  `json:"project_update,omitempty"`
+	JobTemplate          []activityObject  `json:"job_template,omitempty"`
+	Job                  []activityObject  `json:"job,omitempty"`
 	Setting              []activitySetting `json:"setting,omitempty"`
 
 	Actor *activityapi.Actor `json:"actor,omitempty"`
@@ -166,6 +170,8 @@ var activitySchema = &query.Schema{
 		activityObjectField("execution_environment", audit.TypeExecutionEnvironment, "name"),
 		activityObjectField("project", audit.TypeProject, "name"),
 		activityObjectField("project_update", audit.TypeProjectUpdate, "name"),
+		activityObjectField("job_template", audit.TypeJobTemplate, "name"),
+		activityObjectField("job", audit.TypeJob, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
 		{Name: "setting", Column: "(CASE WHEN {t}.object_type = '" + audit.TypeSetting + "' THEN {t}.object_name ELSE '' END)", Type: query.String},
@@ -250,10 +256,14 @@ func (s *Server) renderActivity(c *resource.Context, e activityapi.Entry) any {
 	}
 	// 其他操作的關聯物件是所屬的物件，例如 project update 的 project。
 	if e.RoleID == nil && e.RelatedType != nil && (e.Operation == audit.Associate || e.Operation == audit.Disassociate) {
-		// group 的成員：host 是 hosts，子 group 是 children（AWX 的關聯名稱）。
-		out.ObjectAssociation = "children"
-		if *e.RelatedType == audit.TypeHost {
+		// AWX 的關聯名稱。group 的成員是 hosts 與 children（子 group），job template 是 credentials。
+		switch *e.RelatedType {
+		case audit.TypeHost:
 			out.ObjectAssociation = "hosts"
+		case audit.TypeCredential:
+			out.ObjectAssociation = "credentials"
+		default:
+			out.ObjectAssociation = "children"
 		}
 		out.ObjectType = out.Object1
 		out.Changes = activityAssociation{
@@ -317,6 +327,12 @@ func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	case audit.TypeProjectUpdate:
 		sum.ProjectUpdate = append(sum.ProjectUpdate, object)
 		appendURL(&rel.ProjectUpdate, url)
+	case audit.TypeJobTemplate:
+		sum.JobTemplate = append(sum.JobTemplate, object)
+		appendURL(&rel.JobTemplate, url)
+	case audit.TypeJob:
+		sum.Job = append(sum.Job, object)
+		appendURL(&rel.Job, url)
 	case audit.TypeToken:
 		sum.Token = append(sum.Token, activityToken{*id, name})
 		appendURL(&rel.Token, url)

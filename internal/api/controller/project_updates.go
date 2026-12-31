@@ -22,12 +22,12 @@ import (
 // projUpdate 是列表中的 project update 與它的關聯物件。
 type projUpdate struct {
 	project.Update
-	project      proj
-	org          *orgSummary
-	cred         *credentialRef
-	env          *environmentRef
-	createdBy    *userSummary
-	plays, tasks int64 // 只有詳細頁
+	project   proj
+	org       *orgSummary
+	cred      *credentialRef
+	env       *environmentRef
+	createdBy *userSummary
+	counts    *playbookCounts // 只有詳細頁
 }
 
 // jobStatusChoices 是工作的狀態，標籤同 AWX。
@@ -114,15 +114,16 @@ type templateSummary struct {
 	UnifiedJobType job.Type `json:"unified_job_type"`
 }
 
-func projectUpdateFields() []render.Field {
+// unifiedJobFields 是工作共同欄位的 OPTIONS 資訊；typ 與 title 是類型的名稱，launchTypes 是 launch_type 的值。
+func unifiedJobFields(typ, title string, launchTypes [][2]any) []render.Field {
 	ro := readOnlyField
 	launch := ro("launch_type", "choice", "Launch type", "", true)
-	launch.Info.Choices = [][2]any{{project.LaunchManual, "Manual"}, {project.LaunchDependency, "Dependency"}}
+	launch.Info.Choices = launchTypes
 	status := ro("status", "choice", "Status", "", true)
 	status.Info.Choices = jobStatusChoices
-	fields := append(commonFields("project update", "Project Update", true),
-		ro("name", "string", "Name", "Name of this project update.", true),
-		ro("description", "string", "Description", "Optional description of this project update.", true),
+	return append(commonFields(typ, title, true),
+		ro("name", "string", "Name", "Name of this "+typ+".", true),
+		ro("description", "string", "Description", "Optional description of this "+typ+".", true),
 		ro("unified_job_template", "id", "Unified job template", "", true),
 		launch,
 		status,
@@ -143,6 +144,12 @@ func projectUpdateFields() []render.Field {
 		ro("launched_by", "field", "Launched by", "", false),
 		ro("work_unit_id", "string", "Work unit id", "The Receptor work unit ID associated with this job.", true),
 	)
+}
+
+func projectUpdateFields() []render.Field {
+	ro := readOnlyField
+	fields := unifiedJobFields("project update", "Project Update",
+		[][2]any{{project.LaunchManual, "Manual"}, {project.LaunchDependency, "Dependency"}, {project.LaunchSync, "Sync"}})
 	for _, f := range projectOptionFields() {
 		f.Info.ReadOnly, f.Info.Required, f.Info.HasDefault = true, false, false
 		switch f.Name {
@@ -206,15 +213,9 @@ func (s *Server) listUpdates(ctx context.Context, q *query.Query, detail bool, l
 			envIDs = append(envIDs, *u.ExecutionEnvironmentID)
 		}
 	}
-	projects := map[int64]proj{}
-	pq := query.New(project.Schema)
-	pq.And(identityapi.IDIn(projectIDs))
-	list, err := s.listProjects(ctx, pq, false, -1, 0)
+	projects, err := s.projectsByID(ctx, projectIDs)
 	if err != nil {
 		return nil, err
-	}
-	for _, p := range list {
-		projects[p.ID] = p
 	}
 	orgs, err := s.ops.Organizations(ctx, orgIDs)
 	if err != nil {
@@ -245,23 +246,72 @@ func (s *Server) listUpdates(ctx context.Context, q *query.Query, detail bool, l
 		if !detail {
 			continue
 		}
-		for name, n := range map[string]*int64{"playbook_on_play_start": &out[i].plays, "playbook_on_task_start": &out[i].tasks} {
-			schema := job.EventSchema(job.TypeProjectUpdate)
-			q := query.New(schema)
-			q.And(job.EventsOf(u.Job))
-			q.And(schema.Eq("event", name))
-			if *n, err = s.count(ctx, q); err != nil {
-				return nil, err
-			}
+		if out[i].counts, err = s.playbookCounts(ctx, u.Job); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
 }
 
+// projectsByID 回傳 ids 中存在的 project。
+func (s *Server) projectsByID(ctx context.Context, ids []int64) (map[int64]proj, error) {
+	out := map[int64]proj{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	q := query.New(project.Schema)
+	q.And(identityapi.IDIn(ids))
+	list, err := s.listProjects(ctx, q, false, -1, 0)
+	for _, p := range list {
+		out[p.ID] = p
+	}
+	return out, err
+}
+
+// playbookCounts 計算工作執行的 play 與 task 的數量。
+func (s *Server) playbookCounts(ctx context.Context, j job.Job) (*playbookCounts, error) {
+	out := &playbookCounts{}
+	for name, n := range map[string]*int64{"playbook_on_play_start": &out.Plays, "playbook_on_task_start": &out.Tasks} {
+		schema := job.EventSchema(j.Type)
+		q := query.New(schema)
+		q.And(job.EventsOf(j))
+		q.And(schema.Eq("event", name))
+		var err error
+		if *n, err = s.count(ctx, q); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// newUnifiedJobJSON 的 template 是工作的 unified_job_template，env 是使用（或指定）的 execution environment。full 為 false 時
+// 省略列表沒有的欄位。
+func newUnifiedJobJSON(c *resource.Context, j job.Job, by *userSummary, template, env *int64, full bool) unifiedJobJSON {
+	out := unifiedJobJSON{
+		UnifiedJobTemplate: template, LaunchType: j.LaunchType, Status: j.Status, ExecutionEnvironment: env,
+		Failed: j.Failed, Started: j.Started, Finished: j.Finished, CanceledOn: j.CanceledOn, Elapsed: j.Elapsed,
+		JobExplanation: j.Explanation, ExecutionNode: j.ExecutionNode,
+	}
+	if j.Started != nil && j.Finished == nil {
+		out.Elapsed = max(time.Since(*j.Started).Seconds(), 0)
+	}
+	if by != nil {
+		out.LaunchedBy = launchedBy{by.ID, by.Username, "user", c.URL("users", by.ID)}
+	}
+	if j.WorkUnitID != "" {
+		out.WorkUnitID = &j.WorkUnitID
+	}
+	if full {
+		out.JobArgs, out.JobCwd, out.JobEnv, out.ResultTraceback = &j.Args, &j.Cwd, j.Env, &j.ResultTraceback
+		out.EventProcessingFinished = new(j.Status.Done()) // 事件寫完才結束工作（ADR 0049）
+	}
+	return out
+}
+
 func renderProjectUpdate(c *resource.Context, u projUpdate) any {
 	out := newProjectUpdateJSON(c, u, c.Detail)
 	if c.Detail {
-		out.HostStatusCounts, out.PlaybookCounts = &u.HostStatusCounts, &playbookCounts{u.plays, u.tasks}
+		out.HostStatusCounts, out.PlaybookCounts = &u.HostStatusCounts, u.counts
 	}
 	return out
 }
@@ -284,7 +334,7 @@ func newProjectUpdateJSON(c *resource.Context, u projUpdate, full bool) projectU
 	rel = append(rel, sub(c, "project_updates", u.ID, "cancel", "events")...)
 
 	p := objectSummary{u.project.ID, u.project.Name, u.project.Description}
-	out := projectUpdateJSON{
+	return projectUpdateJSON{
 		ID: u.ID, Type: "project_update", URL: c.URL("project_updates", u.ID), Related: rel,
 		SummaryFields: updateSummaries{
 			Organization: u.org, ExecutionEnvironment: u.env, Credential: u.cred, CreatedBy: u.createdBy,
@@ -292,28 +342,10 @@ func newProjectUpdateJSON(c *resource.Context, u projUpdate, full bool) projectU
 			UnifiedJobTemplate: &templateSummary{p, job.TypeProjectUpdate},
 		},
 		Created: u.Created, Modified: u.Modified, Name: u.Name, Description: u.Description,
-		unifiedJobJSON: unifiedJobJSON{
-			UnifiedJobTemplate: &u.ProjectID, LaunchType: u.LaunchType, Status: u.Status, ExecutionEnvironment: u.ExecutionEnvironmentID,
-			Failed: u.Failed, Started: u.Started, Finished: u.Finished, CanceledOn: u.CanceledOn, Elapsed: u.Elapsed,
-			JobExplanation: u.Explanation, ExecutionNode: u.ExecutionNode,
-		},
+		unifiedJobJSON: newUnifiedJobJSON(c, u.Job, u.createdBy, &u.ProjectID, u.ExecutionEnvironmentID, full),
 		projectOptions: newProjectOptions(u.Settings, u.SCMRevision), Project: u.ProjectID, JobType: "check",
 		JobTags: "update_" + u.SCMType + ",install_roles,install_collections",
 	}
-	if u.Started != nil && u.Finished == nil {
-		out.Elapsed = max(time.Since(*u.Started).Seconds(), 0)
-	}
-	if u.createdBy != nil {
-		out.LaunchedBy = launchedBy{u.createdBy.ID, u.createdBy.Username, "user", c.URL("users", u.createdBy.ID)}
-	}
-	if u.WorkUnitID != "" {
-		out.WorkUnitID = &u.WorkUnitID
-	}
-	if full {
-		out.JobArgs, out.JobCwd, out.JobEnv, out.ResultTraceback = &u.Args, &u.Cwd, u.Env, &u.ResultTraceback
-		out.EventProcessingFinished = new(u.Status.Done()) // 事件寫完才結束工作（ADR 0049）
-	}
-	return out
 }
 
 // withUpdate 在交易中鎖住 update，以 check 確認 actor 的權限後執行 fn。
