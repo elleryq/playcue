@@ -272,10 +272,10 @@ const deleteOldJobs = `-- name: DeleteOldJobs :execrows
 DELETE FROM unified_jobs WHERE id IN (
     SELECT j.id FROM unified_jobs j
     WHERE j.created < now() - make_interval(days => $1::int) AND j.status IN ('successful', 'failed', 'error', 'canceled')
-        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id
-            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id))
+        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id AND NOT u.sync
+            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id AND NOT n.sync))
         AND NOT EXISTS (SELECT FROM unified_job_dependencies d JOIN unified_jobs w ON w.id = d.job_id
-            WHERE d.depends_on_id = j.id AND w.status = 'pending')
+            WHERE d.depends_on_id = j.id AND w.status IN ('pending', 'waiting', 'running'))
     ORDER BY j.created LIMIT $2 FOR UPDATE SKIP LOCKED)
 `
 
@@ -284,8 +284,8 @@ type DeleteOldJobsParams struct {
 	Batch int32
 }
 
-// 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒開始的
-// 工作等待的也保留，排程要看它的結果。
+// 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒結束的
+// 工作等待的也保留：排程要看它的結果，job 執行時要使用它的內容。
 func (q *Queries) DeleteOldJobs(ctx context.Context, arg DeleteOldJobsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteOldJobs, arg.Days, arg.Batch)
 	if err != nil {
@@ -554,6 +554,12 @@ SELECT DISTINCT ON (x.job_id) x.job_id::bigint AS id, x.blocker_id::bigint AS bl
     FROM unified_jobs j JOIN project_updates u ON u.id = j.id
         JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id JOIN unified_jobs b ON b.id = e.id
     WHERE j.status = 'pending' AND b.status IN ('new', 'pending', 'waiting', 'running')
+    UNION ALL
+    SELECT j.id, b.id, b.type
+    FROM unified_jobs j JOIN jobs r ON r.id = j.id
+        JOIN jobs e ON e.job_template_id = r.job_template_id AND e.id <> r.id JOIN unified_jobs b ON b.id = e.id
+    WHERE j.status = 'pending' AND NOT r.allow_simultaneous
+        AND (b.status IN ('waiting', 'running') OR b.status IN ('new', 'pending') AND b.id < j.id)
 ) x ORDER BY x.job_id, x.blocker_id
 `
 
@@ -563,7 +569,8 @@ type ListBlockedJobsRow struct {
 	BlockerType string
 }
 
-// 要等待其他工作的工作：相依的工作還沒結束，或同一個 project 有較早的 update（ADR 0052）。
+// 要等待其他工作的工作：相依的工作還沒結束，同一個 project 有較早的 update（ADR 0052），或同一個
+// job template 有其他 job 而沒有設定 allow_simultaneous（ADR 0053）。
 func (q *Queries) ListBlockedJobs(ctx context.Context) ([]ListBlockedJobsRow, error) {
 	rows, err := q.db.Query(ctx, listBlockedJobs)
 	if err != nil {
@@ -744,6 +751,10 @@ SELECT id, type, name, description, launch_type, status, failed, organization_id
     AND NOT EXISTS (SELECT FROM project_updates u JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id
         JOIN unified_jobs b ON b.id = e.id
         WHERE u.id = j.id AND b.status IN ('new', 'pending', 'waiting', 'running'))
+    AND NOT EXISTS (SELECT FROM jobs r JOIN jobs e ON e.job_template_id = r.job_template_id AND e.id <> r.id
+        JOIN unified_jobs b ON b.id = e.id
+        WHERE r.id = j.id AND NOT r.allow_simultaneous
+            AND (b.status IN ('waiting', 'running') OR b.status IN ('new', 'pending') AND b.id < j.id))
 ORDER BY j.id LIMIT $1 FOR UPDATE SKIP LOCKED
 `
 

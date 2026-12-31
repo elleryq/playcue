@@ -34,7 +34,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (project_id, revision, requireme
 RETURNING id;
 
 -- name: PruneSnapshots :execrows
--- 每個 project 保留目前使用的、最近使用的 @keep 個，以及最近一天內使用過的。超過一天還沒啟用的是 update 中斷時留下的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
+-- 每個 project 保留目前使用的、還沒結束的 job 要使用的、最近使用的 @keep 個，以及最近一天內使用過的。超過一天還沒啟用的是 update 中斷時留下的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
 DELETE FROM project_snapshots WHERE id IN (
     SELECT s.id FROM (
         SELECT p.id, p.last_used, p.active, row_number() OVER (PARTITION BY p.project_id, p.active ORDER BY p.last_used DESC, p.id DESC) AS n
@@ -43,5 +43,8 @@ DELETE FROM project_snapshots WHERE id IN (
     WHERE (s.n > @keep::bigint OR NOT s.active) AND s.last_used < now() - interval '1 day'
         AND NOT EXISTS (SELECT FROM projects j JOIN project_snapshots c
             ON c.project_id = j.id AND c.revision = j.scm_revision AND c.requirements = j.requirements AND c.active WHERE c.id = s.id)
+        AND NOT EXISTS (SELECT FROM jobs r JOIN unified_jobs a ON a.id = r.id JOIN project_updates u ON u.id = r.project_update_id
+            JOIN project_snapshots c ON c.project_id = u.project_id AND c.revision = u.scm_revision AND c.requirements = u.requirements
+            WHERE c.id = s.id AND a.status IN ('new', 'pending', 'waiting', 'running'))
     ORDER BY s.id LIMIT @batch::bigint
 ) AND last_used < now() - interval '1 day';

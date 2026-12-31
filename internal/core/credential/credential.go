@@ -390,7 +390,15 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, c Credential) error {
 	if err != nil {
 		return err
 	}
-	if _, err := db.New(tx).DeleteCredential(ctx, c.ID); err != nil {
+	q := db.New(tx)
+	jobs, err := q.ListActiveCredentialJobs(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	if len(jobs) > 0 {
+		return core.JobsActive(audit.TypeJob, jobs)
+	}
+	if _, err := q.DeleteCredential(ctx, c.ID); err != nil {
 		return err
 	}
 	return record(ctx, tx, actor, audit.Delete, c, credentialAudit.Values(c), owner, c.OrganizationID)

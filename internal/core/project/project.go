@@ -196,7 +196,7 @@ func (s *Service) Create(ctx context.Context, tx pgx.Tx, actor *int64, p Project
 	if err := record(ctx, tx, actor, audit.Create, out, auditSchema.Values(out), out.OrganizationID); err != nil {
 		return Project{}, err
 	}
-	_, err = launch(ctx, tx, actor, out, LaunchManual)
+	_, err = launch(ctx, tx, actor, out, LaunchManual, nil)
 	return out, err
 }
 
@@ -263,7 +263,18 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 	if err := validate(next, source); err != nil {
 		return Project{}, err
 	}
-	row, err := db.New(tx).UpdateProject(ctx, db.UpdateProjectParams{
+	q := db.New(tx)
+	if cur.AllowOverride && !next.AllowOverride {
+		used, err := q.ListBranchOverrides(ctx, cur.ID)
+		if err != nil {
+			return Project{}, err
+		}
+		if len(used) > 0 {
+			return Project{}, core.FieldError("allow_override", fmt.Sprintf(
+				"One or more job templates depend on branch override behavior for this project (ids: %s).", strings.Trim(fmt.Sprint(used), "[]")))
+		}
+	}
+	row, err := q.UpdateProject(ctx, db.UpdateProjectParams{
 		ID: cur.ID, Name: next.Name, Description: next.Description, OrganizationID: next.OrganizationID,
 		ScmType: next.SCMType, ScmUrl: next.SCMURL, ScmBranch: next.SCMBranch, ScmRefspec: next.SCMRefspec,
 		ScmClean: next.SCMClean, ScmDeleteOnUpdate: next.SCMDeleteOnUpdate, ScmUpdateOnLaunch: next.SCMUpdateOnLaunch,
@@ -274,6 +285,11 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 		return Project{}, constraintError(err)
 	}
 	out := convert(row)
+	if out.OrganizationID != cur.OrganizationID {
+		if err := q.MoveProjectJobTemplates(ctx, db.MoveProjectJobTemplatesParams{ProjectID: out.ID, OrganizationID: out.OrganizationID}); err != nil {
+			return Project{}, constraintError(err)
+		}
+	}
 	if changes := auditSchema.Diff(cur, out); len(changes) > 0 {
 		orgs := []int64{cur.OrganizationID}
 		if out.OrganizationID != cur.OrganizationID {
@@ -284,13 +300,13 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 		}
 	}
 	if out.SCMType != cur.SCMType || out.SCMURL != cur.SCMURL || out.SCMBranch != cur.SCMBranch || out.SCMRefspec != cur.SCMRefspec {
-		_, err = launch(ctx, tx, actor, out, LaunchManual)
+		_, err = launch(ctx, tx, actor, out, LaunchManual, nil)
 	}
 	return out, err
 }
 
-// Delete 刪除 p 與它的 update、快照。p 必須是在交易 tx 中呼叫 Lock 的結果。有還沒結束的 update 時回傳
-// *core.ActiveJobsError。
+// Delete 刪除 p 與它的 update、快照。p 必須是在交易 tx 中呼叫 Lock 的結果。有還沒結束的 update 或 job
+// 時回傳 *core.ActiveJobsError。
 func (s *Service) Delete(ctx context.Context, tx pgx.Tx, actor *int64, p Project) error {
 	return remove(ctx, tx, actor, p)
 }
@@ -301,14 +317,14 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, projects ...Project) e
 	for i, p := range projects {
 		ids[i] = p.ID
 	}
-	active, err := q.ListActiveProjectUpdates(ctx, ids)
+	active, err := q.ListActiveProjectJobs(ctx, ids)
 	if err != nil {
 		return err
 	}
 	if len(active) > 0 {
 		e := &core.ActiveJobsError{}
-		for _, id := range active {
-			e.Jobs = append(e.Jobs, core.ActiveJob{ID: id, Type: audit.TypeProjectUpdate})
+		for _, j := range active {
+			e.Jobs = append(e.Jobs, core.ActiveJob{ID: j.ID, Type: j.Type})
 		}
 		return e
 	}
@@ -432,6 +448,8 @@ func constraintError(err error) error {
 		switch {
 		case pgErr.ConstraintName == "projects_organization_id_name_key":
 			return core.NonFieldError("Project with this Name and Organization already exists.")
+		case pgErr.ConstraintName == "job_templates_organization_id_name_key": // 移動 project 的 job template
+			return core.FieldError("organization", "A job template of this project has the same name as one in the new organization.")
 		case pgErr.Code == "23503" && core.IsActorConstraint(pgErr.ConstraintName):
 			return fmt.Errorf("%w (%s)", core.ErrUnknownActor, pgErr.ConstraintName)
 		}

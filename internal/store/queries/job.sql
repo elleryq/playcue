@@ -47,10 +47,15 @@ SELECT * FROM unified_jobs j WHERE j.status = 'pending'
     AND NOT EXISTS (SELECT FROM project_updates u JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id
         JOIN unified_jobs b ON b.id = e.id
         WHERE u.id = j.id AND b.status IN ('new', 'pending', 'waiting', 'running'))
+    AND NOT EXISTS (SELECT FROM jobs r JOIN jobs e ON e.job_template_id = r.job_template_id AND e.id <> r.id
+        JOIN unified_jobs b ON b.id = e.id
+        WHERE r.id = j.id AND NOT r.allow_simultaneous
+            AND (b.status IN ('waiting', 'running') OR b.status IN ('new', 'pending') AND b.id < j.id))
 ORDER BY j.id LIMIT @max_jobs FOR UPDATE SKIP LOCKED;
 
 -- name: ListBlockedJobs :many
--- 要等待其他工作的工作：相依的工作還沒結束，或同一個 project 有較早的 update（ADR 0052）。
+-- 要等待其他工作的工作：相依的工作還沒結束，同一個 project 有較早的 update（ADR 0052），或同一個
+-- job template 有其他 job 而沒有設定 allow_simultaneous（ADR 0053）。
 SELECT DISTINCT ON (x.job_id) x.job_id::bigint AS id, x.blocker_id::bigint AS blocker_id, x.blocker_type::text AS blocker_type FROM (
     SELECT j.id AS job_id, b.id AS blocker_id, b.type AS blocker_type
     FROM unified_jobs j JOIN unified_job_dependencies d ON d.job_id = j.id JOIN unified_jobs b ON b.id = d.depends_on_id
@@ -60,6 +65,12 @@ SELECT DISTINCT ON (x.job_id) x.job_id::bigint AS id, x.blocker_id::bigint AS bl
     FROM unified_jobs j JOIN project_updates u ON u.id = j.id
         JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id JOIN unified_jobs b ON b.id = e.id
     WHERE j.status = 'pending' AND b.status IN ('new', 'pending', 'waiting', 'running')
+    UNION ALL
+    SELECT j.id, b.id, b.type
+    FROM unified_jobs j JOIN jobs r ON r.id = j.id
+        JOIN jobs e ON e.job_template_id = r.job_template_id AND e.id <> r.id JOIN unified_jobs b ON b.id = e.id
+    WHERE j.status = 'pending' AND NOT r.allow_simultaneous
+        AND (b.status IN ('waiting', 'running') OR b.status IN ('new', 'pending') AND b.id < j.id)
 ) x ORDER BY x.job_id, x.blocker_id;
 
 -- name: FailDependentJobs :many
@@ -168,13 +179,13 @@ SELECT * FROM unified_jobs WHERE id = ANY(@ids::bigint[]);
 SELECT id, name, description FROM hosts WHERE id = ANY(@ids::bigint[]);
 
 -- name: DeleteOldJobs :execrows
--- 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒開始的
--- 工作等待的也保留，排程要看它的結果。
+-- 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒結束的
+-- 工作等待的也保留：排程要看它的結果，job 執行時要使用它的內容。
 DELETE FROM unified_jobs WHERE id IN (
     SELECT j.id FROM unified_jobs j
     WHERE j.created < now() - make_interval(days => @days::int) AND j.status IN ('successful', 'failed', 'error', 'canceled')
-        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id
-            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id))
+        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id AND NOT u.sync
+            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id AND NOT n.sync))
         AND NOT EXISTS (SELECT FROM unified_job_dependencies d JOIN unified_jobs w ON w.id = d.job_id
-            WHERE d.depends_on_id = j.id AND w.status = 'pending')
+            WHERE d.depends_on_id = j.id AND w.status IN ('pending', 'waiting', 'running'))
     ORDER BY j.created LIMIT @batch FOR UPDATE SKIP LOCKED);
