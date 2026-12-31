@@ -626,12 +626,26 @@ const listHostRecentJobs = `-- name: ListHostRecentJobs :many
 SELECT s.host_id::bigint AS host_id, s.id AS summary_id, s.failed AS host_failed, j.id, j.name, j.description, j.status, j.failed,
     j.finished, j.canceled_on, t.id AS template_id, t.name AS template_name
 FROM unnest($1::bigint[]) AS h(id)
-    JOIN LATERAL (SELECT x.id, x.job_id, x.host_id, x.host_name, x.changed, x.dark, x.failures, x.ignored, x.ok, x.processed, x.rescued, x.skipped, x.failed, x.created, x.modified FROM job_host_summaries x WHERE x.host_id = h.id ORDER BY x.id DESC LIMIT 5) s ON true
+    JOIN LATERAL (
+        SELECT x.id, x.job_id, x.host_id, x.host_name, x.changed, x.dark, x.failures, x.ignored, x.ok, x.processed, x.rescued, x.skipped, x.failed, x.created, x.modified FROM job_host_summaries x
+        WHERE x.host_id = h.id AND ($2::boolean OR EXISTS (
+            SELECT 1 FROM jobs v JOIN unified_jobs vj ON vj.id = v.id
+            WHERE v.id = x.job_id AND (v.job_template_id = ANY($3::bigint[])
+                OR (v.job_template_id IS NULL AND vj.organization_id = ANY($4::bigint[])))))
+        ORDER BY x.id DESC LIMIT 5
+    ) s ON true
     JOIN unified_jobs j ON j.id = s.job_id
     LEFT JOIN jobs r ON r.id = j.id
     LEFT JOIN job_templates t ON t.id = r.job_template_id
 ORDER BY s.host_id, s.id DESC
 `
+
+type ListHostRecentJobsParams struct {
+	Ids             []int64
+	AllJobs         bool
+	TemplateIds     []int64
+	OrganizationIds []int64
+}
 
 type ListHostRecentJobsRow struct {
 	HostID       int64
@@ -648,9 +662,15 @@ type ListHostRecentJobsRow struct {
 	TemplateName *string
 }
 
-// 每個 host 最近有結果的 5 個 job，新的在前。
-func (q *Queries) ListHostRecentJobs(ctx context.Context, ids []int64) ([]ListHostRecentJobsRow, error) {
-	rows, err := q.db.Query(ctx, listHostRecentJobs, ids)
+// 每個 host 最近有結果的 5 個 job，新的在前。只有看得到的 job：all_jobs 為 true，或 job template 在 template_ids 中；job template 已經
+// 刪除時看組織。
+func (q *Queries) ListHostRecentJobs(ctx context.Context, arg ListHostRecentJobsParams) ([]ListHostRecentJobsRow, error) {
+	rows, err := q.db.Query(ctx, listHostRecentJobs,
+		arg.Ids,
+		arg.AllJobs,
+		arg.TemplateIds,
+		arg.OrganizationIds,
+	)
 	if err != nil {
 		return nil, err
 	}

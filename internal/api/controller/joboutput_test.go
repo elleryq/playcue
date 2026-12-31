@@ -414,4 +414,20 @@ func TestHostJobOutput(t *testing.T) {
 			t.Errorf("%s of an invisible job: count = %v", sub, m["count"])
 		}
 	}
+	h = apitest.Want(t, e.get(e.Outsider, "/api/v2/hosts/"+apitest.ID(web)+"/"), http.StatusOK)
+	sum = h["summary_fields"].(map[string]any)
+	if h["last_job"] != nil || h["last_job_host_summary"] != nil || sum["last_job"] != nil || len(sum["recent_jobs"].([]any)) != 0 ||
+		h["related"].(map[string]any)["last_job"] != nil {
+		t.Errorf("host shows invisible jobs: %v", h)
+	}
+
+	// 只看得到其中一個 job 時，列出的是那一個，不是最新的。
+	var tpl int64
+	e.scan(&tpl, `WITH t AS (INSERT INTO job_templates (name, organization_id, playbook) SELECT 'visible', organization_id, 'site.yml' FROM unified_jobs WHERE id = $1 RETURNING id)
+		UPDATE jobs SET job_template_id = t.id FROM t WHERE jobs.id = $1 RETURNING t.id`, j.ID)
+	e.Assign(rbac.JobTemplateExecute, e.Outsider, &tpl)
+	h = apitest.Want(t, e.get(e.Outsider, "/api/v2/hosts/"+apitest.ID(web)+"/"), http.StatusOK)
+	if h["last_job"] != float64(j.ID) || len(h["summary_fields"].(map[string]any)["recent_jobs"].([]any)) != 1 {
+		t.Errorf("host with one visible job = %v", h)
+	}
 }

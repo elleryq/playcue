@@ -25,7 +25,7 @@ type host struct {
 	parent inventory.Counted
 	org    string // inventory 的組織名稱，給 named URL 使用
 	groups inventory.GroupSummary
-	recent []db.ListHostRecentJobsRow // 新的在前
+	recent []db.ListHostRecentJobsRow // 新的在前，只有看得到的 job
 }
 
 // hostJSON 是 AWX HostSerializer 的欄位與順序。
@@ -201,7 +201,14 @@ func (s *Server) listHosts(ctx context.Context, q *query.Query, limit, offset in
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.New(s.DB).ListHostRecentJobs(ctx, ids)
+	// 看得到 host 的人不一定看得到 job，範圍與 jobs 的 Visible 相同。
+	visible, err := s.RBAC.AccessibleIDs(ctx, currentUser(ctx), rbac.ViewJobTemplate)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.New(s.DB).ListHostRecentJobs(ctx, db.ListHostRecentJobsParams{
+		Ids: ids, AllJobs: visible.All, TemplateIds: visible.Objects, OrganizationIds: visible.Parents,
+	})
 	if err != nil {
 		return nil, err
 	}

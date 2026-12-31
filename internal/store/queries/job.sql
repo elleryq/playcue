@@ -195,11 +195,19 @@ DELETE FROM unified_jobs WHERE id IN (
 SELECT r.id AS job_id, t.id, t.name FROM jobs r JOIN job_templates t ON t.id = r.job_template_id WHERE r.id = ANY(@ids::bigint[]);
 
 -- name: ListHostRecentJobs :many
--- 每個 host 最近有結果的 5 個 job，新的在前。
+-- 每個 host 最近有結果的 5 個 job，新的在前。只有看得到的 job：all_jobs 為 true，或 job template 在 template_ids 中；job template 已經
+-- 刪除時看組織。
 SELECT s.host_id::bigint AS host_id, s.id AS summary_id, s.failed AS host_failed, j.id, j.name, j.description, j.status, j.failed,
     j.finished, j.canceled_on, t.id AS template_id, t.name AS template_name
 FROM unnest(@ids::bigint[]) AS h(id)
-    JOIN LATERAL (SELECT x.* FROM job_host_summaries x WHERE x.host_id = h.id ORDER BY x.id DESC LIMIT 5) s ON true
+    JOIN LATERAL (
+        SELECT x.* FROM job_host_summaries x
+        WHERE x.host_id = h.id AND (@all_jobs::boolean OR EXISTS (
+            SELECT 1 FROM jobs v JOIN unified_jobs vj ON vj.id = v.id
+            WHERE v.id = x.job_id AND (v.job_template_id = ANY(@template_ids::bigint[])
+                OR (v.job_template_id IS NULL AND vj.organization_id = ANY(@organization_ids::bigint[])))))
+        ORDER BY x.id DESC LIMIT 5
+    ) s ON true
     JOIN unified_jobs j ON j.id = s.job_id
     LEFT JOIN jobs r ON r.id = j.id
     LEFT JOIN job_templates t ON t.id = r.job_template_id
