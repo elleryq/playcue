@@ -1,7 +1,9 @@
-package projectupdate
+// Package overlay 組合要送出或存成快照的目錄，不必複製檔案。
+package overlay
 
 import (
 	"bytes"
+	"cmp"
 	"io"
 	"io/fs"
 	"path"
@@ -10,17 +12,17 @@ import (
 	"time"
 )
 
-// overlay 把多個檔案系統放在各自的頂層目錄之下（名稱 → 內容），避免為了組成快照或 private data dir 而複製檔案。
-type overlay map[string]fs.FS
+// FS 把多個檔案系統放在各自的頂層目錄之下（名稱 → 內容），可以有多層。
+type FS map[string]fs.FS
 
 var _ interface {
 	fs.ReadDirFS
 	fs.StatFS
 	fs.ReadLinkFS
-} = overlay(nil)
+} = FS(nil)
 
 // find 回傳 name 所在的檔案系統與其中的路徑，name 不可以是 "."。
-func (o overlay) find(op, name string) (fsys fs.FS, rest string, err error) {
+func (o FS) find(op, name string) (fsys fs.FS, rest string, err error) {
 	if !fs.ValidPath(name) {
 		return nil, "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
 	}
@@ -36,7 +38,7 @@ func (o overlay) find(op, name string) (fsys fs.FS, rest string, err error) {
 }
 
 // Open 實作 fs.FS。
-func (o overlay) Open(name string) (fs.File, error) {
+func (o FS) Open(name string) (fs.File, error) {
 	if name == "." {
 		return &openDir{info: ".", entries: o.entries()}, nil
 	}
@@ -52,12 +54,12 @@ func (o overlay) Open(name string) (fs.File, error) {
 }
 
 // Stat 實作 fs.StatFS。
-func (o overlay) Stat(name string) (fs.FileInfo, error) { return o.info("stat", name, fs.Stat) }
+func (o FS) Stat(name string) (fs.FileInfo, error) { return o.info("stat", name, fs.Stat) }
 
 // Lstat 實作 fs.ReadLinkFS。
-func (o overlay) Lstat(name string) (fs.FileInfo, error) { return o.info("lstat", name, fs.Lstat) }
+func (o FS) Lstat(name string) (fs.FileInfo, error) { return o.info("lstat", name, fs.Lstat) }
 
-func (o overlay) info(op, name string, stat func(fs.FS, string) (fs.FileInfo, error)) (fs.FileInfo, error) {
+func (o FS) info(op, name string, stat func(fs.FS, string) (fs.FileInfo, error)) (fs.FileInfo, error) {
 	if name == "." {
 		return dirInfo("."), nil
 	}
@@ -72,7 +74,7 @@ func (o overlay) info(op, name string, stat func(fs.FS, string) (fs.FileInfo, er
 }
 
 // ReadDir 實作 fs.ReadDirFS。
-func (o overlay) ReadDir(name string) ([]fs.DirEntry, error) {
+func (o FS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if name == "." {
 		return o.entries(), nil
 	}
@@ -84,7 +86,7 @@ func (o overlay) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 // ReadLink 實作 fs.ReadLinkFS。
-func (o overlay) ReadLink(name string) (string, error) {
+func (o FS) ReadLink(name string) (string, error) {
 	fsys, rest, err := o.find("readlink", name)
 	if err != nil {
 		return "", err
@@ -92,7 +94,7 @@ func (o overlay) ReadLink(name string) (string, error) {
 	return fs.ReadLink(fsys, rest)
 }
 
-func (o overlay) entries() []fs.DirEntry {
+func (o FS) entries() []fs.DirEntry {
 	out := make([]fs.DirEntry, 0, len(o))
 	for name := range o {
 		out = append(out, fs.FileInfoToDirEntry(dirInfo(name)))
@@ -135,24 +137,34 @@ func (d *openDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	return out, nil
 }
 
-// fileDir 是記憶體中只有檔案的目錄（名稱 → 內容），權限都是 0600。
-type fileDir map[string][]byte
+// Files 是記憶體中只有檔案的目錄（名稱 → 檔案），空的是空目錄。
+type Files map[string]File
+
+// File 是 Files 中的檔案。
+type File struct {
+	Data []byte
+	Mode fs.FileMode // 0 表示 0600
+}
 
 // Open 實作 fs.FS。
-func (d fileDir) Open(name string) (fs.File, error) {
+func (d Files) Open(name string) (fs.File, error) {
 	if name == "." {
 		root := &openDir{info: "."}
-		for n, data := range d {
-			root.entries = append(root.entries, fs.FileInfoToDirEntry(fileInfo{n, len(data)}))
+		for n, f := range d {
+			root.entries = append(root.entries, fs.FileInfoToDirEntry(f.info(n)))
 		}
 		slices.SortFunc(root.entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 		return root, nil
 	}
-	data, ok := d[name]
+	f, ok := d[name]
 	if !ok {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
-	return &memFile{Reader: bytes.NewReader(data), info: fileInfo{name, len(data)}}, nil
+	return &memFile{Reader: bytes.NewReader(f.Data), info: f.info(name)}, nil
+}
+
+func (f File) info(name string) fileInfo {
+	return fileInfo{name: name, size: len(f.Data), mode: cmp.Or(f.Mode, 0o600)}
 }
 
 type memFile struct {
@@ -166,11 +178,12 @@ func (*memFile) Close() error                 { return nil }
 type fileInfo struct {
 	name string
 	size int
+	mode fs.FileMode
 }
 
-func (i fileInfo) Name() string     { return i.name }
-func (i fileInfo) Size() int64      { return int64(i.size) }
-func (fileInfo) Mode() fs.FileMode  { return 0o600 }
-func (fileInfo) ModTime() time.Time { return time.Time{} }
-func (fileInfo) IsDir() bool        { return false }
-func (fileInfo) Sys() any           { return nil }
+func (i fileInfo) Name() string      { return i.name }
+func (i fileInfo) Size() int64       { return int64(i.size) }
+func (i fileInfo) Mode() fs.FileMode { return i.mode }
+func (fileInfo) ModTime() time.Time  { return time.Time{} }
+func (fileInfo) IsDir() bool         { return false }
+func (fileInfo) Sys() any            { return nil }

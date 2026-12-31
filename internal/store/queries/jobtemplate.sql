@@ -116,6 +116,9 @@ UPDATE jobs SET scm_revision = @scm_revision WHERE id = @id;
 -- name: SaveJobArtifacts :exec
 UPDATE jobs SET artifacts = @artifacts WHERE id = @id;
 
+-- name: GetJobStarter :one
+SELECT id, username, email, first_name, last_name FROM users WHERE id = @id;
+
 -- name: SaveJobPasswords :exec
 INSERT INTO job_passwords (job_id, data) VALUES (@job_id, @data);
 
@@ -133,3 +136,6 @@ SELECT host_name FROM job_host_summaries WHERE job_id = @job_id AND (failures > 
 
 -- name: CountJobHosts :one
 SELECT count(*) AS total, count(*) FILTER (WHERE failures > 0 OR dark > 0) AS failed FROM job_host_summaries WHERE job_id = @job_id;
+
+-- name: ListGroupsNamed :many
+SELECT name FROM groups WHERE inventory_id = @inventory_id AND name = ANY(@names::text[]) ORDER BY name;

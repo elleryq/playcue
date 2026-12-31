@@ -18,6 +18,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/job"
 	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/jobcontrol"
+	"github.com/elleryq/playcue/internal/overlay"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/snapshot"
 	"github.com/elleryq/playcue/internal/tempdir"
@@ -143,7 +144,7 @@ func (u *update) prepare(ctx context.Context) (*jobcontrol.Prepared, error) {
 		}
 	}
 	if len(u.files) == 0 {
-		if err := u.Snapshots.Put(ctx, u.key, overlay{sourceDir: u.source}); err != nil {
+		if err := u.Snapshots.Put(ctx, u.key, overlay.FS{sourceDir: u.source}); err != nil {
 			return nil, err
 		}
 		u.log("Saved the project; it has no requirements to install.")

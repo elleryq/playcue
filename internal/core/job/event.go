@@ -139,6 +139,7 @@ func truncate(s string) string {
 type stats struct {
 	hosts           []db.CreateJobHostSummaryParams
 	counts          map[string]int
+	artifacts       json.RawMessage // set_stats 的內容（JSON 物件），沒有時是 nil
 	failed, changed bool
 }
 
@@ -151,6 +152,9 @@ func newStats(data map[string]any, hosts map[string]int64) *stats {
 		}
 	}
 	s := &stats{counts: map[string]int{}}
+	if a, _ := data["artifact_data"].(map[string]any); len(a) > 0 {
+		s.artifacts, _ = json.Marshal(a) // data 已經編碼成功過
+	}
 	for _, h := range slices.Sorted(maps.Keys(names)) {
 		n := func(stat string) int64 {
 			v, _ := get(stat)[h].(json.Number)
@@ -184,7 +188,7 @@ func newStats(data map[string]any, hosts map[string]int64) *stats {
 // SaveEvents 寫入 worker 控制中的工作 j 的一批事件，不再由它控制時回傳 ErrState。結果不明時可以用同一批事件重試，
 // 不會重複。第一次呼叫之前要先呼叫 PrepareEvents。
 //
-// 有 playbook_on_stats 時，一併寫入各種結果的 host 數量；工作是 job 時還有每個 host 的結果，並把 failed 與 changed
+// 有 playbook_on_stats 時，一併寫入各種結果的 host 數量；工作是 job 時還有 set_stats 的內容與每個 host 的結果，並把 failed 與 changed
 // 帶到上一層的事件，同 AWX。
 func SaveEvents(ctx context.Context, conn store.Conn, j Job, workerID int64, events []Event) error {
 	table := j.Type.EventTable()
@@ -234,6 +238,11 @@ func saveStats(ctx context.Context, tx pgx.Tx, j Job, s *stats) error {
 	}
 	if j.Type != TypeJob {
 		return nil
+	}
+	if s.artifacts != nil {
+		if err := q.SaveJobArtifacts(ctx, db.SaveJobArtifactsParams{ID: j.ID, Artifacts: s.artifacts}); err != nil {
+			return err
+		}
 	}
 	for _, h := range s.hosts {
 		h.JobID = j.ID

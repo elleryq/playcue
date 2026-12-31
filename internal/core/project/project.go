@@ -258,6 +258,7 @@ func RedirectsCredential(cur, next Project) bool {
 // MovedTemplate 是隨著 project 移到其他組織的 job template。
 type MovedTemplate struct {
 	ID          int64
+	Name        string
 	InventoryID *int64
 	Credentials []int64
 }
@@ -265,7 +266,7 @@ type MovedTemplate struct {
 // Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
 //
 // 改變組織時，使用它的 job template 也一起移動，新組織的管理者因此可以執行它們並使用它們的 credential。allowMove 對每個這種
-// job template 檢查 actor 的權限（ADR 0053），回傳錯誤時整個交易要失敗；是 nil 時不允許移動有 job template 的 project。
+// job template 在移動之前檢查 actor 的權限（ADR 0053），回傳錯誤時整個交易要失敗；是 nil 時不允許移動有 job template 的 project。
 func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Project, ch Changes, allowMove func(context.Context, MovedTemplate) error) (Project, error) {
 	next := ch.Apply(cur)
 	// credential 被刪除之後，仍然可以修改其他欄位。
@@ -284,6 +285,22 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 				"One or more job templates depend on branch override behavior for this project (ids: %s).", strings.Trim(fmt.Sprint(used), "[]")))
 		}
 	}
+	var moved []MovedTemplate
+	if next.OrganizationID != cur.OrganizationID {
+		// 移動之後 actor 可能因為在新組織的角色而得到權限，所以要在移動之前檢查。
+		var err error
+		if moved, err = lockTemplates(ctx, q, cur.ID); err != nil {
+			return Project{}, err
+		}
+		for _, t := range moved {
+			if allowMove == nil {
+				return Project{}, errors.New("moving a project with job templates requires an authorization check")
+			}
+			if err := allowMove(ctx, t); err != nil {
+				return Project{}, err
+			}
+		}
+	}
 	row, err := q.UpdateProject(ctx, db.UpdateProjectParams{
 		ID: cur.ID, Name: next.Name, Description: next.Description, OrganizationID: next.OrganizationID,
 		ScmType: next.SCMType, ScmUrl: next.SCMURL, ScmBranch: next.SCMBranch, ScmRefspec: next.SCMRefspec,
@@ -296,35 +313,8 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 	}
 	out := convert(row)
 	if out.OrganizationID != cur.OrganizationID {
-		moved, err := q.MoveProjectJobTemplates(ctx, db.MoveProjectJobTemplatesParams{ProjectID: out.ID, OrganizationID: out.OrganizationID})
-		if err != nil {
-			return Project{}, constraintError(err)
-		}
-		// job template 已經被上面的 UPDATE 鎖住，之後讀取的 credential 不會再改變。
-		creds, err := q.ListProjectTemplateCredentials(ctx, out.ID)
-		if err != nil {
+		if err := moveTemplates(ctx, tx, actor, moved, cur, out); err != nil {
 			return Project{}, err
-		}
-		for _, t := range moved {
-			m := MovedTemplate{ID: t.ID, InventoryID: t.InventoryID}
-			for _, c := range creds {
-				if c.JobTemplateID == t.ID {
-					m.Credentials = append(m.Credentials, c.CredentialID)
-				}
-			}
-			if allowMove == nil {
-				return Project{}, errors.New("moving a project with job templates requires an authorization check")
-			}
-			if err := allowMove(ctx, m); err != nil {
-				return Project{}, err
-			}
-			if err := audit.Record(ctx, tx, actor, audit.Entry{
-				Operation: audit.Update, Object: audit.Object{Type: audit.TypeJobTemplate, ID: t.ID, Name: t.Name},
-				Organizations: []int64{cur.OrganizationID, out.OrganizationID},
-				Changes:       audit.Changes{"organization": [2]any{cur.OrganizationID, out.OrganizationID}},
-			}); err != nil {
-				return Project{}, err
-			}
 		}
 	}
 	if changes := auditSchema.Diff(cur, out); len(changes) > 0 {
@@ -340,6 +330,46 @@ func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Proje
 		_, err = launch(ctx, tx, actor, out, LaunchManual, nil)
 	}
 	return out, err
+}
+
+// lockTemplates 鎖住使用 project 的 job template，之後它們的內容與 credential 不會改變。
+func lockTemplates(ctx context.Context, q *db.Queries, projectID int64) ([]MovedTemplate, error) {
+	rows, err := q.LockProjectTemplates(ctx, projectID)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	creds, err := q.ListProjectTemplateCredentials(ctx, projectID) // 鎖住之後才讀取
+	if err != nil {
+		return nil, err
+	}
+	byTemplate := map[int64][]int64{}
+	for _, c := range creds {
+		byTemplate[c.JobTemplateID] = append(byTemplate[c.JobTemplateID], c.CredentialID)
+	}
+	out := make([]MovedTemplate, len(rows))
+	for i, t := range rows {
+		out[i] = MovedTemplate{ID: t.ID, Name: t.Name, InventoryID: t.InventoryID, Credentials: byTemplate[t.ID]}
+	}
+	return out, nil
+}
+
+func moveTemplates(ctx context.Context, tx pgx.Tx, actor *int64, moved []MovedTemplate, cur, next Project) error {
+	if len(moved) == 0 {
+		return nil
+	}
+	if err := db.New(tx).MoveProjectJobTemplates(ctx, db.MoveProjectJobTemplatesParams{ProjectID: next.ID, OrganizationID: next.OrganizationID}); err != nil {
+		return constraintError(err)
+	}
+	for _, t := range moved {
+		if err := audit.Record(ctx, tx, actor, audit.Entry{
+			Operation: audit.Update, Object: audit.Object{Type: audit.TypeJobTemplate, ID: t.ID, Name: t.Name},
+			Organizations: []int64{cur.OrganizationID, next.OrganizationID},
+			Changes:       audit.Changes{"organization": [2]any{cur.OrganizationID, next.OrganizationID}},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Delete 刪除 p 與它的 update、快照。p 必須是在交易 tx 中呼叫 Lock 的結果。有還沒結束的 update 或 job

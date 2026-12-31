@@ -280,6 +280,31 @@ func (q *Queries) GetJobPasswords(ctx context.Context, jobID int64) (string, err
 	return data, err
 }
 
+const getJobStarter = `-- name: GetJobStarter :one
+SELECT id, username, email, first_name, last_name FROM users WHERE id = $1
+`
+
+type GetJobStarterRow struct {
+	ID        int64
+	Username  string
+	Email     string
+	FirstName string
+	LastName  string
+}
+
+func (q *Queries) GetJobStarter(ctx context.Context, id int64) (GetJobStarterRow, error) {
+	row := q.db.QueryRow(ctx, getJobStarter, id)
+	var i GetJobStarterRow
+	err := row.Scan(
+		&i.ID,
+		&i.Username,
+		&i.Email,
+		&i.FirstName,
+		&i.LastName,
+	)
+	return i, err
+}
+
 const getJobTemplate = `-- name: GetJobTemplate :one
 SELECT id, name, description, organization_id, job_type, inventory_id, project_id, playbook, scm_branch, execution_environment_id, forks, host_limit, verbosity, extra_vars, job_tags, skip_tags, start_at_task, force_handlers, become_enabled, diff_mode, allow_simultaneous, timeout, ask_scm_branch_on_launch, ask_diff_mode_on_launch, ask_variables_on_launch, ask_limit_on_launch, ask_tags_on_launch, ask_skip_tags_on_launch, ask_job_type_on_launch, ask_verbosity_on_launch, ask_inventory_on_launch, ask_credential_on_launch, ask_execution_environment_on_launch, ask_forks_on_launch, ask_timeout_on_launch, created, modified, created_by_id, modified_by_id FROM job_templates WHERE id = $1
 `
@@ -523,6 +548,35 @@ func (q *Queries) ListFailedJobHosts(ctx context.Context, jobID int64) ([]string
 			return nil, err
 		}
 		items = append(items, host_name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listGroupsNamed = `-- name: ListGroupsNamed :many
+SELECT name FROM groups WHERE inventory_id = $1 AND name = ANY($2::text[]) ORDER BY name
+`
+
+type ListGroupsNamedParams struct {
+	InventoryID int64
+	Names       []string
+}
+
+func (q *Queries) ListGroupsNamed(ctx context.Context, arg ListGroupsNamedParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listGroupsNamed, arg.InventoryID, arg.Names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		items = append(items, name)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

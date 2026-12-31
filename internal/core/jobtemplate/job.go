@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -214,7 +215,17 @@ func (s *Service) SetRevision(ctx context.Context, id int64, revision string) er
 	return db.New(s.conn).SetJobRevision(ctx, db.SetJobRevisionParams{ID: id, ScmRevision: revision})
 }
 
-// SaveArtifacts 在結束 job 的交易 tx 中寫入 set_stats 的內容；機密要先遮蔽。
-func SaveArtifacts(ctx context.Context, tx pgx.Tx, id int64, artifacts json.RawMessage) error {
-	return db.New(tx).SaveJobArtifacts(ctx, db.SaveJobArtifactsParams{ID: id, Artifacts: artifacts})
+// Starter 是啟動 job 的使用者，給 playbook 使用。
+type Starter = db.GetJobStarterRow
+
+// Starter 回傳啟動 j 的使用者，沒有或已刪除時是 nil。
+func (s *Service) Starter(ctx context.Context, j Job) (*Starter, error) {
+	if j.CreatedByID == nil {
+		return nil, nil //nolint:nilnil // 見上面的說明
+	}
+	u, err := db.New(s.conn).GetJobStarter(ctx, *j.CreatedByID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil //nolint:nilnil // 見上面的說明
+	}
+	return &u, err
 }

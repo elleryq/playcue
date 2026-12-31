@@ -16,6 +16,7 @@ type Values struct {
 	ID        int64
 	Namespace string
 	v         Inputs
+	secrets   []string // 機密欄位的名稱
 }
 
 // String 不輸出內容。
@@ -37,6 +38,17 @@ func (v *Values) Get(field string) string {
 func (v *Values) Bool(field string) bool {
 	b, _ := v.v[field].(bool)
 	return b
+}
+
+// Secrets 回傳有值的機密欄位的值，要在輸出中遮蔽。
+func (v *Values) Secrets() []string {
+	var out []string
+	for _, f := range v.secrets {
+		if s := v.Get(f); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // MissingInputsError 表示 credential 缺少執行需要的欄位：必填的欄位沒有值，或啟動時要詢問的欄位沒有提供。
@@ -89,7 +101,13 @@ func (s *Service) Resolve(ctx context.Context, id int64, prompts map[string]stri
 	if len(missing) > 0 {
 		return nil, &MissingInputsError{ID: id, Fields: missing}
 	}
-	return &Values{ID: id, Namespace: t.NamespaceName(), v: in}, nil
+	out := &Values{ID: id, Namespace: t.NamespaceName(), v: in}
+	for _, f := range d.Fields {
+		if f.Secret {
+			out.secrets = append(out.secrets, f.ID)
+		}
+	}
+	return out, nil
 }
 
 // SSHKeyFile 是私鑰在 private data dir 中的路徑，ansible-runner 以 ssh-agent 載入它。

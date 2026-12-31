@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 
@@ -216,6 +217,7 @@ func prompt[T comparable](dst *T, accepted **T, v *T, asked bool, name string, o
 // failedHosts 為 true 時只執行上一次失敗與連不到的 host。
 func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedHosts bool) (*Launch, error) {
 	var limit *string
+	var names []string
 	if failedHosts {
 		if !j.Status.Done() {
 			return nil, core.FieldError("hosts", fmt.Sprintf("Wait until job finishes before retrying on %s hosts.", "failed"))
@@ -227,7 +229,7 @@ func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedH
 		if counts.Total == 0 {
 			return nil, core.FieldError("hosts", fmt.Sprintf("Cannot retry on %s hosts, playbook stats not available.", "failed"))
 		}
-		names, err := db.New(tx).ListFailedJobHosts(ctx, j.ID)
+		names, err = db.New(tx).ListFailedJobHosts(ctx, j.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +237,7 @@ func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedH
 			return nil, core.FieldError("hosts", fmt.Sprintf("Cannot relaunch because previous job had 0 %s hosts.", "failed"))
 		}
 		if i := slices.IndexFunc(names, isPattern); i >= 0 {
-			return nil, core.FieldError("hosts", fmt.Sprintf("Cannot retry on %s hosts, the host name %q would be interpreted as a pattern.", "failed", names[i]))
+			return nil, patternError(names[i])
 		}
 		limit = new(strings.Join(names, ","))
 	}
@@ -255,15 +257,28 @@ func (s *Service) PrepareRelaunch(ctx context.Context, tx pgx.Tx, j Job, failedH
 			l.Unprompted = true
 		}
 		l.Options.Limit = *limit
+		if l.Options.InventoryID != nil { // add_host 加入的 host 可能與 group 同名
+			groups, err := db.New(tx).ListGroupsNamed(ctx, db.ListGroupsNamedParams{InventoryID: *l.Options.InventoryID, Names: names})
+			if err != nil {
+				return nil, err
+			}
+			if len(groups) > 0 {
+				return nil, patternError(groups[0])
+			}
+		}
 	}
 	return l, nil
+}
+
+func patternError(name string) error {
+	return core.FieldError("hosts", fmt.Sprintf("Cannot retry on %s hosts, the host name %q would be interpreted as a pattern.", "failed", name))
 }
 
 // isPattern 回報 host 的名稱放在 limit 中時會不會被 ansible 當作 pattern，選到其他的 host。名稱來自執行端回報的結果，也
 // 可能是 add_host 加入的。
 func isPattern(name string) bool {
 	if name == "" || name == "all" || name == "ungrouped" || strings.ContainsAny(name, ",*?[]") || strings.ContainsAny(name[:1], "!&~@") ||
-		strings.TrimSpace(name) != name {
+		strings.ContainsFunc(name, unicode.IsSpace) {
 		return true
 	}
 	if strings.Contains(name, ":") { // pattern 的分隔字元，IPv6 位址除外

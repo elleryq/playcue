@@ -266,14 +266,24 @@ func TestProjectMoveWithTemplates(t *testing.T) {
 		}
 		return org
 	}
-	for _, grant := range []struct{ role, id string }{
-		{rbac.JobTemplateAdmin, id(tpl)}, {rbac.InventoryUse, inv}, {rbac.CredentialUse, cred},
-	} {
-		e.status(mover, http.MethodPatch, path, move, http.StatusForbidden, "")
-		if organization() != e.OrgA.ID {
-			t.Fatal("the job template was moved without permission")
+	// 三個權限少了任何一個都不行。其中 change_job_template 在移動之後會因為新組織的角色而有，所以要在移動之前檢查。
+	grants := []struct{ role, id string }{{rbac.JobTemplateAdmin, id(tpl)}, {rbac.InventoryUse, inv}, {rbac.CredentialUse, cred}}
+	for i, missing := range grants {
+		u := e.User(fmt.Sprintf("mover%d", i), false)
+		e.assign(rbac.ProjectAdmin, u, p)
+		e.assign(rbac.OrganizationAdmin, u, id(e.OrgB.ID))
+		for _, g := range grants {
+			if g != missing {
+				e.assign(g.role, u, g.id)
+			}
 		}
-		e.assign(grant.role, mover, grant.id)
+		e.status(u, http.MethodPatch, path, move, http.StatusForbidden, "")
+		if organization() != e.OrgA.ID {
+			t.Fatalf("the job template was moved without %s", missing.role)
+		}
+	}
+	for _, g := range grants {
+		e.assign(g.role, mover, g.id)
 	}
 	want(t, e.Do(&mover, http.MethodPatch, path, move), http.StatusOK)
 	if organization() != e.OrgB.ID {

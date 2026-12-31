@@ -55,9 +55,12 @@ ORDER BY j.id;
 -- 依賴 allow_override 的 job template。
 SELECT id FROM job_templates WHERE project_id = @project_id::bigint AND (ask_scm_branch_on_launch OR scm_branch <> '') ORDER BY id;
 
--- name: MoveProjectJobTemplates :many
+-- name: LockProjectTemplates :many
+SELECT id, name, inventory_id FROM job_templates WHERE project_id = @project_id::bigint ORDER BY id FOR UPDATE;
+
+-- name: MoveProjectJobTemplates :exec
 -- job template 的組織是 project 的組織。
-UPDATE job_templates SET organization_id = @organization_id WHERE project_id = @project_id::bigint RETURNING id, name, inventory_id;
+UPDATE job_templates SET organization_id = @organization_id WHERE project_id = @project_id::bigint;
 
 -- name: ListProjectTemplateCredentials :many
 SELECT c.job_template_id, c.credential_id FROM job_template_credentials c JOIN job_templates t ON t.id = c.job_template_id

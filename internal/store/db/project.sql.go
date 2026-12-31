@@ -377,31 +377,25 @@ func (q *Queries) LockProject(ctx context.Context, id int64) (Project, error) {
 	return i, err
 }
 
-const moveProjectJobTemplates = `-- name: MoveProjectJobTemplates :many
-UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint RETURNING id, name, inventory_id
+const lockProjectTemplates = `-- name: LockProjectTemplates :many
+SELECT id, name, inventory_id FROM job_templates WHERE project_id = $1::bigint ORDER BY id FOR UPDATE
 `
 
-type MoveProjectJobTemplatesParams struct {
-	OrganizationID int64
-	ProjectID      int64
-}
-
-type MoveProjectJobTemplatesRow struct {
+type LockProjectTemplatesRow struct {
 	ID          int64
 	Name        string
 	InventoryID *int64
 }
 
-// job template 的組織是 project 的組織。
-func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJobTemplatesParams) ([]MoveProjectJobTemplatesRow, error) {
-	rows, err := q.db.Query(ctx, moveProjectJobTemplates, arg.OrganizationID, arg.ProjectID)
+func (q *Queries) LockProjectTemplates(ctx context.Context, projectID int64) ([]LockProjectTemplatesRow, error) {
+	rows, err := q.db.Query(ctx, lockProjectTemplates, projectID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []MoveProjectJobTemplatesRow
+	var items []LockProjectTemplatesRow
 	for rows.Next() {
-		var i MoveProjectJobTemplatesRow
+		var i LockProjectTemplatesRow
 		if err := rows.Scan(&i.ID, &i.Name, &i.InventoryID); err != nil {
 			return nil, err
 		}
@@ -411,6 +405,21 @@ func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJo
 		return nil, err
 	}
 	return items, nil
+}
+
+const moveProjectJobTemplates = `-- name: MoveProjectJobTemplates :exec
+UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint
+`
+
+type MoveProjectJobTemplatesParams struct {
+	OrganizationID int64
+	ProjectID      int64
+}
+
+// job template 的組織是 project 的組織。
+func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJobTemplatesParams) error {
+	_, err := q.db.Exec(ctx, moveProjectJobTemplates, arg.OrganizationID, arg.ProjectID)
+	return err
 }
 
 const saveProjectResult = `-- name: SaveProjectResult :exec

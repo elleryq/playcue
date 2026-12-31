@@ -525,7 +525,11 @@ func TestRelaunch(t *testing.T) {
 	e.must(e.update(tpl.ID, Changes{Options: OptionChanges{Limit: new("")}}))
 	e.exec("UPDATE job_host_summaries SET host_name = 'all' WHERE host_name = 'bad'")
 	_, _, err = e.relaunch(first.ID, true)
-	e.wantField(err, "hosts", "would be interpreted as a pattern")
+	e.wantField(err, "hosts", `"all" would be interpreted as a pattern`)
+	e.exec("UPDATE job_host_summaries SET host_name = 'dbs' WHERE host_name = 'all'")
+	e.exec("INSERT INTO groups (inventory_id, name) VALUES ($1, 'dbs')", e.inv)
+	_, _, err = e.relaunch(first.ID, true)
+	e.wantField(err, "hosts", `"dbs" would be interpreted as a pattern`)
 
 	e.must(e.update(tpl.ID, Changes{Ask: AskChanges{Variables: new(false)}}))
 	if j, unprompted, err = e.relaunch(first.ID, false); err != nil || !unprompted || j.ExtraVars != `{"a":2,"b":"x"}` {
@@ -546,7 +550,7 @@ func TestRelaunch(t *testing.T) {
 func TestIsPattern(t *testing.T) {
 	for name, want := range map[string]bool{
 		"web1.example.com": false, "fe80::1": false, "10.0.0.1": false, "a_b-c": false, "all": true, "a,b": true, "web*": true,
-		"!web": true, "&web": true, "~web": true, "@file": true, "a:b": true, "web[0]": true, " a": true, "": true,
+		"!web": true, "&web": true, "~web": true, "@file": true, "a:b": true, "web[0]": true, " a": true, "a b": true, "a\tb": true, "": true,
 	} {
 		if got := isPattern(name); got != want {
 			t.Errorf("isPattern(%q) = %v", name, got)
