@@ -98,7 +98,10 @@ func (h *Handler) extraVars(ctx context.Context, j jobtemplate.Job, inventoryNam
 		_, prompted := j.Prompts.ExtraVars[name]
 		trusted[name] = mode == settings.JinjaAlways || mode == settings.JinjaTemplate && !prompted
 	}
-	maps.Copy(vars, injected.ExtraVars)
+	for name, v := range injected.ExtraVars { // 同名時蓋過 job 的變數，也不再當作範本
+		vars[name] = v
+		delete(trusted, name)
+	}
 
 	meta := map[string]any{
 		"job_id": j.ID, "job_launch_type": j.LaunchType, "inventory_id": *j.InventoryID, "inventory_name": inventoryName,
