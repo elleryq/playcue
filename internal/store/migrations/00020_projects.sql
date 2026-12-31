@@ -73,6 +73,11 @@ CREATE INDEX unified_job_dependencies_depends_on_id_idx ON unified_job_dependenc
 DELETE FROM project_snapshots;
 ALTER TABLE project_snapshots ADD CONSTRAINT project_snapshots_project_id_fkey
     FOREIGN KEY (project_id) REFERENCES projects ON DELETE CASCADE;
+-- 重新安裝 requirements.yml 時先存成 active 為 false 的快照，update 成功時才取代原本的。
+ALTER TABLE project_snapshots ADD COLUMN active boolean NOT NULL DEFAULT true;
+ALTER TABLE project_snapshots DROP CONSTRAINT project_snapshots_project_id_revision_requirements_key;
+CREATE UNIQUE INDEX project_snapshots_active_key ON project_snapshots (project_id, revision, requirements) WHERE active;
+CREATE INDEX project_snapshots_project_id_idx ON project_snapshots (project_id);
 
 -- 角色的名稱不可重複，同 00013。
 -- +goose StatementBegin
@@ -130,6 +135,9 @@ DELETE FROM role_definitions WHERE content_type = 'project';
 DELETE FROM role_definition_permissions WHERE permission LIKE '%\_project';
 ALTER TABLE project_snapshots DROP CONSTRAINT project_snapshots_project_id_fkey;
 DELETE FROM project_snapshots;
+DROP INDEX project_snapshots_project_id_idx;
+ALTER TABLE project_snapshots DROP COLUMN active; -- 一併刪除 project_snapshots_active_key
+ALTER TABLE project_snapshots ADD UNIQUE (project_id, revision, requirements);
 DROP TABLE unified_job_dependencies;
 DELETE FROM unified_jobs WHERE type = 'project_update';
 ALTER TABLE unified_jobs DROP COLUMN execution_environment_id;

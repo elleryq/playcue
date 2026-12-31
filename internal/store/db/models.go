@@ -249,6 +249,7 @@ type ProjectSnapshot struct {
 	Digest       []byte
 	Created      time.Time
 	LastUsed     time.Time
+	Active       bool
 }
 
 type ProjectUpdate struct {

@@ -179,7 +179,7 @@ func (s *Service) Playbooks(ctx context.Context, id int64) ([]string, error) {
 
 // Create 在交易 tx 中建立 p 描述的 project 並啟動第一次的 update；p 的 ID、時間與同步結果的欄位會被忽略。要先呼叫 Hold。
 func (s *Service) Create(ctx context.Context, tx pgx.Tx, actor *int64, p Project) (Project, error) {
-	if err := validate(p); err != nil {
+	if err := validate(p, true); err != nil {
 		return Project{}, err
 	}
 	row, err := db.New(tx).CreateProject(ctx, db.CreateProjectParams{
@@ -258,7 +258,9 @@ func RedirectsCredential(cur, next Project) bool {
 // Update 對 cur 套用 ch，原始碼的來源改變時啟動 update。cur 必須是在交易 tx 中以相同的 ch 呼叫 Lock 的結果。
 func (s *Service) Update(ctx context.Context, tx pgx.Tx, actor *int64, cur Project, ch Changes) (Project, error) {
 	next := ch.Apply(cur)
-	if err := validate(next); err != nil {
+	// credential 被刪除之後，仍然可以修改其他欄位。
+	source := next.SCMURL != cur.SCMURL || cur.CredentialID != nil && next.CredentialID == nil
+	if err := validate(next, source); err != nil {
 		return Project{}, err
 	}
 	row, err := db.New(tx).UpdateProject(ctx, db.UpdateProjectParams{
@@ -346,7 +348,8 @@ func record(ctx context.Context, tx pgx.Tx, actor *int64, op audit.Operation, p 
 	})
 }
 
-func validate(p Project) error {
+// validate 檢查 p 的欄位。source 為 true 時也檢查沒有 credential 時網址中的帳號。
+func validate(p Project, source bool) error {
 	ve := &core.ValidationError{}
 	for _, f := range []struct {
 		name, value string
@@ -368,6 +371,8 @@ func validate(p Project) error {
 		case f.name == "scm_url":
 			if msg := checkSettingsURL(f.value); msg != "" {
 				ve.AddField(f.name, msg)
+			} else if source && p.CredentialID == nil && hasUsername(f.value) {
+				ve.AddField(f.name, "The SCM URL must not contain a username without a credential, because it could be an access token. Use a Source Control credential instead.")
 			}
 		}
 	}
@@ -398,6 +403,12 @@ func checkSettingsURL(raw string) string {
 		return "The SCM URL must not contain a password. Use a Source Control credential instead."
 	}
 	return ""
+}
+
+// hasUsername 回報 raw 是否含有帳號。有些服務接受以 token 作為帳號，而網址沒有加密；ssh 的帳號（例如 git）不是機密。
+func hasUsername(raw string) bool {
+	r, err := parseRemote(raw)
+	return err == nil && r.scheme != "ssh" && r.user != ""
 }
 
 // MaxInt 是 timeout 等欄位的上限。

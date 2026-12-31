@@ -246,6 +246,7 @@ func TestValidate(t *testing.T) {
 		"type":      {Project{Name: "p", Settings: Settings{SCMType: "svn", SCMURL: "https://example.com/a"}}, "scm_type", "Only git"},
 		"no url":    {Project{Name: "p", Settings: gitSettings(" ")}, "scm_url", "required"},
 		"password":  {Project{Name: "p", Settings: gitSettings("https://u:secret@example.com/a")}, "scm_url", "must not contain a password"},
+		"token":     {Project{Name: "p", Settings: gitSettings("https://secret@example.com/a")}, "scm_url", "without a credential"},
 		"file":      {Project{Name: "p", Settings: gitSettings("file:///etc")}, "scm_url", "Invalid SCM URL"},
 		"NUL":       {Project{Name: "p\x00", Settings: gitSettings("https://example.com/a")}, "name", ""},
 		"long name": {Project{Name: strings.Repeat("x", 513), Settings: gitSettings("https://example.com/a")}, "name", "512"},

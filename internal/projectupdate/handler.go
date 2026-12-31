@@ -70,6 +70,7 @@ type update struct {
 	key       snapshot.Key
 	files     []project.RequirementsFile
 	playbooks []string
+	staged    int64 // 要在 save 中啟用的快照，沒有時是 0
 }
 
 // Prepare 實作 jobcontrol.Handler：取得原始碼，不需要安裝 requirements.yml 時直接完成 update。
@@ -275,5 +276,9 @@ func (u *update) inspect(ctx context.Context) error {
 
 // save 是 jobcontrol.Prepared.Save。
 func (u *update) save(ctx context.Context, tx pgx.Tx) error {
-	return project.SaveResult(ctx, tx, u.Update, project.Result{Revision: u.key.Revision, Requirements: u.key.Requirements, Playbooks: u.playbooks})
+	err := project.SaveResult(ctx, tx, u.Update, project.Result{Revision: u.key.Revision, Requirements: u.key.Requirements, Playbooks: u.playbooks})
+	if err != nil || u.staged == 0 {
+		return err
+	}
+	return u.Snapshots.Activate(ctx, tx, u.staged)
 }

@@ -135,6 +135,7 @@ func TestProjectValidation(t *testing.T) {
 		contains string
 	}{
 		{obj{"scm_url": "https://u:s3cret@git.example.com/r"}, "must not contain a password"},
+		{obj{"scm_url": "https://s3cret@git.example.com/r"}, "without a credential"},
 		{obj{"scm_url": ""}, "scm_url"},
 		{obj{"scm_url": "/etc"}, "scm_url"},
 		{obj{"scm_url": "file:///etc"}, "scm_url"},
@@ -217,6 +218,14 @@ func TestProjectPermissions(t *testing.T) {
 	e.status(update, http.MethodPatch, path, obj{"description": "x"}, http.StatusForbidden, "")
 	e.status(update, http.MethodPost, path+"update/", nil, http.StatusAccepted, "")
 	e.finish("successful")
+
+	// 網址中有帳號時需要 credential；credential 被刪除之後仍可以修改其他欄位。
+	named, _ := e.create(e.Super, obj{"name": "named", "scm_url": "https://org@git.example.com/r", "credential": c})
+	e.status(e.Super, http.MethodPatch, projectsPath+named+"/", obj{"credential": nil}, http.StatusBadRequest, "without a credential")
+	if _, err := e.Pool.Exec(t.Context(), "UPDATE projects SET credential_id = NULL WHERE id = $1", num(named)); err != nil {
+		t.Fatal(err)
+	}
+	want(t, e.Do(&e.Super, http.MethodPatch, projectsPath+named+"/", obj{"description": "x"}), http.StatusOK)
 
 	// 不能使用 credential 的人不能把它送到其他網址，移除之後也不能加回來。
 	want(t, e.Do(&admin, http.MethodPatch, path, obj{"description": "x", "scm_branch": "dev", "credential": c}), http.StatusOK)

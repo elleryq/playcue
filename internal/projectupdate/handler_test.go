@@ -366,6 +366,10 @@ func TestInstall(t *testing.T) {
 		t.Fatal("scm_delete_on_update did not install again")
 	}
 	must(t, p.Artifacts(t.Context(), archive(t, [2]string{"requirements_collections/a/new", "2"})))
+	// 工作結束的交易成功之前，project 使用原本的內容。
+	if f := e.files(e.current()); f["requirements_collections/a/run.sh"] != "sh" || f["requirements_collections/a/new"] != "" {
+		t.Errorf("snapshot before the update finished = %v", f)
+	}
 	if f := e.files(e.finish(p)); f["requirements_collections/a/new"] != "2" || f["requirements_collections/a/run.sh"] != "" {
 		t.Errorf("replaced snapshot = %v", f)
 	}
@@ -425,7 +429,6 @@ func TestSnapshotDeleted(t *testing.T) {
 	e.files(e.finish(p))
 }
 
-// 以實際的 ansible-runner worker 安裝 role 與 collection，指令由 PLAYCUE_TEST_RUNNER_WORKER 指定，未設定時略過。
 // 啟動之後才修改的 execution environment 不會收到 update 的 credential。
 func TestInstallEnvironment(t *testing.T) {
 	e := newEnv(t)
@@ -484,6 +487,7 @@ func TestCompatInstallTimeout(t *testing.T) {
 	}
 }
 
+// 以實際的 ansible-runner worker 安裝 role 與 collection，指令由 PLAYCUE_TEST_RUNNER_WORKER 指定，未設定時略過。
 func TestCompatInstall(t *testing.T) {
 	argv := strings.Fields(os.Getenv("PLAYCUE_TEST_RUNNER_WORKER"))
 	if len(argv) == 0 {

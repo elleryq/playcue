@@ -181,7 +181,9 @@ func (u *update) store(ctx context.Context, zr *zip.Reader) error {
 		}
 	}
 	if u.SCMDeleteOnUpdate {
-		return u.Snapshots.Replace(ctx, u.key, content)
+		// 成功時才在 save 中取代原本的，update 失敗時 project 保留上一次的內容。
+		u.staged, err = u.Snapshots.Stage(ctx, u.key, content)
+		return err
 	}
 	return u.Snapshots.Put(ctx, u.key, content)
 }

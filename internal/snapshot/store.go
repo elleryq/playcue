@@ -40,8 +40,10 @@ type Store interface {
 	Use(ctx context.Context, k Key) (id int64, err error)
 	// Put 儲存 fsys 的內容，呼叫期間 fsys 不可以改變。相同的快照已經存在時保留原本的。
 	Put(ctx context.Context, k Key, fsys fs.FS) error
-	// Replace 同 Put，但取代已經存在的快照。使用中的內容不受影響。
-	Replace(ctx context.Context, k Key, fsys fs.FS) error
+	// Stage 儲存 fsys 的內容並回傳快照的 id，以 Activate 啟用之前不會被使用。一直沒有啟用的由 Prune 刪除。
+	Stage(ctx context.Context, k Key, fsys fs.FS) (id int64, err error)
+	// Activate 在交易 tx 中啟用 Stage 儲存的快照，取代 Key 相同的快照。使用中的內容不受影響。
+	Activate(ctx context.Context, tx pgx.Tx, id int64) error
 	// Find 回傳 project 在 revision 的任何一個快照，它們的原始碼相同。
 	Find(ctx context.Context, projectID int64, revision string) (Key, error)
 	// Get 把快照的封存檔交給 read，read 要讀到結尾。內容與儲存時不同時回傳錯誤，此時不可使用 read 的結果。
@@ -80,12 +82,32 @@ func (s *Postgres) Put(ctx context.Context, k Key, fsys fs.FS) error {
 	if _, err := s.Use(ctx, k); !errors.Is(err, core.ErrNotFound) {
 		return err
 	}
+	_, err := s.put(ctx, k, fsys, true)
+	if errors.Is(err, errExists) {
+		return nil
+	}
+	return err
+}
+
+// Stage 實作 Store。
+func (s *Postgres) Stage(ctx context.Context, k Key, fsys fs.FS) (int64, error) {
 	return s.put(ctx, k, fsys, false)
 }
 
-// Replace 實作 Store。新的快照有新的 id，Cache 因此不會使用舊的內容。
-func (s *Postgres) Replace(ctx context.Context, k Key, fsys fs.FS) error {
-	return s.put(ctx, k, fsys, true)
+// Activate 實作 Store。新的快照有新的 id，Cache 因此不會使用舊的內容。
+func (s *Postgres) Activate(ctx context.Context, tx pgx.Tx, id int64) error {
+	q := db.New(tx)
+	if err := q.DeleteReplacedSnapshot(ctx, id); err != nil {
+		return fmt.Errorf("delete the replaced snapshot: %w", err)
+	}
+	n, err := q.ActivateSnapshot(ctx, id)
+	if err != nil {
+		return fmt.Errorf("activate snapshot: %w", err)
+	}
+	if n == 0 {
+		return core.ErrNotFound
+	}
+	return nil
 }
 
 // Find 實作 Store。
@@ -97,27 +119,28 @@ func (s *Postgres) Find(ctx context.Context, projectID int64, revision string) (
 	return Key{ProjectID: projectID, Revision: revision, Requirements: requirements}, err
 }
 
-func (s *Postgres) put(ctx context.Context, k Key, fsys fs.FS, replace bool) (err error) {
+// put 儲存快照並回傳 id。active 為 true 而相同的快照已經存在時回傳 errExists。
+func (s *Postgres) put(ctx context.Context, k Key, fsys fs.FS, active bool) (id int64, err error) {
 	tmp, err := tempdir.New(s.TempDir)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, tmp.Close()) }()
 	f, err := os.Create(filepath.Join(tmp.Path(), "snapshot.tar.gz"))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	sum := sha256.New()
 	if err := pack(io.MultiWriter(f, sum), fsys); err != nil {
-		return fmt.Errorf("pack snapshot: %w", err)
+		return 0, fmt.Errorf("pack snapshot: %w", err)
 	}
 	size, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
+		return 0, err
 	}
 	err = pgx.BeginFunc(ctx, s.conn, func(tx pgx.Tx) error {
 		objects := tx.LargeObjects()
@@ -132,27 +155,19 @@ func (s *Postgres) put(ctx context.Context, k Key, fsys fs.FS, replace bool) (er
 		if err := copyChunks(o, f); err != nil {
 			return err
 		}
-		if replace {
-			if err := db.New(tx).DeleteSnapshot(ctx, db.DeleteSnapshotParams(k)); err != nil {
-				return err
-			}
-		}
-		n, err := db.New(tx).CreateSnapshot(ctx, db.CreateSnapshotParams{
+		id, err = db.New(tx).CreateSnapshot(ctx, db.CreateSnapshotParams{
 			ProjectID: k.ProjectID, Revision: k.Revision, Requirements: k.Requirements,
-			Data: pgtype.Uint32{Uint32: oid, Valid: true}, Size: size, Digest: sum.Sum(nil),
+			Data: pgtype.Uint32{Uint32: oid, Valid: true}, Size: size, Digest: sum.Sum(nil), Active: active,
 		})
-		if err == nil && n == 0 {
+		if errors.Is(err, pgx.ErrNoRows) {
 			err = errExists // 其他副本剛存入相同的快照，放棄這次的 large object
 		}
 		return err
 	})
-	if errors.Is(err, errExists) {
-		return nil
-	}
 	if err != nil {
-		return fmt.Errorf("store snapshot: %w", err)
+		return 0, fmt.Errorf("store snapshot: %w", err)
 	}
-	return nil
+	return id, nil
 }
 
 var errExists = errors.New("snapshot already exists")
