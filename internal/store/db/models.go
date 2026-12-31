@@ -213,6 +213,32 @@ type Organization struct {
 	DefaultEnvironmentID *int64
 }
 
+type Project struct {
+	ID                    int64
+	Name                  string
+	Description           string
+	OrganizationID        int64
+	ScmType               string
+	ScmUrl                string
+	ScmBranch             string
+	ScmRefspec            string
+	ScmClean              bool
+	ScmDeleteOnUpdate     bool
+	ScmUpdateOnLaunch     bool
+	ScmUpdateCacheTimeout int32
+	AllowOverride         bool
+	CredentialID          *int64
+	DefaultEnvironmentID  *int64
+	Timeout               int32
+	ScmRevision           string
+	Requirements          string
+	PlaybookFiles         []string
+	Created               time.Time
+	Modified              time.Time
+	CreatedByID           *int64
+	ModifiedByID          *int64
+}
+
 type ProjectSnapshot struct {
 	ID           int64
 	ProjectID    int64
@@ -223,6 +249,22 @@ type ProjectSnapshot struct {
 	Digest       []byte
 	Created      time.Time
 	LastUsed     time.Time
+	Active       bool
+}
+
+type ProjectUpdate struct {
+	ID                   int64
+	ProjectID            int64
+	ScmType              string
+	ScmUrl               string
+	ScmBranch            string
+	ScmRefspec           string
+	ScmClean             bool
+	ScmDeleteOnUpdate    bool
+	CredentialID         *int64
+	DefaultEnvironmentID *int64
+	Timeout              int32
+	ScmRevision          string
 }
 
 type ProjectUpdateEvent struct {
@@ -327,33 +369,39 @@ type Token struct {
 }
 
 type UnifiedJob struct {
-	ID               int64
-	Type             string
-	Name             string
-	Description      string
-	LaunchType       string
-	Status           string
-	Failed           bool
-	OrganizationID   *int64
-	Created          time.Time
-	Modified         time.Time
-	CreatedByID      *int64
-	ModifiedByID     *int64
-	Started          *time.Time
-	Finished         *time.Time
-	Elapsed          float64
-	CancelFlag       bool
-	CanceledOn       *time.Time
-	ExecutionNode    string
-	ControllerNode   string
-	WorkerID         *int64
-	WorkUnitID       string
-	JobArgs          string
-	JobCwd           string
-	JobEnv           json.RawMessage
-	JobExplanation   string
-	ResultTraceback  string
-	HostStatusCounts []byte
+	ID                     int64
+	Type                   string
+	Name                   string
+	Description            string
+	LaunchType             string
+	Status                 string
+	Failed                 bool
+	OrganizationID         *int64
+	Created                time.Time
+	Modified               time.Time
+	CreatedByID            *int64
+	ModifiedByID           *int64
+	Started                *time.Time
+	Finished               *time.Time
+	Elapsed                float64
+	CancelFlag             bool
+	CanceledOn             *time.Time
+	ExecutionNode          string
+	ControllerNode         string
+	WorkerID               *int64
+	WorkUnitID             string
+	JobArgs                string
+	JobCwd                 string
+	JobEnv                 json.RawMessage
+	JobExplanation         string
+	ResultTraceback        string
+	HostStatusCounts       []byte
+	ExecutionEnvironmentID *int64
+}
+
+type UnifiedJobDependency struct {
+	JobID       int64
+	DependsOnID int64
 }
 
 type User struct {

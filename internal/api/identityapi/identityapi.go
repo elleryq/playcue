@@ -124,6 +124,7 @@ const controllerPrefix = "/api/controller/v2/"
 // controllerOnly 是 gateway API 沒有提供的物件的路徑。
 var controllerOnly = map[string]bool{
 	"credentials": true, "inventories": true, "hosts": true, "groups": true, "execution_environments": true,
+	"projects": true, "project_updates": true,
 }
 
 // ObjectURL 回傳物件的網址，與請求使用相同的前綴；gateway API 沒有提供的物件是 controller API 的網址。

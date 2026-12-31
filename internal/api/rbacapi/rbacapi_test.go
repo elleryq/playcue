@@ -229,14 +229,15 @@ func TestRoleDefinitionErrors(t *testing.T) {
 func TestRoleDefinitionFilter(t *testing.T) {
 	e := newEnv(t)
 	for q, n := range map[string]int{
-		"content_type__model=organization":          5,
+		"content_type__model=organization":          6,
 		"content_type__api_slug=shared.team":        2,
 		"content_type=shared.team":                  2,
-		"content_type__model__in=organization,team": 7,
+		"content_type__model__in=organization,team": 8,
 		"content_type__isnull=true":                 1,
-		"managed=true":                              16,
+		"managed=true":                              20,
 		"content_type__model=executionenvironment":  1,
 		"or__name=Team+Admin&or__id=0":              1, // awx.awx 的 name_or_id
+		"content_type__model=project":               3,
 		"content_type__model=host":                  0,
 	} {
 		m := e.do(e.Outsider, http.MethodGet, v2+"role_definitions/?"+q, nil, http.StatusOK)

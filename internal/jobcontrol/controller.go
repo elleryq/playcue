@@ -163,7 +163,7 @@ func (s *session) poll(ctx context.Context) error {
 			if row.CancelFlag {
 				o = job.Outcome{Status: job.Canceled}
 			}
-			err := job.Finish(dbCtx, s.Conn, row.ID, s.workerID, o)
+			err := job.Finish(dbCtx, s.Conn, row.ID, s.workerID, o, nil)
 			if err == nil {
 				err = db.New(s.Conn).AbandonWorkUnit(dbCtx, row.WorkUnitID)
 			}

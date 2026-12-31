@@ -50,6 +50,8 @@ type activityRelated struct {
 	Group          []string `json:"group,omitempty"`
 
 	ExecutionEnvironment []string `json:"execution_environment,omitempty"`
+	Project              []string `json:"project,omitempty"`
+	ProjectUpdate        []string `json:"project_update,omitempty"`
 
 	// Setting 是設定所屬的分類的網址，同 AWX 不是陣列。
 	Setting string `json:"setting,omitempty"`
@@ -68,6 +70,8 @@ type activitySummary struct {
 	Group          []activityObject `json:"group,omitempty"`
 
 	ExecutionEnvironment []activityObject  `json:"execution_environment,omitempty"`
+	Project              []activityObject  `json:"project,omitempty"`
+	ProjectUpdate        []activityObject  `json:"project_update,omitempty"`
 	Setting              []activitySetting `json:"setting,omitempty"`
 
 	Actor *activityapi.Actor `json:"actor,omitempty"`
@@ -160,6 +164,8 @@ var activitySchema = &query.Schema{
 		activityObjectField("host", audit.TypeHost, "name"),
 		activityObjectField("group", audit.TypeGroup, "name"),
 		activityObjectField("execution_environment", audit.TypeExecutionEnvironment, "name"),
+		activityObjectField("project", audit.TypeProject, "name"),
+		activityObjectField("project_update", audit.TypeProjectUpdate, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
 		{Name: "setting", Column: "(CASE WHEN {t}.object_type = '" + audit.TypeSetting + "' THEN {t}.object_name ELSE '' END)", Type: query.String},
@@ -242,7 +248,8 @@ func (s *Server) renderActivity(c *resource.Context, e activityapi.Entry) any {
 	if e.RelatedType != nil && e.RelatedName != nil {
 		out.add(*e.RelatedType, e.RelatedID, *e.RelatedName, e.URL(c, *e.RelatedType, e.RelatedID))
 	}
-	if e.RoleID == nil && e.RelatedType != nil {
+	// 其他操作的關聯物件是所屬的物件，例如 project update 的 project。
+	if e.RoleID == nil && e.RelatedType != nil && (e.Operation == audit.Associate || e.Operation == audit.Disassociate) {
 		// group 的成員：host 是 hosts，子 group 是 children（AWX 的關聯名稱）。
 		out.ObjectAssociation = "children"
 		if *e.RelatedType == audit.TypeHost {
@@ -304,6 +311,12 @@ func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	case audit.TypeExecutionEnvironment:
 		sum.ExecutionEnvironment = append(sum.ExecutionEnvironment, object)
 		appendURL(&rel.ExecutionEnvironment, url)
+	case audit.TypeProject:
+		sum.Project = append(sum.Project, object)
+		appendURL(&rel.Project, url)
+	case audit.TypeProjectUpdate:
+		sum.ProjectUpdate = append(sum.ProjectUpdate, object)
+		appendURL(&rel.ProjectUpdate, url)
 	case audit.TypeToken:
 		sum.Token = append(sum.Token, activityToken{*id, name})
 		appendURL(&rel.Token, url)

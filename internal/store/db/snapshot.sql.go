@@ -11,9 +11,22 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const createSnapshot = `-- name: CreateSnapshot :execrows
-INSERT INTO project_snapshots (project_id, revision, requirements, data, size, digest)
-VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (project_id, revision, requirements) DO NOTHING
+const activateSnapshot = `-- name: ActivateSnapshot :execrows
+UPDATE project_snapshots SET active = true, last_used = now() WHERE id = $1
+`
+
+func (q *Queries) ActivateSnapshot(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.Exec(ctx, activateSnapshot, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const createSnapshot = `-- name: CreateSnapshot :one
+INSERT INTO project_snapshots (project_id, revision, requirements, data, size, digest, active)
+VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (project_id, revision, requirements) WHERE active DO NOTHING
+RETURNING id
 `
 
 type CreateSnapshotParams struct {
@@ -23,22 +36,52 @@ type CreateSnapshotParams struct {
 	Data         pgtype.Uint32
 	Size         int64
 	Digest       []byte
+	Active       bool
 }
 
-// 相同的快照已經存在時不寫入（0 列）。
+// active 為 true 而相同的快照已經存在時不寫入（沒有資料列）。
 func (q *Queries) CreateSnapshot(ctx context.Context, arg CreateSnapshotParams) (int64, error) {
-	result, err := q.db.Exec(ctx, createSnapshot,
+	row := q.db.QueryRow(ctx, createSnapshot,
 		arg.ProjectID,
 		arg.Revision,
 		arg.Requirements,
 		arg.Data,
 		arg.Size,
 		arg.Digest,
+		arg.Active,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const deleteReplacedSnapshot = `-- name: DeleteReplacedSnapshot :exec
+DELETE FROM project_snapshots o USING project_snapshots n
+WHERE n.id = $1 AND o.id <> n.id AND o.active
+    AND o.project_id = n.project_id AND o.revision = n.revision AND o.requirements = n.requirements
+`
+
+// 刪除 @id 啟用之後要取代的快照。
+func (q *Queries) DeleteReplacedSnapshot(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, deleteReplacedSnapshot, id)
+	return err
+}
+
+const findRevisionSnapshot = `-- name: FindRevisionSnapshot :one
+SELECT requirements FROM project_snapshots WHERE project_id = $1 AND revision = $2 AND active ORDER BY last_used DESC, id DESC LIMIT 1
+`
+
+type FindRevisionSnapshotParams struct {
+	ProjectID int64
+	Revision  string
+}
+
+// 同一個 revision 任何一個快照的 requirements；原始碼相同，用來避免重新下載。
+func (q *Queries) FindRevisionSnapshot(ctx context.Context, arg FindRevisionSnapshotParams) (string, error) {
+	row := q.db.QueryRow(ctx, findRevisionSnapshot, arg.ProjectID, arg.Revision)
+	var requirements string
+	err := row.Scan(&requirements)
+	return requirements, err
 }
 
 const getSnapshot = `-- name: GetSnapshot :one
@@ -61,10 +104,12 @@ func (q *Queries) GetSnapshot(ctx context.Context, id int64) (GetSnapshotRow, er
 const pruneSnapshots = `-- name: PruneSnapshots :execrows
 DELETE FROM project_snapshots WHERE id IN (
     SELECT s.id FROM (
-        SELECT p.id, p.last_used, row_number() OVER (PARTITION BY p.project_id ORDER BY p.last_used DESC, p.id DESC) AS n
+        SELECT p.id, p.last_used, p.active, row_number() OVER (PARTITION BY p.project_id, p.active ORDER BY p.last_used DESC, p.id DESC) AS n
         FROM project_snapshots p
     ) s
-    WHERE s.n > $1::bigint AND s.last_used < now() - interval '1 day'
+    WHERE (s.n > $1::bigint OR NOT s.active) AND s.last_used < now() - interval '1 day'
+        AND NOT EXISTS (SELECT FROM projects j JOIN project_snapshots c
+            ON c.project_id = j.id AND c.revision = j.scm_revision AND c.requirements = j.requirements AND c.active WHERE c.id = s.id)
     ORDER BY s.id LIMIT $2::bigint
 ) AND last_used < now() - interval '1 day'
 `
@@ -74,7 +119,7 @@ type PruneSnapshotsParams struct {
 	Batch int64
 }
 
-// 每個 project 保留最近使用的 @keep 個，以及最近一天內使用過的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
+// 每個 project 保留目前使用的、最近使用的 @keep 個，以及最近一天內使用過的。超過一天還沒啟用的是 update 中斷時留下的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
 func (q *Queries) PruneSnapshots(ctx context.Context, arg PruneSnapshotsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, pruneSnapshots, arg.Keep, arg.Batch)
 	if err != nil {
@@ -86,7 +131,7 @@ func (q *Queries) PruneSnapshots(ctx context.Context, arg PruneSnapshotsParams) 
 const useSnapshot = `-- name: UseSnapshot :one
 
 WITH found AS (
-    SELECT s.id FROM project_snapshots s WHERE s.project_id = $1 AND s.revision = $2 AND s.requirements = $3 FOR KEY SHARE
+    SELECT s.id FROM project_snapshots s WHERE s.project_id = $1 AND s.revision = $2 AND s.requirements = $3 AND s.active FOR KEY SHARE
 ), used AS (
     UPDATE project_snapshots u SET last_used = now() FROM found
     WHERE u.id = found.id AND u.last_used < now() - interval '1 hour'

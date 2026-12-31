@@ -120,6 +120,29 @@ func (f *fixture) group(inventory int64) string {
 	return f.create("groups", obj{"name": f.name(), "inventory": inventory})
 }
 
+// project 建立 project 並結束自動啟動的 update。
+func (f *fixture) project(org int64) string {
+	f.T.Helper()
+	p := f.create("projects", obj{"name": f.name(), "organization": org, "scm_type": "git", "scm_url": "https://git.example.com/r.git"})
+	f.finishJobs()
+	return p
+}
+
+func (f *fixture) finishJobs() {
+	f.T.Helper()
+	if _, err := f.Pool.Exec(f.T.Context(), "UPDATE unified_jobs SET status = 'successful', finished = now() WHERE finished IS NULL"); err != nil {
+		f.T.Fatal(err)
+	}
+}
+
+// projectUpdate 啟動新的 update 並回傳它的 id。
+func (f *fixture) projectUpdate() string {
+	f.T.Helper()
+	p := f.project(f.OrgA.ID)
+	apitest.Want(f.T, f.Do(&f.Super, http.MethodPost, "/api/v2/projects/"+p+"/update/", nil), http.StatusAccepted)
+	return f.lastID("project_updates")
+}
+
 type hostKeys struct {
 	host      string
 	inventory int64
@@ -331,6 +354,29 @@ var writes = map[string]write{
 	"PATCH organizations/{key}/#default_environment": {func(f *fixture) (string, any) {
 		return apitest.ID(f.org().ID), obj{"default_environment": num(f.ee(f.OrgA.ID)), "description": "x"} // gateway 沒有 default_environment
 	}, []string{"update organization"}},
+
+	"POST projects/": {noKey(func(f *fixture) any {
+		return obj{"name": f.name(), "organization": f.OrgA.ID, "scm_type": "git", "scm_url": "https://git.example.com/r.git"}
+	}), []string{"create project"}},
+	"PUT projects/{key}/": {func(f *fixture) (string, any) {
+		return f.project(f.OrgA.ID), obj{"name": f.name(), "scm_type": "git", "scm_url": "https://git.example.com/new.git"}
+	}, []string{"update project"}},
+	"PATCH projects/{key}/":       {func(f *fixture) (string, any) { return f.project(f.OrgA.ID), obj{"name": f.name()} }, []string{"update project"}},
+	"DELETE projects/{key}/":      {func(f *fixture) (string, any) { return f.project(f.OrgA.ID), nil }, []string{"delete project"}},
+	"POST projects/{key}/update/": {func(f *fixture) (string, any) { return f.project(f.OrgA.ID), nil }, []string{"create project_update"}},
+	"POST project_updates/{key}/cancel/": {func(f *fixture) (string, any) {
+		return f.projectUpdate(), nil
+	}, []string{"update project_update"}},
+	"DELETE project_updates/{key}/": {func(f *fixture) (string, any) {
+		u := f.projectUpdate()
+		f.finishJobs()
+		return u, nil
+	}, []string{"delete project_update"}},
+	"DELETE organizations/{key}/#projects": {func(f *fixture) (string, any) {
+		o := f.org()
+		f.project(o.ID)
+		return apitest.ID(o.ID), nil
+	}, []string{"delete project", "delete organization"}},
 
 	"POST inventories/": {noKey(func(f *fixture) any { return obj{"name": f.name(), "organization": f.OrgA.ID} }), []string{"create inventory"}},
 	"PUT inventories/{key}/": {func(f *fixture) (string, any) {
@@ -636,7 +682,7 @@ func TestWriteFailsWithoutActivity(t *testing.T) {
 	f, found := writeEndpoints(t)
 	tables := []string{
 		"users", "organizations", "execution_environments", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
-		"role_team_assignments", "tokens", "sessions", "credentials", "settings",
+		"role_team_assignments", "tokens", "sessions", "credentials", "settings", "projects", "project_updates", "unified_jobs",
 	}
 	snapshot := func() string {
 		t.Helper()

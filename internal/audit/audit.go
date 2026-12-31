@@ -46,6 +46,8 @@ const (
 	TypeSetting        = "setting" // 沒有 id，Name 是設定的名稱
 
 	TypeExecutionEnvironment = "execution_environment"
+	TypeProject              = "project"
+	TypeProjectUpdate        = "project_update"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。

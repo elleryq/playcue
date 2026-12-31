@@ -126,7 +126,7 @@ func TestSaveEvents(t *testing.T) {
 	}
 
 	// 不再控制工作時不能寫入。
-	must(t, job.Finish(t.Context(), pool, j.ID, w, job.Outcome{Status: job.Successful}))
+	must(t, job.Finish(t.Context(), pool, j.ID, w, job.Outcome{Status: job.Successful}, nil))
 	if err := job.SaveEvents(t.Context(), pool, j, w, first); !errors.Is(err, job.ErrState) {
 		t.Errorf("save after finish = %v, want ErrState", err)
 	}
@@ -178,7 +178,7 @@ func TestCleaner(t *testing.T) {
 		j := running(t, pool, w, typ, created)
 		must(t, job.SaveEvents(t.Context(), pool, j, w, []job.Event{newEvent(t, 1, "verbose", "u", "", "{}", nil)}))
 		if finish {
-			must(t, job.Finish(t.Context(), pool, j.ID, w, job.Outcome{Status: job.Successful}))
+			must(t, job.Finish(t.Context(), pool, j.ID, w, job.Outcome{Status: job.Successful}, nil))
 		}
 		return j
 	}

@@ -1,0 +1,31 @@
+# 在 execution environment 中安裝 project 的 requirements.yml。變數由 Playcue 以 extra vars 傳入，見 install.go。
+- name: Install the roles and collections of the project
+  hosts: localhost
+  gather_facts: false
+  vars:
+    out: "{{ lookup('ansible.builtin.env', 'AWX_ISOLATED_DATA_DIR') }}"
+  tasks:
+    # ssh-agent 已經載入私鑰。留著檔案時，requirements.yml 或 repo 中的 symlink 可以把它帶進安裝的內容。
+    - name: Remove the private key
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../env/ssh_key"
+        state: absent
+
+    - name: Install requirements
+      ansible.builtin.command:
+        argv: "{{ ['ansible-galaxy'] + item.command + ['-r', item.path] }}"
+        chdir: "{{ playbook_dir }}/../source"
+      environment: >-
+        {{ galaxy_env | combine(ssh_env, {
+          'ANSIBLE_COLLECTIONS_PATH': out + '/requirements_collections',
+          'ANSIBLE_COLLECTIONS_PATHS': out + '/requirements_collections',
+          'ANSIBLE_ROLES_PATH': out + '/requirements_roles',
+          'ANSIBLE_LOCAL_TEMP': out + '/tmp'}) }}
+      loop: "{{ requirements }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Remove temporary files
+      ansible.builtin.file:
+        path: "{{ out }}/tmp"
+        state: absent

@@ -15,6 +15,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
 	"github.com/elleryq/playcue/internal/settings"
@@ -39,7 +40,9 @@ type Server struct {
 	Inventories *inventory.Service
 	// Environments 是 execution environment 的讀寫（ADR 0050）。
 	Environments *executionenv.Service
-	Logger       *slog.Logger
+	// Projects 是 project 與 project update 的讀寫（ADR 0052）。
+	Projects *project.Service
+	Logger   *slog.Logger
 
 	api *resource.API
 	ops *identityapi.Service
@@ -70,6 +73,7 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	activity := s.registerActivity(mux, prefix, orgs, teams, users, creds)
 	s.registerInventories(mux, prefix, orgs, activity)
 	s.registerEEs(mux, prefix, orgs, activity)
+	s.registerProjects(mux, prefix, orgs, activity)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 	(&settingsapi.Server{API: s.api, Ops: s.ops, Settings: s.Settings, Environments: s.Environments}).Register(mux, prefix)
 

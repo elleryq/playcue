@@ -5,12 +5,13 @@
 | playbook | collection | 模組 |
 | --- | --- | --- |
 | `platform.yml` | `ansible.platform` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token` |
-| `awx.yml` | `awx.awx` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token` |
+| `awx.yml` | `awx.awx` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token`、`credential`、`inventory`、`host`、`group`、`execution_environment`、`project`、`project_update` |
 
 每個 playbook 以 Basic 與 token 各執行一次。每個模組確認：
 
 - 建立、重複執行沒有變更、修改、刪除（`token` 每次執行都建立新的 token，沒有冪等可言）。
 - 修改之後以相同的參數再執行一次，確認沒有變更：模組以送出前的差異決定 `changed`，再執行一次才能確認 playcue 確實寫入。
+- `project` 與 `project_update` 不等待 update 完成：測試環境沒有 worker 與執行節點。
 - 權限不足：組織的成員（看得到組織，但不能修改）建立、修改、刪除與指派時回 403；read token 寫入回 403（以 superuser 的 read token 修改它有權限的組織，只有 scope 會擋）；撤銷的 token 回 401；看不到別人的 token。
 
 `awx.awx` 有帳號密碼時，先以 Basic 對 `tokens/` 換一個 token，之後的請求都用這個 token，所以模組只有建立 token 那一個請求是 Basic。controller API 其他端點的 Basic 驗證在 `awx.yml` 中另外以 `uri` 檢查。

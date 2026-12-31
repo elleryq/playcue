@@ -72,6 +72,9 @@ var ErrNotFound = errors.New("not found")
 // ErrPermissionDenied 表示沒有權限，回應 403 與 DRF 的預設訊息。
 var ErrPermissionDenied = errors.New("permission denied")
 
+// ErrMethodNotAllowed 表示物件目前的狀態不能執行這個動作（例如取消已經結束的工作），回應 405，同 AWX。
+var ErrMethodNotAllowed = errors.New("method not allowed")
+
 // PermissionError 是有內容的 403：Detail 不是空字串時回應 {"detail": Detail}，否則回應
 // Fields（欄位 → 訊息），例如 django-ansible-base 對關聯物件沒有權限時的
 // {"organization": ["You do not have permission to use this object."]}。
@@ -124,6 +127,7 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	ve, isValidation := errors.AsType[*ValidationError](err)
 	ne, isNested := errors.AsType[*NestedError](err)
 	me, isMessages := errors.AsType[*MessagesError](err)
+	active, isActive := errors.AsType[*core.ActiveJobsError](err)
 	switch {
 	case isValidation:
 		render.ValidationErrors(w, a.NonFieldErrorsKey, ve.Fields, ve.NonField)
@@ -138,6 +142,11 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		endpoint.WriteActorGone(w, r)
 	case errors.Is(err, ErrPermissionDenied):
 		render.Forbidden(w, "")
+	case errors.Is(err, ErrMethodNotAllowed):
+		render.MethodNotAllowed(w, r)
+	case isActive:
+		// 內容同 AWX 的 ActiveJobConflict。
+		render.JSON(w, http.StatusConflict, map[string]any{"error": "Resource is being used by running jobs.", "active_jobs": active.Jobs})
 	case isBadRequest(err):
 		be, _ := errors.AsType[*BadRequestError](err)
 		render.BadRequest(w, be.Detail)

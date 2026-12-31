@@ -31,6 +31,11 @@ const (
 	// 名稱同 AWX。
 	ExecutionEnvironmentAdmin             = "ExecutionEnvironment Admin"
 	OrganizationExecutionEnvironmentAdmin = "Organization ExecutionEnvironment Admin"
+
+	ProjectAdmin             = "Project Admin"
+	ProjectUse               = "Project Use"
+	ProjectUpdate            = "Project Update"
+	OrganizationProjectAdmin = "Organization Project Admin"
 )
 
 // directAssignmentSQL 是「使用者 user 在 contentType 的物件 object 上有內建角色 roles 之一的直接指派」

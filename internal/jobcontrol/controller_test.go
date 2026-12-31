@@ -1,6 +1,7 @@
 package jobcontrol
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -95,7 +96,9 @@ func status(s string) string { return `{"status": "` + s + `"}` }
 
 type handlerFunc func(ctx context.Context, j job.Job) (*Prepared, error)
 
-func (f handlerFunc) Prepare(ctx context.Context, j job.Job) (*Prepared, error) { return f(ctx, j) }
+func (f handlerFunc) Prepare(ctx context.Context, j job.Job, _ func(string)) (*Prepared, error) {
+	return f(ctx, j)
+}
 
 func prepared(context.Context, job.Job) (*Prepared, error) {
 	return &Prepared{Job: runner.Job{PrivateDataDir: fstest.MapFS{}}, Secrets: []string{"hunter2"}}, nil
@@ -567,5 +570,114 @@ func TestMasker(t *testing.T) {
 	if env["AWS_ACCESS_KEY_ID"] != "id" || env["AWS_SECRET_ACCESS_KEY"] != masked || env["ANSIBLE_NET_PASSWORD"] != masked ||
 		env["MY_API"] != "" || env["ANSIBLE_FORCE_COLOR"] != "1" {
 		t.Errorf("env = %v", env)
+	}
+}
+
+// logHandler 在 Prepare 中寫入輸出。
+type logHandler func(ctx context.Context, log func(string)) (*Prepared, error)
+
+func (f logHandler) Prepare(ctx context.Context, _ job.Job, log func(string)) (*Prepared, error) {
+	return f(ctx, log)
+}
+
+func (e *env) stdout(j job.Job) string {
+	e.t.Helper()
+	var out strings.Builder
+	must(e.t, job.ReadStdout(e.t.Context(), e.pool, j, func(s string) error { out.WriteString(s); return nil }))
+	return out.String()
+}
+
+// save 把描述改成 text，代表工作的成果。
+func save(id *int64, text string) func(context.Context, pgx.Tx) error {
+	return func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "UPDATE unified_jobs SET description = $2 WHERE id = $1", *id, text)
+		return err
+	}
+}
+
+// 不需要送出的工作直接結束，輸出與成果都要寫入。
+func TestLocalJob(t *testing.T) {
+	var id int64
+	var closed atomic.Bool
+	assigned := make(chan struct{})
+	e := startSession(t, newFake(), logHandler(func(_ context.Context, log func(string)) (*Prepared, error) {
+		<-assigned
+		log("first\nsecond")
+		log("third")
+		return &Prepared{Local: true, Save: save(&id, "saved"), Close: func() error { closed.Store(true); return nil }}, nil
+	}))
+	id = e.assign(job.TypeJob)
+	close(assigned)
+	j := e.wait(id, done)
+	if j.Status != job.Successful || j.Description != "saved" || !closed.Load() {
+		t.Errorf("job = %s %q, description %q, closed %v", j.Status, j.Explanation, j.Description, closed.Load())
+	}
+	if out := e.stdout(j); !strings.Contains(out, "first") || !strings.Contains(out, "second") || !strings.Contains(out, "third") {
+		t.Errorf("output = %q", out)
+	}
+	events := e.events(id)
+	for i := 1; i < len(events); i++ {
+		if events[i].Counter <= events[i-1].Counter || events[i].StartLine != events[i-1].EndLine {
+			t.Errorf("events are not continuous: %+v", events)
+		}
+	}
+	e.waitUnits(0, 0)
+}
+
+func TestArtifacts(t *testing.T) {
+	const zipfile = `{"zipfile": 22}` + "\nUEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==" // 空的 zip
+	for name, c := range map[string]struct {
+		lines  []string
+		err    error
+		status job.Status
+		saved  bool
+		text   string
+	}{
+		"success":      {[]string{status("successful"), zipfile, eof}, nil, job.Successful, true, ""},
+		"failed run":   {[]string{status("failed"), zipfile, eof}, errors.New("must not be called"), job.Failed, false, ""},
+		"not returned": {[]string{status("successful"), eof}, nil, job.Error, false, explainNoResult},
+		"rejected":     {[]string{status("successful"), zipfile, eof}, &Failure{Explanation: "bad hunter2", Failed: true}, job.Failed, false, "bad " + masked},
+		"internal":     {[]string{status("successful"), zipfile, eof}, errors.New("disk"), job.Error, false, explainInternal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ex := newFake()
+			var id int64
+			var closed atomic.Bool
+			assigned := make(chan struct{})
+			e := startSession(t, ex, logHandler(func(context.Context, func(string)) (*Prepared, error) {
+				<-assigned
+				return &Prepared{
+					Job: runner.Job{PrivateDataDir: fstest.MapFS{}}, Secrets: []string{"hunter2"}, Save: save(&id, "saved"),
+					Artifacts: func(context.Context, *zip.Reader) error {
+						if closed.Load() {
+							t.Error("the content was closed before the artifacts arrived")
+						}
+						return c.err
+					},
+					Close: func() error { closed.Store(true); return nil },
+				}, nil
+			}))
+			id = e.assign(job.TypeJob)
+			close(assigned)
+			(<-ex.works).send(c.lines...)
+			j := e.wait(id, done)
+			if j.Status != c.status || (j.Description == "saved") != c.saved || !strings.HasPrefix(j.Explanation, c.text) || !closed.Load() {
+				t.Errorf("job = %s %q, description %q, closed %v", j.Status, j.Explanation, j.Description, closed.Load())
+			}
+		})
+	}
+}
+
+// 資料庫不接受成果時工作以 error 結束，不會一直重試。
+func TestSaveRejected(t *testing.T) {
+	e := startSession(t, newFake(), logHandler(func(context.Context, func(string)) (*Prepared, error) {
+		return &Prepared{Local: true, Save: func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, "INSERT INTO projects (name, organization_id, scm_url) VALUES ('p', 0, 'u')")
+			return err
+		}}, nil
+	}))
+	if j := e.wait(e.assign(job.TypeJob), done); j.Status != job.Error || j.Explanation != explainInternal {
+		t.Errorf("job = %s %q", j.Status, j.Explanation)
 	}
 }

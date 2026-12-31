@@ -14,6 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elleryq/playcue/internal/core"
@@ -42,6 +43,17 @@ func count(t *testing.T, pool *pgxpool.Pool, sql string) (n int64) {
 	return n
 }
 
+// newPool 建立有兩個 project（id 為 1 與 2）的資料庫。
+func newPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := migrated.NewPool(t)
+	if _, err := pool.Exec(t.Context(), `WITH o AS (INSERT INTO organizations (name) VALUES ('snapshots') RETURNING id)
+		INSERT INTO projects (id, name, organization_id, scm_url) SELECT g, g::text, o.id, 'https://example.com/r.git' FROM o, generate_series(1, 2) g`); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
 const largeObjects = "SELECT count(*) FROM pg_largeobject_metadata"
 
 func newCache(t *testing.T, s Store, size int64) *Cache {
@@ -55,7 +67,7 @@ func newCache(t *testing.T, s Store, size int64) *Cache {
 }
 
 func TestRoundTrip(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	k := Key{ProjectID: 1, Revision: "r1"}
 	c := newCache(t, s, 0)
@@ -98,7 +110,7 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestConcurrentPut(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	var wg sync.WaitGroup
 	for range 4 {
@@ -115,7 +127,7 @@ func TestConcurrentPut(t *testing.T) {
 }
 
 func TestCorrupted(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	k := Key{ProjectID: 1, Revision: "r"}
 	if err := s.Put(t.Context(), k, content("")); err != nil {
@@ -139,7 +151,7 @@ func TestCorrupted(t *testing.T) {
 }
 
 func TestPrune(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	small := fstest.MapFS{"a": {Data: []byte("a")}}
 	for _, k := range []Key{{1, "a", ""}, {1, "b", ""}, {1, "c", ""}, {1, "c", "req"}, {2, "a", ""}} {
@@ -179,6 +191,13 @@ type memory struct {
 
 func (*memory) Use(_ context.Context, k Key) (int64, error) { return int64(k.Revision[0]), nil }
 func (*memory) Put(context.Context, Key, fs.FS) error       { return nil }
+func (*memory) Stage(context.Context, Key, fs.FS) (int64, error) {
+	return 0, errors.ErrUnsupported
+}
+func (*memory) Activate(context.Context, pgx.Tx, int64) error { return errors.ErrUnsupported }
+func (*memory) Find(context.Context, int64, string) (Key, error) {
+	return Key{}, core.ErrNotFound
+}
 func (*memory) Prune(context.Context, int64) (int64, error) { return 0, nil }
 func (m *memory) Get(ctx context.Context, id int64, read func(io.Reader) error) error {
 	m.gets.Add(1)
@@ -270,7 +289,7 @@ func TestCacheConcurrentOpen(t *testing.T) {
 
 // 等待刪除結束，不回傳已經刪除的快照；重新產生的快照不使用舊的快取。
 func TestReplaced(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	s := NewPostgres(pool)
 	k := Key{ProjectID: 1, Revision: "r"}
 	put := func(text string) {
@@ -320,8 +339,65 @@ func TestReplaced(t *testing.T) {
 	}
 }
 
+// 還沒啟用的快照不會被使用，啟用時取代原本的；沒有啟用的在一天之後刪除。
+func TestStage(t *testing.T) {
+	pool := newPool(t)
+	s := NewPostgres(pool)
+	k := Key{ProjectID: 1, Revision: "r", Requirements: "q"}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage := func(k Key) int64 {
+		t.Helper()
+		id, err := s.Stage(t.Context(), k, fstest.MapFS{"f": {Data: []byte("x")}})
+		must(err)
+		return id
+	}
+	activate := func(id int64) error {
+		return pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error { return s.Activate(t.Context(), tx, id) })
+	}
+	first := stage(k)
+	if _, err := s.Use(t.Context(), k); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("use before activation: %v", err)
+	}
+	if _, err := s.Find(t.Context(), 1, "r"); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("find before activation: %v", err)
+	}
+	must(activate(first))
+	second, left := stage(k), stage(k)
+	other := stage(Key{ProjectID: 1, Revision: "other"})
+	must(activate(other))
+	if id, err := s.Use(t.Context(), k); err != nil || id != first {
+		t.Errorf("use = %d, %v, want %d", id, err, first)
+	}
+	must(activate(second))
+	must(activate(second)) // 重試
+	if id, err := s.Use(t.Context(), k); err != nil || id != second {
+		t.Errorf("use = %d, %v, want %d", id, err, second)
+	}
+	if err := activate(first); !errors.Is(err, core.ErrNotFound) {
+		t.Errorf("activate a deleted snapshot: %v", err)
+	}
+	prune := func(want int64) {
+		t.Helper()
+		if n, err := s.Prune(t.Context(), 10); err != nil || n != want {
+			t.Errorf("prune = %d, %v, want %d", n, err, want)
+		}
+	}
+	prune(0)
+	_, err := pool.Exec(t.Context(), "UPDATE project_snapshots SET last_used = now() - interval '2 days' WHERE id = $1", left)
+	must(err)
+	prune(1)
+	if n := count(t, pool, largeObjects); n != 2 {
+		t.Errorf("%d large objects are left, want 2", n)
+	}
+}
+
 func TestPruneBatches(t *testing.T) {
-	pool := migrated.NewPool(t)
+	pool := newPool(t)
 	const n = 2*pruneBatch + 5
 	if _, err := pool.Exec(t.Context(), `INSERT INTO project_snapshots (project_id, revision, requirements, data, size, digest, last_used)
 		SELECT 1, g::text, '', lo_from_bytea(0, 'x'), 1, 'x', now() - interval '2 days' FROM generate_series(1, $1::int) g`, n); err != nil {

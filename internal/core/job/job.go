@@ -89,6 +89,8 @@ type Job struct {
 	ResultTraceback string
 	// HostStatusCounts 是各種結果的 host 數量（JSON 物件），playbook 執行到最後才有。
 	HostStatusCounts json.RawMessage
+	// ExecutionEnvironmentID 是實際使用的 execution environment，還沒決定或沒有使用時是 nil。
+	ExecutionEnvironmentID *int64
 }
 
 // EventsSaved 回報事件與輸出是否都已經寫入（AWX 的 event_processing_finished）：worker 寫完事件才結束工作，結束之後
@@ -249,8 +251,9 @@ type Outcome struct {
 	Traceback   string
 }
 
-// Finish 結束 worker 控制中的工作。不再由它控制時（已被判定失聯）回傳 ErrState。
-func Finish(ctx context.Context, conn store.Conn, id, workerID int64, o Outcome) error {
+// Finish 結束 worker 控制中的工作。不再由它控制時（已被判定失聯）回傳 ErrState。save 不是 nil 時在同一個交易中執行，
+// 寫入工作的成果；它失敗時工作的狀態也不改變。
+func Finish(ctx context.Context, conn store.Conn, id, workerID int64, o Outcome, save func(context.Context, pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		err := affected(db.New(tx).FinishJob(ctx, db.FinishJobParams{
 			ID: id, WorkerID: workerID, Status: string(o.Status),
@@ -259,8 +262,55 @@ func Finish(ctx context.Context, conn store.Conn, id, workerID int64, o Outcome)
 		if err != nil {
 			return err
 		}
+		if save != nil {
+			if err := save(ctx, tx); err != nil {
+				return fmt.Errorf("save the result of job %d: %w", id, err)
+			}
+		}
 		return bus.Publish(ctx, tx, ChannelSchedule, "")
 	})
+}
+
+// SetExecutionEnvironment 記下 worker 控制中的工作使用的 execution environment。
+func SetExecutionEnvironment(ctx context.Context, conn store.Conn, id, workerID, environmentID int64) error {
+	return affected(db.New(conn).SetJobExecutionEnvironment(ctx, db.SetJobExecutionEnvironmentParams{
+		ID: id, WorkerID: workerID, ExecutionEnvironmentID: environmentID,
+	}))
+}
+
+// DependOn 讓工作 id 等 dependsOn 結束才開始，它沒有成功時 id 也會失敗。在 Start 之前、同一個交易中呼叫。
+func DependOn(ctx context.Context, tx pgx.Tx, id, dependsOn int64) error {
+	return db.New(tx).AddJobDependency(ctx, db.AddJobDependencyParams{JobID: id, DependsOnID: dependsOn})
+}
+
+// FailDependents 把相依的工作沒有成功的 pending 工作標為失敗，回傳它們的 id。
+func FailDependents(ctx context.Context, tx pgx.Tx) ([]int64, error) {
+	var all []int64
+	for { // 失敗的工作可能又有其他工作等待它
+		ids, err := db.New(tx).FailDependentJobs(ctx)
+		all = append(all, ids...)
+		if err != nil || len(ids) == 0 {
+			return all, err
+		}
+	}
+}
+
+// Lock 在交易 tx 中鎖住工作並回傳最新的內容，給之後的 Delete 使用。不存在時是 core.ErrNotFound。
+func Lock(ctx context.Context, tx pgx.Tx, id int64) (Job, error) {
+	row, err := db.New(tx).LockUnifiedJob(ctx, id)
+	return convert(row), notFound(err)
+}
+
+// Delete 刪除已經結束的工作 j（以 Lock 鎖住），還沒結束時回傳 *core.ActiveJobsError。事件由 Cleaner 之後清除。
+// 等待它的工作在它沒有成功時先標為失敗：相依的紀錄會一起刪除，之後排程就看不出來了。
+func Delete(ctx context.Context, tx pgx.Tx, j Job) error {
+	if !j.Status.Done() {
+		return &core.ActiveJobsError{Jobs: []core.ActiveJob{{ID: j.ID, Type: string(j.Type)}}}
+	}
+	if _, err := FailDependents(ctx, tx); err != nil {
+		return err
+	}
+	return affected(db.New(tx).DeleteUnifiedJob(ctx, j.ID))
 }
 
 // LostExplanation 是控制工作的 worker 失效時的說明。
@@ -328,6 +378,6 @@ func convert(r db.UnifiedJob) Job {
 		Started: r.Started, Finished: r.Finished, Elapsed: r.Elapsed, CancelFlag: r.CancelFlag, CanceledOn: r.CanceledOn,
 		ExecutionNode: r.ExecutionNode, ControllerNode: r.ControllerNode, WorkerID: r.WorkerID, WorkUnitID: r.WorkUnitID,
 		Args: r.JobArgs, Cwd: r.JobCwd, Env: r.JobEnv, Explanation: r.JobExplanation, ResultTraceback: r.ResultTraceback,
-		HostStatusCounts: r.HostStatusCounts,
+		HostStatusCounts: r.HostStatusCounts, ExecutionEnvironmentID: r.ExecutionEnvironmentID,
 	}
 }

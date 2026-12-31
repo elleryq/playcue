@@ -114,7 +114,7 @@ func TestLifecycle(t *testing.T) {
 	}
 	// 執行端的內容可能含有資料庫不接受的字元。
 	must(t, job.SetRuntime(ctx, pool, j.ID, w, job.Runtime{Args: []string{"a", "b\x00"}, Cwd: "/r\x00", Env: map[string]string{"A": "\xff\x00"}}))
-	must(t, job.Finish(ctx, pool, j.ID, w, job.Outcome{Status: job.Failed, Explanation: "why\x00", Traceback: "tb"}))
+	must(t, job.Finish(ctx, pool, j.ID, w, job.Outcome{Status: job.Failed, Explanation: "why\x00", Traceback: "tb"}, nil))
 	got = get(t, pool, j.ID)
 	var env map[string]string
 	must(t, json.Unmarshal(got.Env, &env))
@@ -122,7 +122,7 @@ func TestLifecycle(t *testing.T) {
 		got.ResultTraceback != "tb" || got.Cwd != "/r" || env["A"] != "\uFFFD" {
 		t.Errorf("finished job = %+v", got)
 	}
-	if err := job.Finish(ctx, pool, j.ID, w, job.Outcome{Status: job.Successful}); !errors.Is(err, job.ErrState) {
+	if err := job.Finish(ctx, pool, j.ID, w, job.Outcome{Status: job.Successful}, nil); !errors.Is(err, job.ErrState) {
 		t.Errorf("second finish = %v, want ErrState", err)
 	}
 	if _, err := job.Get(ctx, pool, j.ID+1); !errors.Is(err, core.ErrNotFound) {
@@ -192,7 +192,7 @@ func TestLost(t *testing.T) {
 	if j := get(t, pool, run1); j.Status != job.Failed || j.Explanation != job.LostExplanation {
 		t.Errorf("running job = %+v", j)
 	}
-	if err := job.Finish(t.Context(), pool, run1, w1, job.Outcome{Status: job.Successful}); !errors.Is(err, job.ErrState) {
+	if err := job.Finish(t.Context(), pool, run1, w1, job.Outcome{Status: job.Successful}, nil); !errors.Is(err, job.ErrState) {
 		t.Errorf("finish by lost worker = %v, want ErrState", err)
 	}
 	// 登記已經不在的也要處理。

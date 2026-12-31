@@ -14,11 +14,16 @@ import (
 	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/bus"
+	"github.com/elleryq/playcue/internal/core/credential"
+	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/job"
+	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/executor"
 	"github.com/elleryq/playcue/internal/executor/receptor"
 	"github.com/elleryq/playcue/internal/jobcontrol"
+	"github.com/elleryq/playcue/internal/projectupdate"
 	"github.com/elleryq/playcue/internal/scheduler"
+	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/snapshot"
 	"github.com/elleryq/playcue/internal/tempdir"
@@ -78,6 +83,7 @@ func (e *fatalError) Unwrap() error { return e.err }
 type services struct {
 	pool     *pgxpool.Pool
 	settings *settings.Store
+	keys     *secret.Keyring
 	sessions *auth.Sessions
 	tokens   *auth.Tokens
 	limiter  *auth.Limiter
@@ -107,13 +113,18 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 	if err != nil {
 		return nil, fmt.Errorf("create receptor data directory: %w", err)
 	}
+	snapshots := snapshot.NewPostgres(s.pool)
+	cache, err := snapshot.NewCache(snapshots, "", 0)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("create project snapshot cache: %w", err), dir.Close())
+	}
 	// mesh 節點要在 job 停止並釋放之後才關閉，所以不隨 ctx 結束。
 	mesh, err := receptor.Start(context.WithoutCancel(ctx), receptor.Config{
 		NodeID: s.node, Peers: c.Mesh.Peers, CACert: c.Mesh.CACert, Cert: c.Mesh.Cert, Key: c.Mesh.Key,
 		SigningKey: c.Mesh.SigningKey, DataDir: dir.Path(), Logger: s.logger,
 	})
 	if err != nil {
-		return nil, errors.Join(err, dir.Close())
+		return nil, errors.Join(err, cache.Close(), dir.Close())
 	}
 	go func() {
 		<-mesh.Done()
@@ -123,10 +134,15 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 		}
 	}()
 
+	creds := credential.New(s.pool, s.keys)
+	updates := projectupdate.New(projectupdate.Config{
+		Projects: project.New(s.pool), Credentials: creds, Environments: executionenv.New(s.pool, creds, s.settings), Settings: s.settings,
+		Snapshots: snapshots, Cache: cache, MaxGitOperations: c.MaxGitOperations,
+	})
 	b := bus.New(s.pool, s.logger)
 	jobs := &jobcontrol.Controller{
 		Conn: s.pool, Logger: s.logger, Wake: b.Subscribe(job.ChannelWorker),
-		Handlers: map[job.Type]jobcontrol.Handler{}, // 各類型在 #61、#62、#63 加入
+		Handlers: map[job.Type]jobcontrol.Handler{job.TypeProjectUpdate: updates}, // 其他類型在 #62、#63 加入
 		Executor: func(node string) (executor.Executor, error) {
 			return mesh.Executor(receptor.Target{Node: node, WorkType: c.Mesh.WorkType})
 		},
@@ -154,8 +170,8 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 		wg.Wait()
 		closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), meshCloseTimeout)
 		defer cancelClose()
-		if err := errors.Join(mesh.Close(closeCtx), dir.Close()); err != nil {
-			s.logger.WarnContext(ctx, "stop mesh node", "error", err)
+		if err := errors.Join(mesh.Close(closeCtx), cache.Close(), dir.Close()); err != nil {
+			s.logger.WarnContext(ctx, "stop mesh node and remove temporary files", "error", err)
 		}
 	}, nil
 }

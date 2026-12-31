@@ -110,6 +110,12 @@ func (s *Scheduler) schedule(ctx context.Context) error {
 				s.Logger.WarnContext(ctx, "jobs lost their worker", "returned", returned, "failed", failed)
 			})
 		}
+		if failed, err = job.FailDependents(ctx, tx); err != nil {
+			return fmt.Errorf("fail jobs whose dependencies failed: %w", err)
+		}
+		if len(failed) > 0 {
+			logs = append(logs, func() { s.Logger.InfoContext(ctx, "failed jobs whose dependencies did not succeed", "job_ids", failed) })
+		}
 		assigned, err := s.assign(ctx, tx, int(limit))
 		for _, a := range assigned {
 			logs = append(logs, func() {
@@ -156,6 +162,15 @@ func (s *Scheduler) assign(ctx context.Context, tx pgx.Tx, limit int) ([]assignm
 	var out []assignment
 	// 不是因為容量而等待的工作，依原因分組。
 	waiting := map[string][]int64{NoNode: {}, NoWorker: {}}
+	blocked, err := q.ListBlockedJobs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list blocked jobs: %w", err)
+	}
+	for _, b := range blocked {
+		// 說明同 AWX，其中的類型是 model 的名稱。
+		reason := fmt.Sprintf("waiting for %s-%d to finish", strings.ReplaceAll(b.BlockerType, "_", ""), b.BlockerID)
+		waiting[reason] = append(waiting[reason], b.ID)
+	}
 	for _, j := range pending {
 		if free <= 0 {
 			break
