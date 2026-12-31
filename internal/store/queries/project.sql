@@ -32,8 +32,10 @@ DELETE FROM projects WHERE id = @id;
 SELECT * FROM projects WHERE organization_id = @organization_id ORDER BY id FOR UPDATE;
 
 -- name: CreateProjectUpdate :exec
-INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id, timeout)
-SELECT @id, p.id, p.scm_type, p.scm_url, p.scm_branch, p.scm_refspec, p.scm_clean, p.scm_delete_on_update, p.credential_id, p.timeout
+INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id,
+    default_environment_id, timeout)
+SELECT @id, p.id, p.scm_type, p.scm_url, p.scm_branch, p.scm_refspec, p.scm_clean, p.scm_delete_on_update, p.credential_id,
+    p.default_environment_id, p.timeout
 FROM projects p WHERE p.id = @project_id;
 
 -- name: GetProjectUpdate :one

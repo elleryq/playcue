@@ -426,6 +426,33 @@ func TestSnapshotDeleted(t *testing.T) {
 }
 
 // 以實際的 ansible-runner worker 安裝 role 與 collection，指令由 PLAYCUE_TEST_RUNNER_WORKER 指定，未設定時略過。
+// 啟動之後才修改的 execution environment 不會收到 update 的 credential。
+func TestInstallEnvironment(t *testing.T) {
+	e := newEnv(t)
+	e.commit(map[string]string{"requirements.yml": "collections: []\n"})
+	var before, after int64
+	for name, id := range map[string]*int64{"before": &before, "after": &after} {
+		must(t, e.pool.QueryRow(t.Context(), "INSERT INTO execution_environments (name, image) VALUES ($1, 'example.com/ee') RETURNING id", name).Scan(id))
+	}
+	e.exec("UPDATE projects SET default_environment_id = $1", before)
+	var u project.Update
+	e.tx(func(ctx context.Context, tx pgx.Tx) error {
+		p, err := e.h.Projects.Lock(ctx, tx, e.project.ID, project.Changes{})
+		if err != nil {
+			return err
+		}
+		u, err = e.h.Projects.Launch(ctx, tx, nil, p)
+		return err
+	})
+	e.exec("UPDATE projects SET default_environment_id = $1, credential_id = NULL", after)
+	p, err := e.h.Prepare(t.Context(), u.Job, func(string) {})
+	must(t, err)
+	defer func() { _ = p.Close() }()
+	if p.ExecutionEnvironmentID == nil || *p.ExecutionEnvironmentID != before {
+		t.Errorf("execution environment = %v, want %d", p.ExecutionEnvironmentID, before)
+	}
+}
+
 // 伺服器不回應時，安裝在 update 的期限結束。
 func TestCompatInstallTimeout(t *testing.T) {
 	argv := strings.Fields(os.Getenv("PLAYCUE_TEST_RUNNER_WORKER"))

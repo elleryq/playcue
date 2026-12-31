@@ -38,16 +38,9 @@ var installPlaybook []byte
 
 // install 準備在 execution environment 中安裝 requirements.yml 的工作。
 func (u *update) install(ctx context.Context) (*jobcontrol.Prepared, error) {
-	projects, err := u.Projects.ByID(ctx, []int64{u.ProjectID})
-	if err != nil {
-		return nil, err
-	}
-	p, ok := projects[u.ProjectID]
-	if !ok {
-		return nil, fmt.Errorf("project %d does not exist", u.ProjectID)
-	}
+	// 使用啟動當時的值：之後修改 project 的人不一定能使用這個 update 的 credential。
 	env, err := u.Environments.Resolve(ctx, executionenv.Sources{
-		Environments: []*int64{p.DefaultEnvironmentID}, Organizations: []*int64{&p.OrganizationID},
+		Environments: []*int64{u.DefaultEnvironmentID}, Organizations: []*int64{u.OrganizationID},
 	})
 	if err != nil {
 		return nil, unavailable(err)

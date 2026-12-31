@@ -252,17 +252,18 @@ type ProjectSnapshot struct {
 }
 
 type ProjectUpdate struct {
-	ID                int64
-	ProjectID         int64
-	ScmType           string
-	ScmUrl            string
-	ScmBranch         string
-	ScmRefspec        string
-	ScmClean          bool
-	ScmDeleteOnUpdate bool
-	CredentialID      *int64
-	Timeout           int32
-	ScmRevision       string
+	ID                   int64
+	ProjectID            int64
+	ScmType              string
+	ScmUrl               string
+	ScmBranch            string
+	ScmRefspec           string
+	ScmClean             bool
+	ScmDeleteOnUpdate    bool
+	CredentialID         *int64
+	DefaultEnvironmentID *int64
+	Timeout              int32
+	ScmRevision          string
 }
 
 type ProjectUpdateEvent struct {

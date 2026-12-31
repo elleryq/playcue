@@ -24,6 +24,8 @@ type Update struct {
 	job.Job
 	ProjectID int64
 	Settings  // 啟動當時的設定
+	// DefaultEnvironmentID 是啟動當時 project 的 execution environment。
+	DefaultEnvironmentID *int64
 	// SCMRevision 是取得的 commit，成功之後才有。
 	SCMRevision string
 }
@@ -34,10 +36,11 @@ func (s *Service) ListUpdates(ctx context.Context, q *query.Query, limit, offset
 		ID        int64 `db:"id"`
 		ProjectID int64 `db:"project_id"`
 		Settings
-		SCMRevision string `db:"scm_revision"`
+		DefaultEnvironmentID *int64 `db:"default_environment_id"`
+		SCMRevision          string `db:"scm_revision"`
 	}
 	rows, err := store.List[row](ctx, s.conn, q, "{t}.id, {t}.project_id, {t}.scm_type, {t}.scm_url, {t}.scm_branch, {t}.scm_refspec, "+
-		"{t}.scm_clean, {t}.scm_delete_on_update, {t}.credential_id, {t}.timeout, {t}.scm_revision", limit, offset)
+		"{t}.scm_clean, {t}.scm_delete_on_update, {t}.credential_id, {t}.default_environment_id, {t}.timeout, {t}.scm_revision", limit, offset)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -52,7 +55,7 @@ func (s *Service) ListUpdates(ctx context.Context, q *query.Query, limit, offset
 	out := make([]Update, 0, len(rows))
 	for _, r := range rows {
 		if j, ok := jobs[r.ID]; ok { // 查詢期間可能被刪除
-			out = append(out, Update{Job: j, ProjectID: r.ProjectID, Settings: r.Settings, SCMRevision: r.SCMRevision})
+			out = append(out, Update{Job: j, ProjectID: r.ProjectID, Settings: r.Settings, DefaultEnvironmentID: r.DefaultEnvironmentID, SCMRevision: r.SCMRevision})
 		}
 	}
 	return out, nil
@@ -61,7 +64,7 @@ func (s *Service) ListUpdates(ctx context.Context, q *query.Query, limit, offset
 // updateOf 回傳工作 j 的 update。
 func updateOf(ctx context.Context, conn store.Conn, j job.Job) (Update, error) {
 	r, err := db.New(conn).GetProjectUpdate(ctx, j.ID)
-	return Update{Job: j, ProjectID: r.ProjectID, SCMRevision: r.ScmRevision, Settings: Settings{
+	return Update{Job: j, ProjectID: r.ProjectID, SCMRevision: r.ScmRevision, DefaultEnvironmentID: r.DefaultEnvironmentID, Settings: Settings{
 		SCMType: r.ScmType, SCMURL: r.ScmUrl, SCMBranch: r.ScmBranch, SCMRefspec: r.ScmRefspec, SCMClean: r.ScmClean,
 		SCMDeleteOnUpdate: r.ScmDeleteOnUpdate, CredentialID: r.CredentialID, Timeout: r.Timeout,
 	}}, notFound(err)
@@ -108,7 +111,7 @@ func launch(ctx context.Context, tx pgx.Tx, actor *int64, p Project, launchType 
 		return Update{}, err
 	}
 	j.Status = job.Pending
-	return Update{Job: j, ProjectID: p.ID, Settings: p.Settings}, nil
+	return Update{Job: j, ProjectID: p.ID, Settings: p.Settings, DefaultEnvironmentID: p.DefaultEnvironmentID}, nil
 }
 
 // DependOnUpdate 讓還沒啟動的工作 jobID 等待 project 的 update，在啟動工作的交易中呼叫。scm_update_on_launch 沒有設定，或

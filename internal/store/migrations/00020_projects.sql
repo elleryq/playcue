@@ -48,11 +48,14 @@ CREATE TABLE project_updates (
     scm_clean            boolean NOT NULL,
     scm_delete_on_update boolean NOT NULL,
     credential_id        bigint REFERENCES credentials ON DELETE SET NULL,
+    -- credential 會送到這裡，所以不使用 project 之後的值。
+    default_environment_id bigint REFERENCES execution_environments ON DELETE SET NULL,
     timeout              integer NOT NULL,
     scm_revision         text NOT NULL DEFAULT ''
 );
 CREATE INDEX project_updates_project_id_idx ON project_updates (project_id, id);
 CREATE INDEX project_updates_credential_id_idx ON project_updates (credential_id);
+CREATE INDEX project_updates_default_environment_id_idx ON project_updates (default_environment_id);
 
 -- 實際使用的 execution environment，沒有使用時是 NULL。
 ALTER TABLE unified_jobs ADD COLUMN execution_environment_id bigint REFERENCES execution_environments ON DELETE SET NULL;

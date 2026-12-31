@@ -89,8 +89,10 @@ func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (P
 }
 
 const createProjectUpdate = `-- name: CreateProjectUpdate :exec
-INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id, timeout)
-SELECT $1, p.id, p.scm_type, p.scm_url, p.scm_branch, p.scm_refspec, p.scm_clean, p.scm_delete_on_update, p.credential_id, p.timeout
+INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id,
+    default_environment_id, timeout)
+SELECT $1, p.id, p.scm_type, p.scm_url, p.scm_branch, p.scm_refspec, p.scm_clean, p.scm_delete_on_update, p.credential_id,
+    p.default_environment_id, p.timeout
 FROM projects p WHERE p.id = $2
 `
 
@@ -143,7 +145,7 @@ func (q *Queries) GetProjectName(ctx context.Context, id int64) (GetProjectNameR
 }
 
 const getProjectUpdate = `-- name: GetProjectUpdate :one
-SELECT id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id, timeout, scm_revision FROM project_updates WHERE id = $1
+SELECT id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id, default_environment_id, timeout, scm_revision FROM project_updates WHERE id = $1
 `
 
 func (q *Queries) GetProjectUpdate(ctx context.Context, id int64) (ProjectUpdate, error) {
@@ -159,6 +161,7 @@ func (q *Queries) GetProjectUpdate(ctx context.Context, id int64) (ProjectUpdate
 		&i.ScmClean,
 		&i.ScmDeleteOnUpdate,
 		&i.CredentialID,
+		&i.DefaultEnvironmentID,
 		&i.Timeout,
 		&i.ScmRevision,
 	)
