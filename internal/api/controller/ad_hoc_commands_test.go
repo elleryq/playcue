@@ -1,6 +1,7 @@
 package controller_test
 
 import (
+	"context"
 	"maps"
 	"net/http"
 	"reflect"
@@ -234,5 +235,43 @@ func TestAdHocPasswordsAndRelaunch(t *testing.T) {
 	m = want(t, e.Do(&e.AdminA, http.MethodPost, commandsURL+old+"/relaunch/", obj{"ssh_password": "x", "become_password": "y"}), http.StatusBadRequest)
 	if m["module_name"] == nil {
 		t.Errorf("relaunch with a module that is no longer allowed = %v", m)
+	}
+}
+
+// 刪除組織時先鎖住組織，再鎖住它的 credential；同時啟動 ad hoc command 或 job 時不可以 deadlock。
+func TestLaunchWhileDeletingOrganization(t *testing.T) {
+	e := newJobEnv(t)
+	c := e.machine("m", obj{"username": "u"})
+	tpl := e.template(nil)
+	want(t, e.Do(&e.AdminA, http.MethodPost, templates+tpl+"/credentials/", obj{"id": c}), http.StatusNoContent)
+	orphan := jobID(e.launch(e.AdminA, tpl, nil))
+	e.exec("UPDATE jobs SET job_template_id = NULL")
+	for _, r := range []struct {
+		path string
+		body obj
+	}{
+		{commandsURL, obj{"inventory": num(e.inventory), "module_name": "ping", "credential": c}},
+		{templates + tpl + "/launch/", obj{}},
+		{jobsURL + orphan + "/relaunch/", obj{}},
+	} {
+		ctx := t.Context()
+		tx, err := e.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, "SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE", e.OrgA.ID); err != nil {
+			t.Fatal(err)
+		}
+		done := e.Async(&e.AdminA, http.MethodPost, r.path, r.body)
+		e.WaitForLockWaiters(1)
+		if _, err := tx.Exec(ctx, "SELECT 1 FROM credentials WHERE id = $1 FOR UPDATE", c); err != nil {
+			t.Errorf("%s: lock the credential: %v", r.path, err)
+		}
+		if err := tx.Rollback(context.WithoutCancel(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		if rec := e.Await(done); rec.Code != http.StatusCreated {
+			t.Errorf("%s = %d %s", r.path, rec.Code, rec.Body)
+		}
 	}
 }

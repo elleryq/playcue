@@ -263,6 +263,15 @@ func (s *Service) Hold(ctx context.Context, tx pgx.Tx, o Options) error {
 		return err
 	}
 	q := db.New(tx)
+	if o.InventoryID != nil { // 建立工作時的外鍵也會鎖住組織，與刪除組織的順序相反會 deadlock，所以先鎖
+		org, err := q.GetInventoryOrganization(ctx, *o.InventoryID)
+		if err == nil {
+			_, err = q.KeyShareOrganization(ctx, org)
+		}
+		if err != nil {
+			return missing(err, "inventory", *o.InventoryID) // 組織剛被刪除時，inventory 也不存在
+		}
+	}
 	if o.CredentialID != nil {
 		found, err := q.KeyShareCredentials(ctx, []int64{*o.CredentialID})
 		if err == nil && len(found) == 0 {

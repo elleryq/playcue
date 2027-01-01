@@ -54,8 +54,14 @@ type Launch struct {
 	project           *project.Project
 }
 
-// holdForLaunch 依序鎖住 job 使用的物件。project 使用 FOR UPDATE：可能要啟動它的 update。
-func (s *Service) holdForLaunch(ctx context.Context, tx pgx.Tx, o Options, creds []int64) (*project.Project, error) {
+// holdForLaunch 依序鎖住 job 的組織 orgID 與使用的物件。組織要先鎖：建立 job 時的外鍵也會鎖住它，與刪除組織的順序相反會
+// deadlock。project 使用 FOR UPDATE：可能要啟動它的 update。
+func (s *Service) holdForLaunch(ctx context.Context, tx pgx.Tx, orgID *int64, o Options, creds []int64) (*project.Project, error) {
+	if orgID != nil { // 剛被刪除時，由之後鎖住的物件回報
+		if _, err := db.New(tx).KeyShareOrganization(ctx, *orgID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+	}
 	if err := s.HoldCredentials(ctx, tx, "credentials", creds...); err != nil {
 		return nil, err
 	}
@@ -102,7 +108,7 @@ func (s *Service) prepare(ctx context.Context, tx pgx.Tx, id int64, p Prompts, r
 	if err != nil {
 		return nil, err
 	}
-	if l.project, err = s.holdForLaunch(ctx, tx, l.Options, l.Credentials); err != nil {
+	if l.project, err = s.holdForLaunch(ctx, tx, l.organizationID, l.Options, l.Credentials); err != nil {
 		return nil, err
 	}
 	if row, err = q.ShareJobTemplate(ctx, id); err != nil {
@@ -114,7 +120,7 @@ func (s *Service) prepare(ctx context.Context, tx pgx.Tx, id int64, p Prompts, r
 	}
 	locked.project = l.project
 	if !reflect.DeepEqual(l.Options, locked.Options) || !slices.Equal(l.Credentials, locked.Credentials) {
-		if locked.project, err = s.holdForLaunch(ctx, tx, locked.Options, locked.Credentials); err != nil {
+		if locked.project, err = s.holdForLaunch(ctx, tx, locked.organizationID, locked.Options, locked.Credentials); err != nil {
 			return nil, err
 		}
 	}
@@ -300,7 +306,7 @@ func (s *Service) copyJob(ctx context.Context, tx pgx.Tx, j Job) (*Launch, error
 		return nil, core.FieldError("credentials", "A credential used by this job has been deleted.")
 	}
 	var err error
-	if l.project, err = s.holdForLaunch(ctx, tx, l.Options, l.Credentials); err != nil {
+	if l.project, err = s.holdForLaunch(ctx, tx, l.organizationID, l.Options, l.Credentials); err != nil {
 		return nil, err
 	}
 	l.creds, err = loadCredentials(ctx, s.creds.WithTx(tx), l.Credentials)
