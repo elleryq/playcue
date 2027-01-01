@@ -54,6 +54,7 @@ type activityRelated struct {
 	ProjectUpdate        []string `json:"project_update,omitempty"`
 	JobTemplate          []string `json:"job_template,omitempty"`
 	Job                  []string `json:"job,omitempty"`
+	AdHocCommand         []string `json:"ad_hoc_command,omitempty"`
 
 	// Setting 是設定所屬的分類的網址，同 AWX 不是陣列。
 	Setting string `json:"setting,omitempty"`
@@ -76,6 +77,7 @@ type activitySummary struct {
 	ProjectUpdate        []activityObject  `json:"project_update,omitempty"`
 	JobTemplate          []activityObject  `json:"job_template,omitempty"`
 	Job                  []activityObject  `json:"job,omitempty"`
+	AdHocCommand         []activityObject  `json:"ad_hoc_command,omitempty"`
 	Setting              []activitySetting `json:"setting,omitempty"`
 
 	Actor *activityapi.Actor `json:"actor,omitempty"`
@@ -172,6 +174,7 @@ var activitySchema = &query.Schema{
 		activityObjectField("project_update", audit.TypeProjectUpdate, "name"),
 		activityObjectField("job_template", audit.TypeJobTemplate, "name"),
 		activityObjectField("job", audit.TypeJob, "name"),
+		activityObjectField("ad_hoc_command", audit.TypeAdHocCommand, "name"),
 		activityObjectField(typeToken, audit.TypeToken, "description"),
 		{Name: "role", Column: "{t}.role_id", Type: query.Ref},
 		{Name: "setting", Column: "(CASE WHEN {t}.object_type = '" + audit.TypeSetting + "' THEN {t}.object_name ELSE '' END)", Type: query.String},
@@ -333,6 +336,9 @@ func (a *activityJSON) add(typ string, id *int64, name, url string) {
 	case audit.TypeJob:
 		sum.Job = append(sum.Job, object)
 		appendURL(&rel.Job, url)
+	case audit.TypeAdHocCommand:
+		sum.AdHocCommand = append(sum.AdHocCommand, object)
+		appendURL(&rel.AdHocCommand, url)
 	case audit.TypeToken:
 		sum.Token = append(sum.Token, activityToken{*id, name})
 		appendURL(&rel.Token, url)

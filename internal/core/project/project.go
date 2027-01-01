@@ -389,11 +389,7 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, projects ...Project) e
 		return err
 	}
 	if len(active) > 0 {
-		e := &core.ActiveJobsError{}
-		for _, j := range active {
-			e.Jobs = append(e.Jobs, core.ActiveJob{ID: j.ID, Type: j.Type})
-		}
-		return e
+		return core.JobsActive(active)
 	}
 	if _, err := job.FailDependents(ctx, tx); err != nil { // 原因見 job.Delete
 		return err

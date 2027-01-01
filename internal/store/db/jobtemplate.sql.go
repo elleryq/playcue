@@ -429,25 +429,33 @@ func (q *Queries) KeyShareInventory(ctx context.Context, id int64) (int64, error
 
 const listActiveCredentialJobs = `-- name: ListActiveCredentialJobs :many
 
-SELECT j.id FROM unified_jobs j JOIN job_credentials c ON c.job_id = j.id
-WHERE c.credential_id = $1 AND j.status IN ('new', 'pending', 'waiting', 'running') ORDER BY j.id
+SELECT j.id, j.type FROM unified_jobs j
+WHERE j.status IN ('new', 'pending', 'waiting', 'running') AND (
+    j.id IN (SELECT c.job_id FROM job_credentials c WHERE c.credential_id = $1::bigint)
+    OR j.id IN (SELECT a.id FROM ad_hoc_commands a WHERE a.credential_id = $1::bigint))
+ORDER BY j.id
 `
 
+type ListActiveCredentialJobsRow struct {
+	ID   int64
+	Type string
+}
+
 // job template 與 job（internal/core/jobtemplate、ADR 0053）。列表查詢以 internal/query 組成，不在這裡。
-// 還沒結束、使用這個 credential 的 job；要先鎖住 credential。
-func (q *Queries) ListActiveCredentialJobs(ctx context.Context, credentialID int64) ([]int64, error) {
+// 還沒結束、使用這個 credential 的 job 與 ad hoc command；要先鎖住 credential。
+func (q *Queries) ListActiveCredentialJobs(ctx context.Context, credentialID int64) ([]ListActiveCredentialJobsRow, error) {
 	rows, err := q.db.Query(ctx, listActiveCredentialJobs, credentialID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	var items []ListActiveCredentialJobsRow
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var i ListActiveCredentialJobsRow
+		if err := rows.Scan(&i.ID, &i.Type); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -456,24 +464,32 @@ func (q *Queries) ListActiveCredentialJobs(ctx context.Context, credentialID int
 }
 
 const listActiveInventoryJobs = `-- name: ListActiveInventoryJobs :many
-SELECT j.id FROM unified_jobs j JOIN jobs r ON r.id = j.id
-WHERE r.inventory_id = $1::bigint AND j.status IN ('new', 'pending', 'waiting', 'running') ORDER BY j.id
+SELECT j.id, j.type FROM unified_jobs j
+WHERE j.status IN ('new', 'pending', 'waiting', 'running') AND (
+    j.id IN (SELECT r.id FROM jobs r WHERE r.inventory_id = $1::bigint)
+    OR j.id IN (SELECT a.id FROM ad_hoc_commands a WHERE a.inventory_id = $1::bigint))
+ORDER BY j.id
 `
 
-// 還沒結束、使用這個 inventory 的 job；要先鎖住 inventory。
-func (q *Queries) ListActiveInventoryJobs(ctx context.Context, inventoryID int64) ([]int64, error) {
+type ListActiveInventoryJobsRow struct {
+	ID   int64
+	Type string
+}
+
+// 還沒結束、使用這個 inventory 的 job 與 ad hoc command；要先鎖住 inventory。
+func (q *Queries) ListActiveInventoryJobs(ctx context.Context, inventoryID int64) ([]ListActiveInventoryJobsRow, error) {
 	rows, err := q.db.Query(ctx, listActiveInventoryJobs, inventoryID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	var items []ListActiveInventoryJobsRow
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var i ListActiveInventoryJobsRow
+		if err := rows.Scan(&i.ID, &i.Type); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -482,23 +498,29 @@ func (q *Queries) ListActiveInventoryJobs(ctx context.Context, inventoryID int64
 }
 
 const listActiveOrganizationJobs = `-- name: ListActiveOrganizationJobs :many
-SELECT id FROM unified_jobs
-WHERE organization_id = $1::bigint AND type = 'job' AND status IN ('new', 'pending', 'waiting', 'running') ORDER BY id
+SELECT id, type FROM unified_jobs
+WHERE organization_id = $1::bigint AND type IN ('job', 'ad_hoc_command') AND status IN ('new', 'pending', 'waiting', 'running') ORDER BY id
 `
 
-func (q *Queries) ListActiveOrganizationJobs(ctx context.Context, organizationID int64) ([]int64, error) {
+type ListActiveOrganizationJobsRow struct {
+	ID   int64
+	Type string
+}
+
+// 包含 ad hoc command：inventory 移到其他組織之後，它仍然屬於原本的組織。
+func (q *Queries) ListActiveOrganizationJobs(ctx context.Context, organizationID int64) ([]ListActiveOrganizationJobsRow, error) {
 	rows, err := q.db.Query(ctx, listActiveOrganizationJobs, organizationID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	var items []ListActiveOrganizationJobsRow
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var i ListActiveOrganizationJobsRow
+		if err := rows.Scan(&i.ID, &i.Type); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -507,23 +529,28 @@ func (q *Queries) ListActiveOrganizationJobs(ctx context.Context, organizationID
 }
 
 const listActiveTemplateJobs = `-- name: ListActiveTemplateJobs :many
-SELECT j.id FROM unified_jobs j JOIN jobs r ON r.id = j.id
+SELECT j.id, j.type FROM unified_jobs j JOIN jobs r ON r.id = j.id
 WHERE r.job_template_id = $1::bigint AND j.status IN ('new', 'pending', 'waiting', 'running') ORDER BY j.id
 `
 
-func (q *Queries) ListActiveTemplateJobs(ctx context.Context, jobTemplateID int64) ([]int64, error) {
+type ListActiveTemplateJobsRow struct {
+	ID   int64
+	Type string
+}
+
+func (q *Queries) ListActiveTemplateJobs(ctx context.Context, jobTemplateID int64) ([]ListActiveTemplateJobsRow, error) {
 	rows, err := q.db.Query(ctx, listActiveTemplateJobs, jobTemplateID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	var items []ListActiveTemplateJobsRow
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var i ListActiveTemplateJobsRow
+		if err := rows.Scan(&i.ID, &i.Type); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

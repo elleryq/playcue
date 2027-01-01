@@ -82,11 +82,14 @@ func NonFieldError(msg string) *ValidationError {
 	return e
 }
 
-// JobsActive 回傳 jobType 的工作 ids 還沒結束的錯誤。
-func JobsActive(jobType string, ids []int64) *ActiveJobsError {
+// JobsActive 回傳工作 jobs（查詢 id 與 type 的結果）還沒結束的錯誤。
+func JobsActive[T ~struct {
+	ID   int64
+	Type string
+}](jobs []T) *ActiveJobsError {
 	e := &ActiveJobsError{}
-	for _, id := range ids {
-		e.Jobs = append(e.Jobs, ActiveJob{ID: id, Type: jobType})
+	for _, j := range jobs {
+		e.Jobs = append(e.Jobs, ActiveJob(j))
 	}
 	return e
 }

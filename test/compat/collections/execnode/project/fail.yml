@@ -6,4 +6,4 @@
     - name: 失敗
       ansible.builtin.fail:
         msg: expected failure
-      when: inventory_hostname is search('h2')
+      when: inventory_hostname is search('-h2$')

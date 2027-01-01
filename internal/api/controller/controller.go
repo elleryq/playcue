@@ -11,6 +11,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/api/settingsapi"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/adhoc"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -45,7 +46,9 @@ type Server struct {
 	Projects *project.Service
 	// JobTemplates 是 job template 與 job 的讀寫（ADR 0053）。
 	JobTemplates *jobtemplate.Service
-	Logger       *slog.Logger
+	// AdHocCommands 是 ad hoc command 的讀寫（ADR 0055）。
+	AdHocCommands *adhoc.Service
+	Logger        *slog.Logger
 
 	api *resource.API
 	ops *identityapi.Service
@@ -78,6 +81,7 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	s.registerEEs(mux, prefix, orgs, activity)
 	s.registerProjects(mux, prefix, orgs, activity)
 	s.registerJobTemplates(mux, prefix, jobParents{orgs, creds, invs, hosts, groups}, activity)
+	s.registerAdHocCommands(mux, prefix, invs, activity)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 	(&settingsapi.Server{API: s.api, Ops: s.ops, Settings: s.Settings, Environments: s.Environments}).Register(mux, prefix)
 

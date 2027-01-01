@@ -15,6 +15,7 @@ import (
 
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/job"
 	"github.com/elleryq/playcue/internal/core/jobtemplate"
 	"github.com/elleryq/playcue/internal/settings"
 )
@@ -98,10 +99,6 @@ func (h *Handler) extraVars(ctx context.Context, j jobtemplate.Job, inventoryNam
 		_, prompted := j.Prompts.ExtraVars[name]
 		trusted[name] = mode == settings.JinjaAlways || mode == settings.JinjaTemplate && !prompted
 	}
-	for name, v := range injected.ExtraVars { // 同名時蓋過 job 的變數，也不再當作範本
-		vars[name] = v
-		delete(trusted, name)
-	}
 
 	meta := map[string]any{
 		"job_id": j.ID, "job_launch_type": j.LaunchType, "inventory_id": *j.InventoryID, "inventory_name": inventoryName,
@@ -119,6 +116,18 @@ func (h *Handler) extraVars(ctx context.Context, j jobtemplate.Job, inventoryNam
 			meta["job_template_id"], meta["job_template_name"] = t.ID, t.Name
 		}
 	}
+	return h.finishVars(ctx, j.Job, vars, trusted, meta, injected)
+}
+
+// finishVars 把 credential 的變數、meta 與啟動 j 的使用者加入 vars，產生變數檔。加入的變數蓋過同名的，也不當作範本：
+// 它們的內容來自其他使用者可以修改的物件。
+func (h *Handler) finishVars(ctx context.Context, j job.Job, vars map[string]any, trusted map[string]bool, meta map[string]any,
+	injected *credential.Injection,
+) ([]byte, error) {
+	for name, v := range injected.ExtraVars {
+		vars[name] = v
+		delete(trusted, name)
+	}
 	u, err := h.Jobs.Starter(ctx, j)
 	if err != nil {
 		return nil, err
@@ -127,7 +136,7 @@ func (h *Handler) extraVars(ctx context.Context, j jobtemplate.Job, inventoryNam
 		meta["user_id"], meta["user_name"], meta["user_email"] = u.ID, u.Username, u.Email
 		meta["user_first_name"], meta["user_last_name"] = u.FirstName, u.LastName
 	}
-	for name, v := range meta { // 蓋過同名的變數。名稱來自其他使用者可以修改的物件，不可以當作範本
+	for name, v := range meta {
 		for _, prefix := range []string{"awx_", "tower_"} {
 			vars[prefix+name] = v
 			delete(trusted, prefix+name)

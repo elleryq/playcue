@@ -14,6 +14,7 @@ import (
 	"github.com/elleryq/playcue/internal/audit"
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/bus"
+	"github.com/elleryq/playcue/internal/core/adhoc"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/inventory"
@@ -147,10 +148,11 @@ func (c *ServeCmd) startWorker(ctx context.Context, fail context.CancelCauseFunc
 		Jobs: jobtemplate.New(s.pool, s.keys, s.settings), Projects: projects, Inventories: inventory.New(s.pool), Credentials: creds,
 		Environments: environments, Settings: s.settings, Cache: cache,
 	}
+	commands := &jobrun.AdHoc{Handler: runs, Commands: adhoc.New(s.pool, s.keys, s.settings)}
 	b := bus.New(s.pool, s.logger)
 	jobs := &jobcontrol.Controller{
 		Conn: s.pool, Logger: s.logger, Wake: b.Subscribe(job.ChannelWorker),
-		Handlers: map[job.Type]jobcontrol.Handler{job.TypeProjectUpdate: updates, job.TypeJob: runs}, // ad hoc command 在 #63 加入
+		Handlers: map[job.Type]jobcontrol.Handler{job.TypeProjectUpdate: updates, job.TypeJob: runs, job.TypeAdHocCommand: commands},
 		Executor: func(node string) (executor.Executor, error) {
 			return mesh.Executor(receptor.Target{Node: node, WorkType: c.Mesh.WorkType})
 		},

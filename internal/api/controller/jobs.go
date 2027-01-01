@@ -42,15 +42,16 @@ func envID(j jobtemplate.Job) *int64 {
 
 // jobJSON 是 AWX JobSerializer 的欄位與順序，最後三個只在詳細頁。
 type jobJSON struct {
-	ID            int64        `json:"id"`
-	Type          string       `json:"type"`
-	URL           string       `json:"url"`
-	Related       links        `json:"related"`
-	SummaryFields jobSummaries `json:"summary_fields"`
-	Created       time.Time    `json:"created"`
-	Modified      time.Time    `json:"modified"`
-	Name          string       `json:"name"`
-	Description   string       `json:"description"`
+	ID                 int64        `json:"id"`
+	Type               string       `json:"type"`
+	URL                string       `json:"url"`
+	Related            links        `json:"related"`
+	SummaryFields      jobSummaries `json:"summary_fields"`
+	Created            time.Time    `json:"created"`
+	Modified           time.Time    `json:"modified"`
+	Name               string       `json:"name"`
+	Description        string       `json:"description"`
+	UnifiedJobTemplate *int64       `json:"unified_job_template"`
 	unifiedJobJSON
 	jobOptionsJSON
 	JobTemplate            *int64   `json:"job_template"`
@@ -231,9 +232,10 @@ func newJobJSON(c *resource.Context, j jobItem, full bool) jobJSON {
 			CreatedBy: j.createdBy, Credentials: j.creds,
 		},
 		Created: j.Created, Modified: j.Modified, Name: j.Name, Description: j.Description,
-		unifiedJobJSON: newUnifiedJobJSON(c, j.Job.Job, j.createdBy, j.TemplateID, env, full),
-		jobOptionsJSON: newJobOptionsJSON(j.Options, j.OrganizationID),
-		JobTemplate:    j.TemplateID, PasswordsNeededToStart: j.passwords, AllowSimultaneous: j.AllowSimultaneous,
+		UnifiedJobTemplate: j.TemplateID,
+		unifiedJobJSON:     newUnifiedJobJSON(c, j.Job.Job, j.createdBy, env, full),
+		jobOptionsJSON:     newJobOptionsJSON(j.Options, j.OrganizationID),
+		JobTemplate:        j.TemplateID, PasswordsNeededToStart: j.passwords, AllowSimultaneous: j.AllowSimultaneous,
 		Artifacts: displayArtifacts(j.Artifacts), SCMRevision: j.SCMRevision, DiffMode: j.DiffMode, JobSliceCount: 1,
 	}
 	if j.template != nil {

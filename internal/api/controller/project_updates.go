@@ -36,9 +36,8 @@ var jobStatusChoices = [][2]any{
 	{job.Successful, "Successful"}, {job.Failed, "Failed"}, {job.Error, "Error"}, {job.Canceled, "Canceled"},
 }
 
-// unifiedJobJSON 是 AWX UnifiedJobSerializer 的欄位與順序，指標加上 omitempty 的欄位不在列表中。
+// unifiedJobJSON 是 AWX UnifiedJobSerializer 在 unified_job_template 之後的欄位與順序，指標加上 omitempty 的欄位不在列表中。
 type unifiedJobJSON struct {
-	UnifiedJobTemplate      *int64          `json:"unified_job_template"`
 	LaunchType              string          `json:"launch_type"`
 	Status                  job.Status      `json:"status"`
 	ExecutionEnvironment    *int64          `json:"execution_environment"`
@@ -68,15 +67,16 @@ type launchedBy struct {
 
 // projectUpdateJSON 是 AWX ProjectUpdateSerializer 的欄位與順序，最後兩個只在詳細頁。
 type projectUpdateJSON struct {
-	ID            int64           `json:"id"`
-	Type          string          `json:"type"`
-	URL           string          `json:"url"`
-	Related       links           `json:"related"`
-	SummaryFields updateSummaries `json:"summary_fields"`
-	Created       time.Time       `json:"created"`
-	Modified      time.Time       `json:"modified"`
-	Name          string          `json:"name"`
-	Description   string          `json:"description"`
+	ID                 int64           `json:"id"`
+	Type               string          `json:"type"`
+	URL                string          `json:"url"`
+	Related            links           `json:"related"`
+	SummaryFields      updateSummaries `json:"summary_fields"`
+	Created            time.Time       `json:"created"`
+	Modified           time.Time       `json:"modified"`
+	Name               string          `json:"name"`
+	Description        string          `json:"description"`
+	UnifiedJobTemplate int64           `json:"unified_job_template"`
 	unifiedJobJSON
 	projectOptions
 	Project          int64            `json:"project"`
@@ -284,11 +284,11 @@ func (s *Server) playbookCounts(ctx context.Context, j job.Job) (*playbookCounts
 	return out, nil
 }
 
-// newUnifiedJobJSON 的 template 是工作的 unified_job_template，env 是使用（或指定）的 execution environment。full 為 false 時
+// newUnifiedJobJSON 的 env 是使用（或指定）的 execution environment。full 為 false 時
 // 省略列表沒有的欄位。
-func newUnifiedJobJSON(c *resource.Context, j job.Job, by *userSummary, template, env *int64, full bool) unifiedJobJSON {
+func newUnifiedJobJSON(c *resource.Context, j job.Job, by *userSummary, env *int64, full bool) unifiedJobJSON {
 	out := unifiedJobJSON{
-		UnifiedJobTemplate: template, LaunchType: j.LaunchType, Status: j.Status, ExecutionEnvironment: env,
+		LaunchType: j.LaunchType, Status: j.Status, ExecutionEnvironment: env,
 		Failed: j.Failed, Started: j.Started, Finished: j.Finished, CanceledOn: j.CanceledOn, Elapsed: j.Elapsed,
 		JobExplanation: j.Explanation, ExecutionNode: j.ExecutionNode,
 	}
@@ -342,8 +342,9 @@ func newProjectUpdateJSON(c *resource.Context, u projUpdate, full bool) projectU
 			UnifiedJobTemplate: &templateSummary{p, job.TypeProjectUpdate},
 		},
 		Created: u.Created, Modified: u.Modified, Name: u.Name, Description: u.Description,
-		unifiedJobJSON: newUnifiedJobJSON(c, u.Job, u.createdBy, &u.ProjectID, u.ExecutionEnvironmentID, full),
-		projectOptions: newProjectOptions(u.Settings, u.SCMRevision), Project: u.ProjectID, JobType: "check",
+		UnifiedJobTemplate: u.ProjectID,
+		unifiedJobJSON:     newUnifiedJobJSON(c, u.Job, u.createdBy, u.ExecutionEnvironmentID, full),
+		projectOptions:     newProjectOptions(u.Settings, u.SCMRevision), Project: u.ProjectID, JobType: "check",
 		JobTags: "update_" + u.SCMType + ",install_roles,install_collections",
 	}
 }
