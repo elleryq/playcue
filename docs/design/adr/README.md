@@ -67,3 +67,4 @@
 | [0051](0051-settings-api.md) | 設定的端點兩套 API 共用，沒有送出的設定不變，拒絕不存在的名稱，每個改變的設定各有一筆稽核紀錄 | 已採用 |
 | [0052](0052-projects-and-updates.md) | project update：worker 取得原始碼，EE 只安裝 requirements，與結果在同一個交易中更新 project | 已採用 |
 | [0053](0053-job-templates-and-jobs.md) | job template：啟動時固定執行的內容，另外記下使用者提供的值，會改變執行內容的修改需要 credential 的使用權限 | 已採用 |
+| [0054](0054-product-name-header.md) | `X-API-Product-Name` 為 `Playcue`，不送 `X-API-Product-Version` | 已採用 |
