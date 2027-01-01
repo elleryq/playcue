@@ -102,7 +102,11 @@ func withNode(node string, next http.Handler) http.Handler {
 	})
 }
 
-// withAPIHeaders 加上 AWX 在每個 API 回應都會帶的 X-API-Node 與 X-API-Time。
+// productName 是 X-API-Product-Name 的值。不送 X-API-Product-Version：awx.awx 收到版本時，會對名稱不是 AWX 的
+// 產品顯示警告（ADR 0054）。
+const productName = "Playcue"
+
+// withAPIHeaders 加上 AWX 在每個 API 回應都會帶的 X-API-Product-Name、X-API-Node 與 X-API-Time。
 func withAPIHeaders(node string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hw := &headerWriter{ResponseWriter: w, node: node, start: time.Now()}
@@ -126,6 +130,7 @@ func (w *headerWriter) WriteHeader(status int) {
 	if !w.wroteHeader {
 		w.wroteHeader = true
 		h := w.Header()
+		h.Set("X-API-Product-Name", productName)
 		h.Set("X-API-Node", w.node)
 		h.Set("X-API-Time", fmt.Sprintf("%0.3fs", time.Since(w.start).Seconds()))
 	}

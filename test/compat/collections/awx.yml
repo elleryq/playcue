@@ -108,6 +108,8 @@
                   - r7 is not changed
                   - r.id == r3.id
                   - r5.id == r7.id
+                  # 模組沒有因為產品名稱或版本而警告（ADR 0054）。
+                  - r.warnings | default([]) | length == 0
             - name: 記住組織的 id
               ansible.builtin.set_fact:
                 org_id: "{{ r.id }}"

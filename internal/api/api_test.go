@@ -130,6 +130,13 @@ func TestAPIHeaders(t *testing.T) {
 	if got := rec.Header().Get("X-API-Time"); !regexp.MustCompile(`^\d+\.\d{3}s$`).MatchString(got) {
 		t.Errorf("X-API-Time = %q", got)
 	}
+	if got := rec.Header().Get("X-API-Product-Name"); got != "Playcue" {
+		t.Errorf("X-API-Product-Name = %q", got)
+	}
+	// 有版本時 awx.awx 的每個模組都會警告（ADR 0054）。
+	if got := rec.Header().Values("X-API-Product-Version"); got != nil {
+		t.Errorf("X-API-Product-Version = %q", got)
+	}
 }
 
 // handler 沒有寫出任何內容，或先 Flush 時，也要帶上 X-API-* header。
