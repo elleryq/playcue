@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elleryq/playcue/internal/core/credential"
+	"github.com/elleryq/playcue/internal/core/jobtemplate"
 	"github.com/elleryq/playcue/internal/secret"
 	"github.com/elleryq/playcue/internal/settings"
 	"github.com/elleryq/playcue/internal/store"
@@ -48,13 +49,15 @@ func (c *SecretReencryptCmd) Run(g *Globals, logger *slog.Logger) error {
 
 // reencrypt 在一個交易中重新加密所有存放密文的資料表，並移除舊金鑰的登記。
 func reencrypt(ctx context.Context, pool *pgxpool.Pool, keys *secret.Keyring, reg *settings.Registry, logger *slog.Logger) error {
+	st := settings.NewStore(reg, pool, keys, logger)
 	// 新增存放密文的資料表時加在這裡。
 	tables := []struct {
 		name string
 		run  func(context.Context, pgx.Tx) (int, error)
 	}{
-		{"settings", settings.NewStore(reg, pool, keys, logger).Reencrypt},
+		{"settings", st.Reencrypt},
 		{"credentials", credential.New(pool, keys).Reencrypt},
+		{"job_passwords", jobtemplate.New(pool, keys, st).Reencrypt},
 	}
 	counts := make([]any, 0, 2*len(tables))
 	removed, err := secret.Rotate(ctx, pool, keys, func(ctx context.Context, tx pgx.Tx) error {

@@ -384,6 +384,25 @@ func (q *Queries) HostNameExists(ctx context.Context, arg HostNameExistsParams) 
 	return exists, err
 }
 
+const inventoryHostUsage = `-- name: InventoryHostUsage :one
+SELECT o.max_hosts, (SELECT count(DISTINCT h.name) FROM hosts h JOIN inventories x ON x.id = h.inventory_id
+    WHERE x.organization_id = o.id) AS active
+FROM inventories i JOIN organizations o ON o.id = i.organization_id WHERE i.id = $1
+`
+
+type InventoryHostUsageRow struct {
+	MaxHosts int32
+	Active   int64
+}
+
+// inventory 的組織的 max_hosts 與不重複的 host 名稱數。
+func (q *Queries) InventoryHostUsage(ctx context.Context, inventoryID int64) (InventoryHostUsageRow, error) {
+	row := q.db.QueryRow(ctx, inventoryHostUsage, inventoryID)
+	var i InventoryHostUsageRow
+	err := row.Scan(&i.MaxHosts, &i.Active)
+	return i, err
+}
+
 const isGroupDescendant = `-- name: IsGroupDescendant :one
 WITH RECURSIVE d AS (
     SELECT $2::bigint AS id

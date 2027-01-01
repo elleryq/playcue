@@ -528,3 +528,15 @@ func (e *Edit) associated(ctx context.Context, g Group, member audit.Object, on 
 	}
 	return e.record(ctx, audit.Entry{Operation: op, Object: groupObject(g), Related: &member})
 }
+
+// CheckHostLimit 檢查 inventory 的組織的 host 數沒有超過 max_hosts，在啟動 job 時使用；超過時回傳 *HostLimitError。
+func CheckHostLimit(ctx context.Context, conn store.Conn, inventoryID int64) error {
+	r, err := db.New(conn).InventoryHostUsage(ctx, inventoryID)
+	if err != nil {
+		return notFound(err)
+	}
+	if r.MaxHosts > 0 && r.Active > int64(r.MaxHosts) {
+		return &HostLimitError{Max: r.MaxHosts}
+	}
+	return nil
+}

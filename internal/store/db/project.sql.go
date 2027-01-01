@@ -90,19 +90,22 @@ func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (P
 
 const createProjectUpdate = `-- name: CreateProjectUpdate :exec
 INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id,
-    default_environment_id, timeout)
-SELECT $1, p.id, p.scm_type, p.scm_url, p.scm_branch, p.scm_refspec, p.scm_clean, p.scm_delete_on_update, p.credential_id,
-    p.default_environment_id, p.timeout
-FROM projects p WHERE p.id = $2
+    default_environment_id, timeout, sync)
+SELECT $1, p.id, p.scm_type, p.scm_url, coalesce($2::text, p.scm_branch), p.scm_refspec, p.scm_clean,
+    p.scm_delete_on_update AND $2::text IS NULL, p.credential_id, p.default_environment_id, p.timeout,
+    $2::text IS NOT NULL
+FROM projects p WHERE p.id = $3
 `
 
 type CreateProjectUpdateParams struct {
-	ID        int64
-	ProjectID int64
+	ID         int64
+	SyncBranch *string
+	ProjectID  int64
 }
 
+// sync_branch 不是 NULL 時是只給一個 job 使用的 update（ADR 0053）；它不取代既有的快照。
 func (q *Queries) CreateProjectUpdate(ctx context.Context, arg CreateProjectUpdateParams) error {
-	_, err := q.db.Exec(ctx, createProjectUpdate, arg.ID, arg.ProjectID)
+	_, err := q.db.Exec(ctx, createProjectUpdate, arg.ID, arg.SyncBranch, arg.ProjectID)
 	return err
 }
 
@@ -145,7 +148,7 @@ func (q *Queries) GetProjectName(ctx context.Context, id int64) (GetProjectNameR
 }
 
 const getProjectUpdate = `-- name: GetProjectUpdate :one
-SELECT id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id, default_environment_id, timeout, scm_revision FROM project_updates WHERE id = $1
+SELECT id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, credential_id, default_environment_id, timeout, scm_revision, sync, requirements FROM project_updates WHERE id = $1
 `
 
 func (q *Queries) GetProjectUpdate(ctx context.Context, id int64) (ProjectUpdate, error) {
@@ -164,6 +167,8 @@ func (q *Queries) GetProjectUpdate(ctx context.Context, id int64) (ProjectUpdate
 		&i.DefaultEnvironmentID,
 		&i.Timeout,
 		&i.ScmRevision,
+		&i.Sync,
+		&i.Requirements,
 	)
 	return i, err
 }
@@ -171,7 +176,7 @@ func (q *Queries) GetProjectUpdate(ctx context.Context, id int64) (ProjectUpdate
 const latestProjectUpdate = `-- name: LatestProjectUpdate :one
 SELECT j.id, j.status, coalesce(j.finished > now() - make_interval(secs => $1::double precision), false)::boolean AS fresh
 FROM project_updates u JOIN unified_jobs j ON j.id = u.id
-WHERE u.project_id = $2 ORDER BY u.id DESC LIMIT 1
+WHERE u.project_id = $2 AND NOT u.sync ORDER BY u.id DESC LIMIT 1
 `
 
 type LatestProjectUpdateParams struct {
@@ -192,14 +197,47 @@ func (q *Queries) LatestProjectUpdate(ctx context.Context, arg LatestProjectUpda
 	return i, err
 }
 
-const listActiveProjectUpdates = `-- name: ListActiveProjectUpdates :many
-SELECT u.id FROM project_updates u JOIN unified_jobs j ON j.id = u.id
-WHERE u.project_id = ANY($1::bigint[]) AND j.status NOT IN ('successful', 'failed', 'error', 'canceled')
-ORDER BY u.id
+const listActiveProjectJobs = `-- name: ListActiveProjectJobs :many
+SELECT j.id, j.type FROM unified_jobs j
+WHERE j.status IN ('new', 'pending', 'waiting', 'running') AND (
+    j.id IN (SELECT u.id FROM project_updates u WHERE u.project_id = ANY($1::bigint[]))
+    OR j.id IN (SELECT r.id FROM jobs r WHERE r.project_id = ANY($1::bigint[])))
+ORDER BY j.id
 `
 
-func (q *Queries) ListActiveProjectUpdates(ctx context.Context, projectIds []int64) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listActiveProjectUpdates, projectIds)
+type ListActiveProjectJobsRow struct {
+	ID   int64
+	Type string
+}
+
+// 還沒結束的 update，以及使用這些 project 的 job。
+func (q *Queries) ListActiveProjectJobs(ctx context.Context, projectIds []int64) ([]ListActiveProjectJobsRow, error) {
+	rows, err := q.db.Query(ctx, listActiveProjectJobs, projectIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveProjectJobsRow
+	for rows.Next() {
+		var i ListActiveProjectJobsRow
+		if err := rows.Scan(&i.ID, &i.Type); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBranchOverrides = `-- name: ListBranchOverrides :many
+SELECT id FROM job_templates WHERE project_id = $1::bigint AND (ask_scm_branch_on_launch OR scm_branch <> '') ORDER BY id
+`
+
+// 依賴 allow_override 的 job template。
+func (q *Queries) ListBranchOverrides(ctx context.Context, projectID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listBranchOverrides, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +265,31 @@ func (q *Queries) ListProjectPlaybooks(ctx context.Context, id int64) ([]string,
 	var playbook_files []string
 	err := row.Scan(&playbook_files)
 	return playbook_files, err
+}
+
+const listProjectTemplateCredentials = `-- name: ListProjectTemplateCredentials :many
+SELECT c.job_template_id, c.credential_id FROM job_template_credentials c JOIN job_templates t ON t.id = c.job_template_id
+WHERE t.project_id = $1::bigint ORDER BY c.job_template_id, c.credential_id
+`
+
+func (q *Queries) ListProjectTemplateCredentials(ctx context.Context, projectID int64) ([]JobTemplateCredential, error) {
+	rows, err := q.db.Query(ctx, listProjectTemplateCredentials, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []JobTemplateCredential
+	for rows.Next() {
+		var i JobTemplateCredential
+		if err := rows.Scan(&i.JobTemplateID, &i.CredentialID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockOrganizationProjects = `-- name: LockOrganizationProjects :many
@@ -314,6 +377,51 @@ func (q *Queries) LockProject(ctx context.Context, id int64) (Project, error) {
 	return i, err
 }
 
+const lockProjectTemplates = `-- name: LockProjectTemplates :many
+SELECT id, name, inventory_id FROM job_templates WHERE project_id = $1::bigint ORDER BY id FOR UPDATE
+`
+
+type LockProjectTemplatesRow struct {
+	ID          int64
+	Name        string
+	InventoryID *int64
+}
+
+func (q *Queries) LockProjectTemplates(ctx context.Context, projectID int64) ([]LockProjectTemplatesRow, error) {
+	rows, err := q.db.Query(ctx, lockProjectTemplates, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockProjectTemplatesRow
+	for rows.Next() {
+		var i LockProjectTemplatesRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.InventoryID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const moveProjectJobTemplates = `-- name: MoveProjectJobTemplates :exec
+UPDATE job_templates SET organization_id = $1 WHERE project_id = $2::bigint
+`
+
+type MoveProjectJobTemplatesParams struct {
+	OrganizationID int64
+	ProjectID      int64
+}
+
+// job template 的組織是 project 的組織。
+func (q *Queries) MoveProjectJobTemplates(ctx context.Context, arg MoveProjectJobTemplatesParams) error {
+	_, err := q.db.Exec(ctx, moveProjectJobTemplates, arg.OrganizationID, arg.ProjectID)
+	return err
+}
+
 const saveProjectResult = `-- name: SaveProjectResult :exec
 UPDATE projects SET scm_revision = $1, requirements = $2, playbook_files = $3
 WHERE id = $4
@@ -338,16 +446,17 @@ func (q *Queries) SaveProjectResult(ctx context.Context, arg SaveProjectResultPa
 }
 
 const saveProjectUpdateResult = `-- name: SaveProjectUpdateResult :exec
-UPDATE project_updates SET scm_revision = $1 WHERE id = $2
+UPDATE project_updates SET scm_revision = $1, requirements = $2 WHERE id = $3
 `
 
 type SaveProjectUpdateResultParams struct {
-	ScmRevision string
-	ID          int64
+	ScmRevision  string
+	Requirements string
+	ID           int64
 }
 
 func (q *Queries) SaveProjectUpdateResult(ctx context.Context, arg SaveProjectUpdateResultParams) error {
-	_, err := q.db.Exec(ctx, saveProjectUpdateResult, arg.ScmRevision, arg.ID)
+	_, err := q.db.Exec(ctx, saveProjectUpdateResult, arg.ScmRevision, arg.Requirements, arg.ID)
 	return err
 }
 

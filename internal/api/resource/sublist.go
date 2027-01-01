@@ -30,6 +30,9 @@ type SubList[P, T any] struct {
 	// POST {"id": N, "disassociate": true}；必須是冪等的。都是 nil 時不提供。
 	Associate    func(ctx context.Context, parent P, child T) error
 	Disassociate func(ctx context.Context, parent P, child T) error
+	// DisassociateID 取代 Disassociate，給不需要看得到子物件就能移除的關聯使用。沒有關聯時必須與移除成功相同，才不會透露
+	// 子物件是否存在。
+	DisassociateID func(ctx context.Context, parent P, id int64) error
 	// Create 處理沒有 id 的 POST：在父物件之下建立子物件（例如在組織下建立 team），
 	// 並建立關聯。nil 表示 POST 必須帶 id。
 	Create func(ctx context.Context, parent P, p *Payload) (T, error)
@@ -57,7 +60,7 @@ type SubList[P, T any] struct {
 func RegisterSubList[P, T any](mux *http.ServeMux, a *API, prefix string, s *SubList[P, T]) {
 	h := &subHandlers[P, T]{api: a, prefix: prefix, s: s}
 	m := map[string]http.HandlerFunc{http.MethodGet: h.list}
-	if s.Associate != nil || s.Disassociate != nil || s.Create != nil {
+	if s.Associate != nil || s.Disassociate != nil || s.DisassociateID != nil || s.Create != nil {
 		m[http.MethodPost] = h.post
 	}
 	e := endpoint.Endpoint{
@@ -147,12 +150,18 @@ func (h *subHandlers[P, T]) post(w http.ResponseWriter, r *http.Request) {
 	id, hasID, err := attachID(p)
 	if p.Has("disassociate") {
 		switch {
-		case h.s.Disassociate == nil:
+		case h.s.Disassociate == nil && h.s.DisassociateID == nil:
 			render.MethodNotAllowed(w, r)
 		case !hasID:
 			render.JSON(w, http.StatusBadRequest, render.Msg{Msg: `"id" is required to disassociate`})
 		case err != nil:
 			render.JSON(w, http.StatusBadRequest, render.Msg{Msg: err.Error()})
+		case h.s.DisassociateID != nil:
+			if err := h.s.DisassociateID(r.Context(), parent, id); err != nil {
+				h.api.writeError(w, r, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			h.attach(w, r, parent, id, h.s.Disassociate)
 		}

@@ -81,3 +81,12 @@ func NonFieldError(msg string) *ValidationError {
 	e.AddNonField(msg)
 	return e
 }
+
+// JobsActive 回傳 jobType 的工作 ids 還沒結束的錯誤。
+func JobsActive(jobType string, ids []int64) *ActiveJobsError {
+	e := &ActiveJobsError{}
+	for _, id := range ids {
+		e.Jobs = append(e.Jobs, ActiveJob{ID: id, Type: jobType})
+	}
+	return e
+}

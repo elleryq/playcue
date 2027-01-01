@@ -110,7 +110,7 @@ func (s *Server) listGroups(ctx context.Context, q *query.Query, limit, offset i
 
 func renderGroup(c *resource.Context, g group) any {
 	rel := related(c, "groups", resource.NamedURL([]string{g.Name}, []string{g.parent.Name}, []string{g.org}), g.CreatedByID, g.ModifiedByID)
-	rel = append(rel, sub(c, "groups", g.ID, "variable_data", "hosts", "potential_children", "children", "all_hosts", "activity_stream")...)
+	rel = append(rel, sub(c, "groups", g.ID, "variable_data", "hosts", "potential_children", "children", "all_hosts", "job_events", "job_host_summaries", "activity_stream")...)
 	rel = append(rel, link{"inventory", c.URL("inventories", g.InventoryID)})
 	return groupJSON{
 		ID: g.ID, Type: "group", URL: c.URL("groups", g.ID), Related: rel,

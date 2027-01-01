@@ -19,8 +19,11 @@ import (
 	"github.com/elleryq/playcue/internal/auth"
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
+	"github.com/elleryq/playcue/internal/core/inventory"
 	"github.com/elleryq/playcue/internal/core/job"
+	"github.com/elleryq/playcue/internal/core/jobtemplate"
 	"github.com/elleryq/playcue/internal/core/project"
+	"github.com/elleryq/playcue/internal/core/rbac"
 )
 
 type outputEnv struct {
@@ -36,6 +39,7 @@ func newOutputEnv(t *testing.T) *outputEnv {
 	s := &controller.Server{
 		DB: e.Pool, RBAC: e.RBAC, Users: e.IDs, Settings: e.Settings, Credentials: e.Credentials,
 		Projects: project.New(e.Pool), Environments: executionenv.New(e.Pool, e.Credentials, e.Settings), Logger: slog.New(slog.DiscardHandler),
+		JobTemplates: jobtemplate.New(e.Pool, nil, e.Settings), Inventories: inventory.New(e.Pool),
 	}
 	s.Register(e.mux, "/api/v2/")
 	s.RegisterTestJobs(e.mux, "/api/v2/")
@@ -67,6 +71,13 @@ func (e *outputEnv) run(typ job.Type, inputs ...job.EventInput) job.Job {
 			if _, err = tx.Exec(ctx, `WITH p AS (INSERT INTO projects (name, organization_id, scm_url) VALUES ('demo', $2, 'https://git.example.com/r')
 				RETURNING *) INSERT INTO project_updates (id, project_id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, timeout)
 				SELECT $1, id, scm_type, scm_url, scm_branch, scm_refspec, scm_clean, scm_delete_on_update, timeout FROM p`, j.ID, e.OrgA.ID); err != nil {
+				return err
+			}
+		}
+		if typ == job.TypeJob {
+			if _, err = tx.Exec(ctx, `INSERT INTO jobs (id, job_type, playbook, scm_branch, forks, host_limit, verbosity, extra_vars, job_tags,
+				skip_tags, start_at_task, force_handlers, become_enabled, diff_mode, allow_simultaneous, timeout, credential_count)
+				VALUES ($1, 'run', 'site.yml', '', 0, '', 0, '', '', '', '', false, false, false, false, 0, 0)`, j.ID); err != nil {
 				return err
 			}
 		}
@@ -366,4 +377,57 @@ func (w *brokenWriter) Write(p []byte) (int, error) {
 		return 0, errors.New("broken")
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+// host 與 group 的事件與結果只有它們有結果的 job，看不到的 job 不列出。
+func TestHostJobOutput(t *testing.T) {
+	e := newOutputEnv(t)
+	j := e.run(job.TypeJob, playbookRun()...)
+	last := e.run(job.TypeJob, playbookRun()...)
+	other := e.run(job.TypeJob, job.EventInput{Event: "verbose", Stdout: "x"})
+	web := e.hosts["web"]
+	var parent int64
+	e.scan(&parent, `WITH i AS (SELECT inventory_id AS id FROM hosts WHERE id = $1),
+		p AS (INSERT INTO groups (name, inventory_id) SELECT 'parent', id FROM i RETURNING id),
+		c AS (INSERT INTO groups (name, inventory_id) SELECT 'child', id FROM i RETURNING id),
+		m AS (INSERT INTO group_hosts (group_id, host_id) SELECT id, $1 FROM c),
+		n AS (INSERT INTO group_children (parent_id, child_id) SELECT p.id, c.id FROM p, c) SELECT id FROM p`, web)
+	for _, path := range []string{"hosts/" + apitest.ID(web), "groups/" + apitest.ID(parent)} {
+		for sub, n := range map[string]float64{"job_events/": 2, "job_host_summaries/": 2, "job_events/?job=" + apitest.ID(j.ID): 1, "job_events/?job=" + apitest.ID(other.ID): 0} {
+			if m := apitest.Want(t, e.get(e.AdminA, "/api/v2/"+path+"/"+sub), http.StatusOK); m["count"] != n {
+				t.Errorf("%s/%s count = %v, want %v", path, sub, m["count"], n)
+			}
+		}
+	}
+	h := apitest.Want(t, e.get(e.AdminA, "/api/v2/hosts/"+apitest.ID(web)+"/"), http.StatusOK)
+	sum := h["summary_fields"].(map[string]any)
+	if h["last_job"] != float64(last.ID) || h["last_job_host_summary"] == nil || h["has_active_failures"] != false ||
+		sum["last_job"].(map[string]any)["status"] != "successful" || len(sum["recent_jobs"].([]any)) != 2 {
+		t.Errorf("host = %v", h)
+	}
+
+	// 可以使用 inventory，但看不到 job 的人。
+	inv := int64(h["inventory"].(float64))
+	e.Assign(rbac.InventoryUse, e.Outsider, &inv)
+	for _, sub := range []string{"job_events/", "job_host_summaries/"} {
+		if m := apitest.Want(t, e.get(e.Outsider, "/api/v2/hosts/"+apitest.ID(web)+"/"+sub), http.StatusOK); m["count"] != 0.0 {
+			t.Errorf("%s of an invisible job: count = %v", sub, m["count"])
+		}
+	}
+	h = apitest.Want(t, e.get(e.Outsider, "/api/v2/hosts/"+apitest.ID(web)+"/"), http.StatusOK)
+	sum = h["summary_fields"].(map[string]any)
+	if h["last_job"] != nil || h["last_job_host_summary"] != nil || sum["last_job"] != nil || len(sum["recent_jobs"].([]any)) != 0 ||
+		h["related"].(map[string]any)["last_job"] != nil {
+		t.Errorf("host shows invisible jobs: %v", h)
+	}
+
+	// 只看得到其中一個 job 時，列出的是那一個，不是最新的。
+	var tpl int64
+	e.scan(&tpl, `WITH t AS (INSERT INTO job_templates (name, organization_id, playbook) SELECT 'visible', organization_id, 'site.yml' FROM unified_jobs WHERE id = $1 RETURNING id)
+		UPDATE jobs SET job_template_id = t.id FROM t WHERE jobs.id = $1 RETURNING t.id`, j.ID)
+	e.Assign(rbac.JobTemplateExecute, e.Outsider, &tpl)
+	h = apitest.Want(t, e.get(e.Outsider, "/api/v2/hosts/"+apitest.ID(web)+"/"), http.StatusOK)
+	if h["last_job"] != float64(j.ID) || len(h["summary_fields"].(map[string]any)["recent_jobs"].([]any)) != 1 {
+		t.Errorf("host with one visible job = %v", h)
+	}
 }

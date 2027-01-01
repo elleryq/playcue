@@ -185,6 +185,49 @@ func (s *Service) VisibleThrough(ctx context.Context, u identity.User, perm, col
 	}), nil
 }
 
+// VisibleThroughOrParent 同 VisibleThrough，給物件刪除之後仍然保留的資源使用（例如 job template 的 job）：column 是 NULL
+// 時，由父物件（組織）層級的 perm 決定。parent 回傳父物件的 id 的 SQL，t 是資料表的別名。
+func (s *Service) VisibleThroughOrParent(ctx context.Context, u identity.User, perm, column string, parent func(t string) string) (query.Cond, error) {
+	c, err := s.VisibleThrough(ctx, u, perm, column)
+	if err != nil || c == nil {
+		return nil, err
+	}
+	return query.Or(c, query.SQL(func(arg argFunc, t string) string {
+		return t + "." + column + " IS NULL AND " + parent(t) + " IN (" + grantsSQL(arg, u.ID, perm, mustPermission(perm).parent) + ")"
+	})), nil
+}
+
+// HasOnParent 回傳使用者是否在全域或父物件 parentID（nil 時只看全域）上有 perm，規則同 VisibleThroughOrParent。
+func (s *Service) HasOnParent(ctx context.Context, u identity.User, perm string, parentID *int64) (bool, error) {
+	ok, err := s.HasGlobal(ctx, u, perm)
+	if err != nil || ok || parentID == nil {
+		return ok, err
+	}
+	return s.exists(ctx, func(arg argFunc) string {
+		return "SELECT 1 WHERE " + arg(*parentID) + "::bigint IN (" + grantsSQL(arg, u.ID, perm, mustPermission(perm).parent) + ")"
+	})
+}
+
+// AccessibleIDs 是 VisibleThroughOrParent 的範圍，以實際的 id 表示，給不經過 query.Query 的查詢使用。
+type AccessibleIDs struct {
+	All     bool    // 全部都看得到，此時不查詢 Objects 與 Parents
+	Objects []int64 // 有權限的物件
+	Parents []int64 // 有這個權限的父物件，只用於物件已經刪除的資料
+}
+
+// AccessibleIDs 回傳使用者有 perm 的物件與父物件。
+func (s *Service) AccessibleIDs(ctx context.Context, u identity.User, perm string) (AccessibleIDs, error) {
+	all, err := s.HasGlobal(ctx, u, perm)
+	if err != nil || all {
+		return AccessibleIDs{All: all}, err
+	}
+	var a args
+	var out AccessibleIDs
+	sql := "SELECT ARRAY(" + accessibleIDsSQL(a.arg, u.ID, perm) + "), ARRAY(" + grantsSQL(a.arg, u.ID, perm, mustPermission(perm).parent) + ")"
+	err = s.conn.QueryRow(ctx, sql, a...).Scan(&out.Objects, &out.Parents)
+	return out, err
+}
+
 // Viewable 回傳使用者看得到的 contentType 的物件的條件，與 CanViewObject 的規則相同。看得到全部時回傳 nil。
 func (s *Service) Viewable(ctx context.Context, u identity.User, contentType string) (query.Cond, error) {
 	t := types[contentType]

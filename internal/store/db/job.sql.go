@@ -8,6 +8,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"time"
 )
 
 const abandonWorkUnit = `-- name: AbandonWorkUnit :exec
@@ -272,10 +273,10 @@ const deleteOldJobs = `-- name: DeleteOldJobs :execrows
 DELETE FROM unified_jobs WHERE id IN (
     SELECT j.id FROM unified_jobs j
     WHERE j.created < now() - make_interval(days => $1::int) AND j.status IN ('successful', 'failed', 'error', 'canceled')
-        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id
-            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id))
+        AND NOT EXISTS (SELECT FROM project_updates u WHERE u.id = j.id AND NOT u.sync
+            AND NOT EXISTS (SELECT FROM project_updates n WHERE n.project_id = u.project_id AND n.id > u.id AND NOT n.sync))
         AND NOT EXISTS (SELECT FROM unified_job_dependencies d JOIN unified_jobs w ON w.id = d.job_id
-            WHERE d.depends_on_id = j.id AND w.status = 'pending')
+            WHERE d.depends_on_id = j.id AND w.status IN ('pending', 'waiting', 'running'))
     ORDER BY j.created LIMIT $2 FOR UPDATE SKIP LOCKED)
 `
 
@@ -284,8 +285,8 @@ type DeleteOldJobsParams struct {
 	Batch int32
 }
 
-// 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒開始的
-// 工作等待的也保留，排程要看它的結果。
+// 只刪除已經結束的工作；事件由刪除分割清除。每個 project 最近一次的 update 保留，否則會變成沒有同步過；還沒結束的
+// 工作等待的也保留：排程要看它的結果，job 執行時要使用它的內容。
 func (q *Queries) DeleteOldJobs(ctx context.Context, arg DeleteOldJobsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteOldJobs, arg.Days, arg.Batch)
 	if err != nil {
@@ -554,6 +555,12 @@ SELECT DISTINCT ON (x.job_id) x.job_id::bigint AS id, x.blocker_id::bigint AS bl
     FROM unified_jobs j JOIN project_updates u ON u.id = j.id
         JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id JOIN unified_jobs b ON b.id = e.id
     WHERE j.status = 'pending' AND b.status IN ('new', 'pending', 'waiting', 'running')
+    UNION ALL
+    SELECT j.id, b.id, b.type
+    FROM unified_jobs j JOIN jobs r ON r.id = j.id
+        JOIN jobs e ON e.job_template_id = r.job_template_id AND e.id <> r.id JOIN unified_jobs b ON b.id = e.id
+    WHERE j.status = 'pending' AND NOT r.allow_simultaneous
+        AND (b.status IN ('waiting', 'running') OR b.status IN ('new', 'pending') AND b.id < j.id)
 ) x ORDER BY x.job_id, x.blocker_id
 `
 
@@ -563,7 +570,8 @@ type ListBlockedJobsRow struct {
 	BlockerType string
 }
 
-// 要等待其他工作的工作：相依的工作還沒結束，或同一個 project 有較早的 update（ADR 0052）。
+// 要等待其他工作的工作：相依的工作還沒結束，同一個 project 有較早的 update（ADR 0052），或同一個
+// job template 有其他 job 而沒有設定 allow_simultaneous（ADR 0053）。
 func (q *Queries) ListBlockedJobs(ctx context.Context) ([]ListBlockedJobsRow, error) {
 	rows, err := q.db.Query(ctx, listBlockedJobs)
 	if err != nil {
@@ -604,6 +612,117 @@ func (q *Queries) ListHostNames(ctx context.Context, ids []int64) ([]ListHostNam
 	for rows.Next() {
 		var i ListHostNamesRow
 		if err := rows.Scan(&i.ID, &i.Name, &i.Description); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHostRecentJobs = `-- name: ListHostRecentJobs :many
+SELECT s.host_id::bigint AS host_id, s.id AS summary_id, s.failed AS host_failed, j.id, j.name, j.description, j.status, j.failed,
+    j.finished, j.canceled_on, t.id AS template_id, t.name AS template_name
+FROM unnest($1::bigint[]) AS h(id)
+    JOIN LATERAL (
+        SELECT x.id, x.job_id, x.host_id, x.host_name, x.changed, x.dark, x.failures, x.ignored, x.ok, x.processed, x.rescued, x.skipped, x.failed, x.created, x.modified FROM job_host_summaries x
+        WHERE x.host_id = h.id AND ($2::boolean OR EXISTS (
+            SELECT 1 FROM jobs v JOIN unified_jobs vj ON vj.id = v.id
+            WHERE v.id = x.job_id AND (v.job_template_id = ANY($3::bigint[])
+                OR (v.job_template_id IS NULL AND vj.organization_id = ANY($4::bigint[])))))
+        ORDER BY x.id DESC LIMIT 5
+    ) s ON true
+    JOIN unified_jobs j ON j.id = s.job_id
+    LEFT JOIN jobs r ON r.id = j.id
+    LEFT JOIN job_templates t ON t.id = r.job_template_id
+ORDER BY s.host_id, s.id DESC
+`
+
+type ListHostRecentJobsParams struct {
+	Ids             []int64
+	AllJobs         bool
+	TemplateIds     []int64
+	OrganizationIds []int64
+}
+
+type ListHostRecentJobsRow struct {
+	HostID       int64
+	SummaryID    int64
+	HostFailed   bool
+	ID           int64
+	Name         string
+	Description  string
+	Status       string
+	Failed       bool
+	Finished     *time.Time
+	CanceledOn   *time.Time
+	TemplateID   *int64
+	TemplateName *string
+}
+
+// 每個 host 最近有結果的 5 個 job，新的在前。只有看得到的 job：all_jobs 為 true，或 job template 在 template_ids 中；job template 已經
+// 刪除時看組織。
+func (q *Queries) ListHostRecentJobs(ctx context.Context, arg ListHostRecentJobsParams) ([]ListHostRecentJobsRow, error) {
+	rows, err := q.db.Query(ctx, listHostRecentJobs,
+		arg.Ids,
+		arg.AllJobs,
+		arg.TemplateIds,
+		arg.OrganizationIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListHostRecentJobsRow
+	for rows.Next() {
+		var i ListHostRecentJobsRow
+		if err := rows.Scan(
+			&i.HostID,
+			&i.SummaryID,
+			&i.HostFailed,
+			&i.ID,
+			&i.Name,
+			&i.Description,
+			&i.Status,
+			&i.Failed,
+			&i.Finished,
+			&i.CanceledOn,
+			&i.TemplateID,
+			&i.TemplateName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listJobTemplatesOfJobs = `-- name: ListJobTemplatesOfJobs :many
+SELECT r.id AS job_id, t.id, t.name FROM jobs r JOIN job_templates t ON t.id = r.job_template_id WHERE r.id = ANY($1::bigint[])
+`
+
+type ListJobTemplatesOfJobsRow struct {
+	JobID int64
+	ID    int64
+	Name  string
+}
+
+// 工作的 job template，給事件與 host 結果的摘要使用。
+func (q *Queries) ListJobTemplatesOfJobs(ctx context.Context, ids []int64) ([]ListJobTemplatesOfJobsRow, error) {
+	rows, err := q.db.Query(ctx, listJobTemplatesOfJobs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListJobTemplatesOfJobsRow
+	for rows.Next() {
+		var i ListJobTemplatesOfJobsRow
+		if err := rows.Scan(&i.JobID, &i.ID, &i.Name); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -744,6 +863,10 @@ SELECT id, type, name, description, launch_type, status, failed, organization_id
     AND NOT EXISTS (SELECT FROM project_updates u JOIN project_updates e ON e.project_id = u.project_id AND e.id < u.id
         JOIN unified_jobs b ON b.id = e.id
         WHERE u.id = j.id AND b.status IN ('new', 'pending', 'waiting', 'running'))
+    AND NOT EXISTS (SELECT FROM jobs r JOIN jobs e ON e.job_template_id = r.job_template_id AND e.id <> r.id
+        JOIN unified_jobs b ON b.id = e.id
+        WHERE r.id = j.id AND NOT r.allow_simultaneous
+            AND (b.status IN ('waiting', 'running') OR b.status IN ('new', 'pending') AND b.id < j.id))
 ORDER BY j.id LIMIT $1 FOR UPDATE SKIP LOCKED
 `
 

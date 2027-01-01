@@ -17,6 +17,7 @@ import (
 const (
 	LaunchManual     = "manual"
 	LaunchDependency = "dependency" // 由等待它的 job 啟動
+	LaunchSync       = "sync"       // 只給一個 job 使用，不改變 project 的內容與狀態
 )
 
 // Update 是一次 project update。
@@ -28,6 +29,9 @@ type Update struct {
 	DefaultEnvironmentID *int64
 	// SCMRevision 是取得的 commit，成功之後才有。
 	SCMRevision string
+	// Sync 表示只給一個 job 使用（LaunchSync）。Requirements 與 SCMRevision 是它的快照的識別，只有 UpdateOf 回傳它們。
+	Sync         bool
+	Requirements string
 }
 
 // ListUpdates 回傳符合查詢（以 UpdateSchema 組成）的一頁 update。
@@ -64,10 +68,11 @@ func (s *Service) ListUpdates(ctx context.Context, q *query.Query, limit, offset
 // updateOf 回傳工作 j 的 update。
 func updateOf(ctx context.Context, conn store.Conn, j job.Job) (Update, error) {
 	r, err := db.New(conn).GetProjectUpdate(ctx, j.ID)
-	return Update{Job: j, ProjectID: r.ProjectID, SCMRevision: r.ScmRevision, DefaultEnvironmentID: r.DefaultEnvironmentID, Settings: Settings{
-		SCMType: r.ScmType, SCMURL: r.ScmUrl, SCMBranch: r.ScmBranch, SCMRefspec: r.ScmRefspec, SCMClean: r.ScmClean,
-		SCMDeleteOnUpdate: r.ScmDeleteOnUpdate, CredentialID: r.CredentialID, Timeout: r.Timeout,
-	}}, notFound(err)
+	return Update{Job: j, ProjectID: r.ProjectID, SCMRevision: r.ScmRevision, Sync: r.Sync, Requirements: r.Requirements,
+		DefaultEnvironmentID: r.DefaultEnvironmentID, Settings: Settings{
+			SCMType: r.ScmType, SCMURL: r.ScmUrl, SCMBranch: r.ScmBranch, SCMRefspec: r.ScmRefspec, SCMClean: r.ScmClean,
+			SCMDeleteOnUpdate: r.ScmDeleteOnUpdate, CredentialID: r.CredentialID, Timeout: r.Timeout,
+		}}, notFound(err)
 }
 
 // UpdateOf 回傳工作 j（類型是 job.TypeProjectUpdate）的 update。
@@ -89,29 +94,69 @@ var updateAudit = audit.Define(audit.TypeProjectUpdate, []audit.Field[Update]{
 
 // Launch 啟動使用者要求的 update 並記錄。p 必須是在交易 tx 中呼叫 Lock 的結果。
 func (s *Service) Launch(ctx context.Context, tx pgx.Tx, actor *int64, p Project) (Update, error) {
-	u, err := launch(ctx, tx, actor, p, LaunchManual)
+	u, err := launch(ctx, tx, actor, p, LaunchManual, nil)
 	if err != nil {
 		return Update{}, err
 	}
 	return u, recordUpdate(ctx, tx, actor, audit.Create, u, updateAudit.Values(u))
 }
 
-// launch 啟動 update，不記錄（ADR 0052）。p 要先鎖住：排程依 id 的順序執行同一個 project 的 update。
-func launch(ctx context.Context, tx pgx.Tx, actor *int64, p Project, launchType string) (Update, error) {
+// launch 啟動 update，不記錄（ADR 0052）。p 要先鎖住：排程依 id 的順序執行同一個 project 的 update。syncBranch 不是 nil 時是
+// LaunchSync 使用的 branch。
+func launch(ctx context.Context, tx pgx.Tx, actor *int64, p Project, launchType string, syncBranch *string) (Update, error) {
 	j, err := job.Create(ctx, tx, actor, job.Params{
 		Type: job.TypeProjectUpdate, Name: p.Name, Description: p.Description, LaunchType: launchType, OrganizationID: &p.OrganizationID,
 	})
 	if err != nil {
 		return Update{}, err
 	}
-	if err := db.New(tx).CreateProjectUpdate(ctx, db.CreateProjectUpdateParams{ID: j.ID, ProjectID: p.ID}); err != nil {
+	if err := db.New(tx).CreateProjectUpdate(ctx, db.CreateProjectUpdateParams{ID: j.ID, ProjectID: p.ID, SyncBranch: syncBranch}); err != nil {
 		return Update{}, err
 	}
 	if err := job.Start(ctx, tx, j.ID); err != nil {
 		return Update{}, err
 	}
 	j.Status = job.Pending
-	return Update{Job: j, ProjectID: p.ID, Settings: p.Settings, DefaultEnvironmentID: p.DefaultEnvironmentID}, nil
+	u := Update{Job: j, ProjectID: p.ID, Settings: p.Settings, DefaultEnvironmentID: p.DefaultEnvironmentID}
+	if syncBranch != nil {
+		u.SCMBranch, u.SCMDeleteOnUpdate, u.Sync = *syncBranch, false, true
+	}
+	return u, nil
+}
+
+// Sync 讓還沒啟動的工作 jobID 等待取得 branch 內容的 update，並回傳它。p 必須是在交易 tx 中呼叫 Lock 的結果。
+func (s *Service) Sync(ctx context.Context, tx pgx.Tx, actor *int64, p Project, branch string, jobID int64) (Update, error) {
+	u, err := launch(ctx, tx, actor, p, LaunchSync, &branch)
+	if err != nil {
+		return Update{}, err
+	}
+	return u, job.DependOn(ctx, tx, jobID, u.ID)
+}
+
+// Latest 是 project 最近一次的 update，不含 LaunchSync。
+type Latest struct {
+	ID     int64
+	Status job.Status
+}
+
+// LatestUpdate 回傳最近一次的 update，沒有時回傳 core.ErrNotFound。
+func LatestUpdate(ctx context.Context, conn store.Conn, projectID int64) (Latest, error) {
+	r, err := db.New(conn).LatestProjectUpdate(ctx, db.LatestProjectUpdateParams{ProjectID: projectID})
+	return Latest{ID: r.ID, Status: job.Status(r.Status)}, notFound(err)
+}
+
+// Latest 回傳 project 最近一次的 update，同 LatestUpdate。
+func (s *Service) Latest(ctx context.Context, projectID int64) (Latest, error) {
+	return LatestUpdate(ctx, s.conn, projectID)
+}
+
+// UpdateByID 回傳 update，不存在時回傳 core.ErrNotFound。
+func (s *Service) UpdateByID(ctx context.Context, id int64) (Update, error) {
+	j, err := job.Get(ctx, s.conn, id)
+	if err != nil {
+		return Update{}, err
+	}
+	return updateOf(ctx, s.conn, j)
 }
 
 // DependOnUpdate 讓還沒啟動的工作 jobID 等待 project 的 update，在啟動工作的交易中呼叫。scm_update_on_launch 沒有設定，或
@@ -133,7 +178,7 @@ func (s *Service) DependOnUpdate(ctx context.Context, tx pgx.Tx, actor *int64, p
 	case err == nil && status == job.Successful && last.Fresh:
 		return nil
 	}
-	u, err := launch(ctx, tx, actor, p, LaunchDependency)
+	u, err := launch(ctx, tx, actor, p, LaunchDependency, nil)
 	if err != nil {
 		return err
 	}
@@ -186,10 +231,12 @@ type Result struct {
 	Playbooks              []string
 }
 
-// SaveResult 在結束工作的交易 tx 中寫入 u 的結果，project 從這時開始使用新的內容。
+// SaveResult 在結束工作的交易 tx 中寫入 u 的結果，project 從這時開始使用新的內容（u.Sync 時不改變 project）。
 func SaveResult(ctx context.Context, tx pgx.Tx, u Update, r Result) error {
 	q := db.New(tx)
-	if err := q.SaveProjectUpdateResult(ctx, db.SaveProjectUpdateResultParams{ID: u.ID, ScmRevision: r.Revision}); err != nil {
+	if err := q.SaveProjectUpdateResult(ctx, db.SaveProjectUpdateResultParams{
+		ID: u.ID, ScmRevision: r.Revision, Requirements: r.Requirements,
+	}); err != nil || u.Sync {
 		return err
 	}
 	if r.Playbooks == nil {

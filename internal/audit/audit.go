@@ -48,6 +48,8 @@ const (
 	TypeExecutionEnvironment = "execution_environment"
 	TypeProject              = "project"
 	TypeProjectUpdate        = "project_update"
+	TypeJobTemplate          = "job_template"
+	TypeJob                  = "job"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。

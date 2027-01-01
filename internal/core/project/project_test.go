@@ -77,7 +77,7 @@ func (e *env) update(id int64, ch Changes) error {
 	return e.tx(func(ctx context.Context, tx pgx.Tx) error {
 		cur, err := e.svc.Lock(ctx, tx, id, ch)
 		if err == nil {
-			_, err = e.svc.Update(ctx, tx, nil, cur, ch)
+			_, err = e.svc.Update(ctx, tx, nil, cur, ch, nil)
 		}
 		return err
 	})

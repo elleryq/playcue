@@ -24,6 +24,13 @@ import (
 	"github.com/elleryq/playcue/internal/tempdir"
 )
 
+// 快照的頂層目錄：原始碼，以及安裝 requirements.yml 的結果（名稱同 AWX，沒有安裝時沒有這個目錄）。
+const (
+	SourceDir      = "project"
+	CollectionsDir = "requirements_collections"
+	RolesDir       = "requirements_roles"
+)
+
 // Key 是快照的識別。相同的 Key 內容相同，只產生一次。
 type Key struct {
 	ProjectID int64

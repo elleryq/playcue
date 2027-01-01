@@ -6,8 +6,9 @@ import (
 	"github.com/elleryq/playcue/internal/query"
 )
 
+// 只給一個 job 使用的 update（sync）不影響 project 的狀態（ADR 0053）。
 const (
-	updatesOf = "FROM project_updates pu JOIN unified_jobs pj ON pj.id = pu.id WHERE pu.project_id = {t}.id AND pj.status "
+	updatesOf = "FROM project_updates pu JOIN unified_jobs pj ON pj.id = pu.id WHERE pu.project_id = {t}.id AND NOT pu.sync AND pj.status "
 	active    = updatesOf + "IN ('new', 'pending', 'waiting', 'running') ORDER BY pu.id DESC LIMIT 1"
 	finished  = updatesOf + "IN ('successful', 'failed', 'error', 'canceled') ORDER BY pj.finished DESC, pu.id DESC LIMIT 1"
 

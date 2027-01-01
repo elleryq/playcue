@@ -36,6 +36,10 @@ const (
 	ProjectUse               = "Project Use"
 	ProjectUpdate            = "Project Update"
 	OrganizationProjectAdmin = "Organization Project Admin"
+
+	JobTemplateAdmin             = "JobTemplate Admin"
+	JobTemplateExecute           = "JobTemplate Execute"
+	OrganizationJobTemplateAdmin = "Organization JobTemplate Admin"
 )
 
 // directAssignmentSQL 是「使用者 user 在 contentType 的物件 object 上有內建角色 roles 之一的直接指派」

@@ -9,8 +9,10 @@ import (
 	"github.com/elleryq/playcue/internal/api/render"
 	"github.com/elleryq/playcue/internal/api/resource"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/job"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
+	"github.com/elleryq/playcue/internal/store/db"
 )
 
 // maxInstanceID 是 AWX Host.instance_id 的長度上限。
@@ -23,9 +25,10 @@ type host struct {
 	parent inventory.Counted
 	org    string // inventory 的組織名稱，給 named URL 使用
 	groups inventory.GroupSummary
+	recent []db.ListHostRecentJobsRow // 新的在前，只有看得到的 job
 }
 
-// hostJSON 是 AWX HostSerializer 的欄位與順序。還沒有 job，所以 last_job 等一律是 null。
+// hostJSON 是 AWX HostSerializer 的欄位與順序。
 type hostJSON struct {
 	ID                   int64       `json:"id"`
 	Type                 string      `json:"type"`
@@ -48,11 +51,33 @@ type hostJSON struct {
 }
 
 type hostSummary struct {
-	Inventory  *parentSummary `json:"inventory,omitempty"`
-	CreatedBy  *userSummary   `json:"created_by,omitempty"`
-	ModifiedBy *userSummary   `json:"modified_by,omitempty"`
-	Groups     hostGroups     `json:"groups"`
-	RecentJobs []struct{}     `json:"recent_jobs"`
+	Inventory          *parentSummary     `json:"inventory,omitempty"`
+	LastJob            *hostJobSummary    `json:"last_job,omitempty"`
+	LastJobHostSummary *hostResultSummary `json:"last_job_host_summary,omitempty"`
+	CreatedBy          *userSummary       `json:"created_by,omitempty"`
+	ModifiedBy         *userSummary       `json:"modified_by,omitempty"`
+	Groups             hostGroups         `json:"groups"`
+	RecentJobs         []hostRecentJob    `json:"recent_jobs"`
+}
+
+type hostJobSummary struct {
+	lastJobSummary
+	JobTemplateID   *int64  `json:"job_template_id,omitempty"`
+	JobTemplateName *string `json:"job_template_name,omitempty"`
+}
+
+type hostResultSummary struct {
+	ID     int64 `json:"id"`
+	Failed bool  `json:"failed"`
+}
+
+// hostRecentJob 的 name 是 job template 的名稱，已經刪除時是空字串。
+type hostRecentJob struct {
+	ID       int64      `json:"id"`
+	Name     string     `json:"name"`
+	Type     job.Type   `json:"type"`
+	Status   job.Status `json:"status"`
+	Finished *time.Time `json:"finished"`
 }
 
 type hostGroups struct {
@@ -176,30 +201,65 @@ func (s *Server) listHosts(ctx context.Context, q *query.Query, limit, offset in
 	if err != nil {
 		return nil, err
 	}
+	// 看得到 host 的人不一定看得到 job，範圍與 jobs 的 Visible 相同。
+	visible, err := s.RBAC.AccessibleIDs(ctx, currentUser(ctx), rbac.ViewJobTemplate)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.New(s.DB).ListHostRecentJobs(ctx, db.ListHostRecentJobsParams{
+		Ids: ids, AllJobs: visible.All, TemplateIds: visible.Objects, OrganizationIds: visible.Parents,
+	})
+	if err != nil {
+		return nil, err
+	}
+	recent := map[int64][]db.ListHostRecentJobsRow{}
+	for _, r := range rows {
+		recent[r.HostID] = append(recent[r.HostID], r)
+	}
 	out := make([]host, len(items))
 	for i, h := range items {
-		out[i] = host{Host: h, Common: cs[i], parent: invs[h.InventoryID], org: orgs[h.InventoryID], groups: groups[h.ID]}
+		out[i] = host{Host: h, Common: cs[i], parent: invs[h.InventoryID], org: orgs[h.InventoryID], groups: groups[h.ID], recent: recent[h.ID]}
 	}
 	return out, nil
 }
 
 func renderHost(c *resource.Context, h host) any {
 	rel := related(c, "hosts", resource.NamedURL([]string{h.Name}, []string{h.parent.Name}, []string{h.org}), h.CreatedByID, h.ModifiedByID)
-	rel = append(rel, sub(c, "hosts", h.ID, "variable_data", "groups", "all_groups", "activity_stream")...)
+	rel = append(rel, sub(c, "hosts", h.ID, "variable_data", "groups", "all_groups", "job_events", "job_host_summaries", "activity_stream")...)
 	rel = append(rel, link{"inventory", c.URL("inventories", h.InventoryID)})
 	groups := hostGroups{Count: h.groups.Total, Results: []activityObject{}}
 	for _, g := range h.groups.Groups {
 		groups.Results = append(groups.Results, activityObject{g.ID, g.Name})
 	}
-	return hostJSON{
+	out := hostJSON{
 		ID: h.ID, Type: "host", URL: c.URL("hosts", h.ID), Related: rel,
 		SummaryFields: hostSummary{
 			Inventory: summarizeInventory(h.parent), CreatedBy: h.CreatedBy, ModifiedBy: h.ModifiedBy,
-			Groups: groups, RecentJobs: []struct{}{},
+			Groups: groups, RecentJobs: []hostRecentJob{},
 		},
 		Created: h.Created, Modified: h.Modified, Name: h.Name, Description: h.Description,
 		Inventory: h.InventoryID, Enabled: h.Enabled, InstanceID: h.InstanceID, Variables: h.Variables,
 	}
+	for i, r := range h.recent {
+		name := ""
+		if r.TemplateName != nil {
+			name = *r.TemplateName
+		}
+		out.SummaryFields.RecentJobs = append(out.SummaryFields.RecentJobs, hostRecentJob{r.ID, name, job.TypeJob, job.Status(r.Status), r.Finished})
+		if i > 0 {
+			continue
+		}
+		out.HasActiveFailures, out.LastJob, out.LastJobHostSummary = r.HostFailed, &r.ID, &r.SummaryID
+		out.Related = append(out.Related, link{"last_job", c.URL("jobs", r.ID)}, link{"last_job_host_summary", c.URL("job_host_summaries", r.SummaryID)})
+		out.SummaryFields.LastJob = &hostJobSummary{
+			lastJobSummary: lastJobSummary{
+				objectSummary: objectSummary{r.ID, r.Name, r.Description}, Finished: r.Finished, Status: job.Status(r.Status), Failed: r.Failed, CanceledOn: r.CanceledOn,
+			},
+			JobTemplateID: r.TemplateID, JobTemplateName: r.TemplateName,
+		}
+		out.SummaryFields.LastJobHostSummary = &hostResultSummary{r.SummaryID, r.HostFailed}
+	}
+	return out
 }
 
 func hostInput(p *resource.Payload) inventory.HostChanges {

@@ -123,7 +123,7 @@ runner-compat:
     - .venv/bin/pip install --quiet "ansible-runner==${ANSIBLE_RUNNER_VERSION}" "ansible-core==${ANSIBLE_CORE_VERSION}"
     - export PATH="$CI_PROJECT_DIR/.venv/bin:$PATH"
     # 只列出有 TestCompat* 的套件：./internal/executor/... 會另外編譯 receptor（數分鐘），但沒有測試可以執行。
-    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/ ./internal/jobcontrol/ ./internal/projectupdate/
+    - go test -count=1 -run Compat -v ./internal/runner/ ./internal/executor/executortest/ ./internal/jobcontrol/ ./internal/jobrun/ ./internal/projectupdate/
 
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
 # collection 以 alai 安裝，版本固定在 alai.lock；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。

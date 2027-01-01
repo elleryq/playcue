@@ -21,9 +21,11 @@ type SubView[P any] struct {
 	Update func(ctx context.Context, parent P, p *Payload) (any, error)
 	// Post 處理 POST，例如啟動或取消工作，成功時回 202；nil 時不提供。不讀取請求的內容。
 	Post func(ctx context.Context, c *Context, parent P) (*Accepted, error)
+	// Launch 處理 POST，同 Post，但讀取請求的內容，成功時回 201，例如以 job template 啟動 job。不能與 Post 同時設定。
+	Launch func(ctx context.Context, c *Context, parent P, p *Payload) (*Accepted, error)
 }
 
-// Accepted 是 SubView.Post 的結果。
+// Accepted 是 SubView.Post 與 Launch 的結果。
 type Accepted struct {
 	// Location 是新的工作的網址，空字串時沒有這個 header。
 	Location string
@@ -67,9 +69,21 @@ func RegisterSubView[P any](mux *http.ServeMux, a *API, prefix string, v *SubVie
 		})
 		m[http.MethodPut], m[http.MethodPatch] = update, update
 	}
-	if v.Post != nil {
+	if v.Post != nil || v.Launch != nil {
 		m[http.MethodPost] = handle(func(w http.ResponseWriter, r *http.Request, parent P) (any, error) {
-			out, err := v.Post(r.Context(), &Context{Prefix: prefix}, parent)
+			c, status := &Context{Request: r, Prefix: prefix}, http.StatusAccepted
+			var out *Accepted
+			var err error
+			if v.Launch != nil {
+				p := a.readPayload(w, r, false)
+				if p == nil {
+					return nil, nil
+				}
+				status = http.StatusCreated
+				out, err = v.Launch(r.Context(), c, parent, p)
+			} else {
+				out, err = v.Post(r.Context(), c, parent)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -77,9 +91,9 @@ func RegisterSubView[P any](mux *http.ServeMux, a *API, prefix string, v *SubVie
 				w.Header().Set("Location", out.Location)
 			}
 			if out.Body == nil {
-				w.WriteHeader(http.StatusAccepted)
+				w.WriteHeader(status)
 			} else {
-				render.JSON(w, http.StatusAccepted, out.Body)
+				render.JSON(w, status, out.Body)
 			}
 			return nil, nil
 		})

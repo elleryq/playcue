@@ -39,6 +39,8 @@ var paths = map[string]string{
 	audit.TypeExecutionEnvironment: "execution_environments",
 	audit.TypeProject:              "projects",
 	audit.TypeProjectUpdate:        "project_updates",
+	audit.TypeJobTemplate:          "job_templates",
+	audit.TypeJob:                  "jobs",
 }
 
 // ref 是紀錄中的一個物件。

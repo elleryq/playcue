@@ -15,6 +15,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/jobtemplate"
 	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/query"
@@ -42,7 +43,9 @@ type Server struct {
 	Environments *executionenv.Service
 	// Projects 是 project 與 project update 的讀寫（ADR 0052）。
 	Projects *project.Service
-	Logger   *slog.Logger
+	// JobTemplates 是 job template 與 job 的讀寫（ADR 0053）。
+	JobTemplates *jobtemplate.Service
+	Logger       *slog.Logger
 
 	api *resource.API
 	ops *identityapi.Service
@@ -71,9 +74,10 @@ func (s *Server) Register(mux *http.ServeMux, prefix string) {
 	s.registerTokens(mux, prefix, users)
 	s.registerCredentials(mux, prefix, creds, orgs, teams, users)
 	activity := s.registerActivity(mux, prefix, orgs, teams, users, creds)
-	s.registerInventories(mux, prefix, orgs, activity)
+	invs, hosts, groups := s.registerInventories(mux, prefix, orgs, activity)
 	s.registerEEs(mux, prefix, orgs, activity)
 	s.registerProjects(mux, prefix, orgs, activity)
+	s.registerJobTemplates(mux, prefix, jobParents{orgs, creds, invs, hosts, groups}, activity)
 	(&rbacapi.Server{API: s.api, Ops: s.ops, ObjectDescription: true}).Register(mux, prefix)
 	(&settingsapi.Server{API: s.api, Ops: s.ops, Settings: s.Settings, Environments: s.Environments}).Register(mux, prefix)
 

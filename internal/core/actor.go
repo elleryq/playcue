@@ -34,6 +34,8 @@ var actorConstraints = map[string]bool{
 	"execution_environments_modified_by_id_fkey": true,
 	"projects_created_by_id_fkey":                true,
 	"projects_modified_by_id_fkey":               true,
+	"job_templates_created_by_id_fkey":           true,
+	"job_templates_modified_by_id_fkey":          true,
 	"tokens_created_by_id_fkey":                  true,
 	"tokens_modified_by_id_fkey":                 true,
 }

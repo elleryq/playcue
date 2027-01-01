@@ -15,6 +15,7 @@ const (
 
 	TypeExecutionEnvironment = "execution_environment"
 	TypeProject              = "project"
+	TypeJobTemplate          = "job_template"
 )
 
 // PlatformAuditor 是內建的全域角色，擁有所有物件的 view permission。
@@ -57,6 +58,13 @@ const (
 	UseProject    = "use_project"
 	// UpdateProject 是啟動 project update。
 	UpdateProject = "update_project"
+
+	// 沒有 add：建立 job template 需要的是 project 的 use（ADR 0053）。
+	ViewJobTemplate   = "view_job_template"
+	ChangeJobTemplate = "change_job_template"
+	DeleteJobTemplate = "delete_job_template"
+	// ExecuteJobTemplate 是啟動 job。
+	ExecuteJobTemplate = "execute_job_template"
 )
 
 // resourceType 是一種 RBAC 物件。父資源上的角色涵蓋子資源（ADR 0025）。
@@ -75,6 +83,8 @@ type resourceType struct {
 	// actions 是 add 以外的動作。add_<name> 由父資源上的角色（或全域）授予。沒有 view 的類型看得到父物件就看得到，
 	// 沒有父物件的所有人都看得到（AWX 的 execution environment，見 viewableSQL）。
 	actions []string
+	// noAdd 表示沒有 add_<name>，能不能建立由其他物件的 permission 決定。
+	noAdd bool
 }
 
 // types 是所有的 RBAC 物件類型。新增時也要在資料表加上刪除指派的 trigger，
@@ -108,6 +118,12 @@ var types = map[string]*resourceType{
 		name: TypeProject, service: "awx", table: "projects", parent: TypeOrganization, parentColumn: "organization_id",
 		actions: []string{"view", "change", "delete", "use", "update"},
 	},
+	// job 的權限來自 job template，template 刪除後由組織決定（ADR 0053）。
+	TypeJobTemplate: {
+		name: TypeJobTemplate, model: "jobtemplate", service: "awx", table: "job_templates",
+		parent: TypeOrganization, parentColumn: "organization_id",
+		actions: []string{"view", "change", "delete", "execute"}, noAdd: true,
+	},
 }
 
 // modelName 是 API 中的名稱。
@@ -125,7 +141,9 @@ func (t *resourceType) viewPermission() string {
 }
 
 // typeOrder 是列出資源類型的順序。
-var typeOrder = []string{TypeOrganization, TypeTeam, TypeCredential, TypeInventory, TypeExecutionEnvironment, TypeProject}
+var typeOrder = []string{
+	TypeOrganization, TypeTeam, TypeCredential, TypeInventory, TypeExecutionEnvironment, TypeProject, TypeJobTemplate,
+}
 
 // ContentTypes 回傳所有的資源類型。
 func ContentTypes() []string { return slices.Clone(typeOrder) }
@@ -133,13 +151,16 @@ func ContentTypes() []string { return slices.Clone(typeOrder) }
 // ValidContentType 回傳 name 是否為資源類型。
 func ValidContentType(name string) bool { return types[name] != nil }
 
-// Permissions 回傳資源類型的所有 permission，含 add_<type>。
+// Permissions 回傳資源類型的所有 permission，含 add_<type>（有的話）。
 func Permissions(contentType string) []string {
 	t := types[contentType]
 	if t == nil {
 		return nil
 	}
-	perms := []string{"add_" + t.name}
+	var perms []string
+	if !t.noAdd {
+		perms = append(perms, "add_"+t.name)
+	}
 	for _, a := range t.actions {
 		perms = append(perms, a+"_"+t.name)
 	}
@@ -156,7 +177,7 @@ func permissionType(perm string) *resourceType {
 	if t == nil {
 		return nil
 	}
-	if action == "add" || slices.Contains(t.actions, action) {
+	if (action == "add" && !t.noAdd) || slices.Contains(t.actions, action) {
 		return t
 	}
 	return nil
@@ -335,6 +356,18 @@ func ManagedRoles() []ManagedRole {
 		{
 			OrganizationProjectAdmin, "Has all permissions to projects within an organization",
 			TypeOrganization, sorted(append(Permissions(TypeProject), ViewOrganization)),
+		},
+		{
+			JobTemplateAdmin, "Has all permissions to a single job template",
+			TypeJobTemplate, sorted(AllowedPermissions(TypeJobTemplate)[TypeJobTemplate]),
+		},
+		{
+			JobTemplateExecute, "Has execute permissions to a single job template",
+			TypeJobTemplate, sorted([]string{ViewJobTemplate, ExecuteJobTemplate}),
+		},
+		{
+			OrganizationJobTemplateAdmin, "Has all permissions to job templates within an organization",
+			TypeOrganization, sorted(append(Permissions(TypeJobTemplate), ViewOrganization)),
 		},
 	}
 }

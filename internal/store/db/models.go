@@ -158,6 +158,40 @@ type Inventory struct {
 	ModifiedByID                 *int64
 }
 
+type Job struct {
+	ID                     int64
+	JobTemplateID          *int64
+	JobType                string
+	InventoryID            *int64
+	ProjectID              *int64
+	ProjectUpdateID        *int64
+	ProjectSync            bool
+	Playbook               string
+	ScmBranch              string
+	RequestedEnvironmentID *int64
+	Forks                  int32
+	HostLimit              string
+	Verbosity              int32
+	ExtraVars              string
+	JobTags                string
+	SkipTags               string
+	StartAtTask            string
+	ForceHandlers          bool
+	BecomeEnabled          bool
+	DiffMode               bool
+	AllowSimultaneous      bool
+	Timeout                int32
+	Prompts                json.RawMessage
+	CredentialCount        int32
+	ScmRevision            string
+	Artifacts              json.RawMessage
+}
+
+type JobCredential struct {
+	JobID        int64
+	CredentialID int64
+}
+
 type JobEvent struct {
 	ID         int64
 	JobID      int64
@@ -199,6 +233,58 @@ type JobHostSummary struct {
 	Failed    bool
 	Created   time.Time
 	Modified  time.Time
+}
+
+type JobPassword struct {
+	JobID int64
+	Data  string
+}
+
+type JobTemplate struct {
+	ID                              int64
+	Name                            string
+	Description                     string
+	OrganizationID                  int64
+	JobType                         string
+	InventoryID                     *int64
+	ProjectID                       *int64
+	Playbook                        string
+	ScmBranch                       string
+	ExecutionEnvironmentID          *int64
+	Forks                           int32
+	HostLimit                       string
+	Verbosity                       int32
+	ExtraVars                       string
+	JobTags                         string
+	SkipTags                        string
+	StartAtTask                     string
+	ForceHandlers                   bool
+	BecomeEnabled                   bool
+	DiffMode                        bool
+	AllowSimultaneous               bool
+	Timeout                         int32
+	AskScmBranchOnLaunch            bool
+	AskDiffModeOnLaunch             bool
+	AskVariablesOnLaunch            bool
+	AskLimitOnLaunch                bool
+	AskTagsOnLaunch                 bool
+	AskSkipTagsOnLaunch             bool
+	AskJobTypeOnLaunch              bool
+	AskVerbosityOnLaunch            bool
+	AskInventoryOnLaunch            bool
+	AskCredentialOnLaunch           bool
+	AskExecutionEnvironmentOnLaunch bool
+	AskForksOnLaunch                bool
+	AskTimeoutOnLaunch              bool
+	Created                         time.Time
+	Modified                        time.Time
+	CreatedByID                     *int64
+	ModifiedByID                    *int64
+}
+
+type JobTemplateCredential struct {
+	JobTemplateID int64
+	CredentialID  int64
 }
 
 type Organization struct {
@@ -265,6 +351,8 @@ type ProjectUpdate struct {
 	DefaultEnvironmentID *int64
 	Timeout              int32
 	ScmRevision          string
+	Sync                 bool
+	Requirements         string
 }
 
 type ProjectUpdateEvent struct {

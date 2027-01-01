@@ -21,16 +21,18 @@ import (
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/jobcontrol"
+	"github.com/elleryq/playcue/internal/overlay"
 	"github.com/elleryq/playcue/internal/runner"
 	"github.com/elleryq/playcue/internal/settings"
+	"github.com/elleryq/playcue/internal/snapshot"
 	"github.com/elleryq/playcue/internal/tempdir"
 )
 
-// 快照的頂層目錄。後兩個的名稱同 AWX，也是 artifacts 中安裝結果的目錄。
+// 快照的頂層目錄。後兩個也是 artifacts 中安裝結果的目錄。
 const (
-	sourceDir      = "project"
-	collectionsDir = "requirements_collections"
-	rolesDir       = "requirements_roles"
+	sourceDir      = snapshot.SourceDir
+	collectionsDir = snapshot.CollectionsDir
+	rolesDir       = snapshot.RolesDir
 )
 
 //go:embed install.yml
@@ -59,28 +61,24 @@ func (u *update) install(ctx context.Context) (*jobcontrol.Prepared, error) {
 		if injected, err = credential.Inject(u.cred); err != nil {
 			return nil, err
 		}
-		for _, field := range []string{"ssh_key_data", "ssh_key_unlock"} {
-			if v := u.cred.Get(field); v != "" {
-				secrets = append(secrets, v)
-			}
-		}
+		secrets = append(secrets, u.cred.Secrets()...)
 	}
 
-	playbook := fileDir{"install.yml": installPlaybook}
+	playbook := overlay.Files{"install.yml": {Data: installPlaybook}}
 	if u.hosts != "" {
-		playbook["known_hosts"] = []byte(u.hosts)
+		playbook["known_hosts"] = overlay.File{Data: []byte(u.hosts)}
 	}
-	envFiles := fileDir{"extravars": vars}
+	envFiles := overlay.Files{"extravars": {Data: vars}}
 	for name, data := range injected.Files {
 		dir, base := path.Split(name)
 		if dir != "env/" {
 			return nil, fmt.Errorf("unexpected credential file %s", name)
 		}
-		envFiles[base] = data
+		envFiles[base] = overlay.File{Data: data}
 	}
-	content := overlay{
+	content := overlay.FS{
 		"source": u.source, "project": playbook, "env": envFiles,
-		"inventory": fileDir{"hosts": []byte("localhost ansible_connection=local ansible_python_interpreter=\"{{ ansible_playbook_python }}\"\n")},
+		"inventory": overlay.Files{"hosts": {Data: []byte("localhost ansible_connection=local ansible_python_interpreter=\"{{ ansible_playbook_python }}\"\n")}},
 	}
 
 	kwargs := maps.Clone(params.Kwargs)
@@ -169,7 +167,7 @@ func (u *update) store(ctx context.Context, zr *zip.Reader) error {
 		}
 		return err
 	}
-	content := overlay{sourceDir: u.source}
+	content := overlay.FS{sourceDir: u.source}
 	for _, name := range []string{collectionsDir, rolesDir} {
 		if _, err := root.Lstat(name); errors.Is(err, fs.ErrNotExist) {
 			continue

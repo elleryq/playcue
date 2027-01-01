@@ -181,6 +181,13 @@ func (s *Service) Delete(ctx context.Context, tx pgx.Tx, actor *int64, i Invento
 
 func remove(ctx context.Context, tx pgx.Tx, actor *int64, i Inventory) error {
 	q := db.New(tx)
+	jobs, err := q.ListActiveInventoryJobs(ctx, i.ID)
+	if err != nil {
+		return err
+	}
+	if len(jobs) > 0 {
+		return core.JobsActive(audit.TypeJob, jobs)
+	}
 	n, err := q.CountInventoryContents(ctx, i.ID)
 	if err != nil {
 		return err

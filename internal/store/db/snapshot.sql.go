@@ -110,6 +110,9 @@ DELETE FROM project_snapshots WHERE id IN (
     WHERE (s.n > $1::bigint OR NOT s.active) AND s.last_used < now() - interval '1 day'
         AND NOT EXISTS (SELECT FROM projects j JOIN project_snapshots c
             ON c.project_id = j.id AND c.revision = j.scm_revision AND c.requirements = j.requirements AND c.active WHERE c.id = s.id)
+        AND NOT EXISTS (SELECT FROM jobs r JOIN unified_jobs a ON a.id = r.id JOIN project_updates u ON u.id = r.project_update_id
+            JOIN project_snapshots c ON c.project_id = u.project_id AND c.revision = u.scm_revision AND c.requirements = u.requirements
+            WHERE c.id = s.id AND a.status IN ('new', 'pending', 'waiting', 'running'))
     ORDER BY s.id LIMIT $2::bigint
 ) AND last_used < now() - interval '1 day'
 `
@@ -119,7 +122,7 @@ type PruneSnapshotsParams struct {
 	Batch int64
 }
 
-// 每個 project 保留目前使用的、最近使用的 @keep 個，以及最近一天內使用過的。超過一天還沒啟用的是 update 中斷時留下的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
+// 每個 project 保留目前使用的、還沒結束的 job 要使用的、最近使用的 @keep 個，以及最近一天內使用過的。超過一天還沒啟用的是 update 中斷時留下的。每次最多刪除 @batch 個：每個 large object 佔用一個 lock。
 func (q *Queries) PruneSnapshots(ctx context.Context, arg PruneSnapshotsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, pruneSnapshots, arg.Keep, arg.Batch)
 	if err != nil {

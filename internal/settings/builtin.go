@@ -171,6 +171,50 @@ func NewDefaultRegistry() *Registry {
 			Help: "Host keys in known_hosts format that are accepted when project updates connect to git servers over SSH. " +
 				"When empty, any host key is accepted.",
 		},
+		// 執行 job（ADR 0053）。名稱、預設值與說明沿用 AWX。
+		Definition{
+			Key:      AllowJinjaInExtraVars,
+			Category: CategoryJobs,
+			Type:     String,
+			Default:  JinjaTemplate,
+			Choices:  []string{JinjaAlways, JinjaNever, JinjaTemplate},
+			// 設定成 never 時，不能因為值不合格而放寬。
+			NoFallback: true,
+			Label:      "When can extra variables contain Jinja templates?",
+			Help: "Ansible allows variable substitution via the Jinja2 templating language for --extra-vars. This poses a potential " +
+				"security risk where users with the ability to specify extra vars at job launch time can use Jinja2 templates to run " +
+				"arbitrary Python. It is recommended that this value be set to \"template\" or \"never\".",
+		},
+		Definition{
+			Key:      MaxForks,
+			Category: CategoryJobs,
+			Type:     Int,
+			Default:  int64(200),
+			Min:      new(int64(0)),
+			Max:      new(int64(math.MaxInt32)),
+			Label:    "Maximum number of forks per job",
+			Help:     "Saving a Job Template with more than this number of forks will result in an error. When set to 0, no limit is applied.",
+		},
+		Definition{
+			Key:      DefaultJobTimeout,
+			Category: CategoryJobs,
+			Type:     Int,
+			Default:  int64(0),
+			Min:      new(int64(0)),
+			Max:      new(int64(math.MaxInt32)),
+			Label:    "Default Job Timeout",
+			Help: "Maximum time in seconds to allow jobs to run. Use value of 0 to indicate that no timeout should be imposed. " +
+				"A timeout set on an individual job template will override this.",
+		},
+		Definition{
+			Key:      TaskEnv,
+			Category: CategoryJobs,
+			Type:     Object,
+			Default:  map[string]any{},
+			Check:    checkEnvironment,
+			Label:    "Extra Environment Variables",
+			Help:     "Additional environment variables set for playbook runs. The values are not encrypted; do not store secrets here.",
+		},
 		// 驗證（ADR 0024）。名稱、範圍與說明沿用 AWX。
 		Definition{
 			Key:      "SESSION_COOKIE_AGE",
@@ -297,6 +341,21 @@ const (
 	GalaxyTaskEnv               = "GALAXY_TASK_ENV"
 	DefaultProjectUpdateTimeout = "DEFAULT_PROJECT_UPDATE_TIMEOUT"
 	ProjectSSHKnownHosts        = "PROJECT_SSH_KNOWN_HOSTS"
+)
+
+// 執行 job 的設定（ADR 0053）。
+const (
+	AllowJinjaInExtraVars = "ALLOW_JINJA_IN_EXTRA_VARS"
+	MaxForks              = "MAX_FORKS"
+	DefaultJobTimeout     = "DEFAULT_JOB_TIMEOUT"
+	TaskEnv               = "AWX_TASK_ENV"
+)
+
+// AllowJinjaInExtraVars 的值：都可以使用 Jinja2、都不可以、只有 job template 定義的可以。
+const (
+	JinjaAlways   = "always"
+	JinjaNever    = "never"
+	JinjaTemplate = "template"
 )
 
 // checkEnvironment 檢查環境變數的名稱與值，值只能是字串。

@@ -19,6 +19,7 @@ import (
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/identity/password"
 	"github.com/elleryq/playcue/internal/core/inventory"
+	"github.com/elleryq/playcue/internal/core/jobtemplate"
 	"github.com/elleryq/playcue/internal/core/project"
 	"github.com/elleryq/playcue/internal/core/rbac"
 	"github.com/elleryq/playcue/internal/secret"
@@ -130,6 +131,7 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) (err error) {
 		Inventories:  inventory.New(pool),
 		Environments: executionenv.New(pool, creds, st),
 		Projects:     project.New(pool),
+		JobTemplates: jobtemplate.New(pool, keys, st),
 		Limiter:      limiter,
 		DB:           pool,
 		Logger:       logger,
