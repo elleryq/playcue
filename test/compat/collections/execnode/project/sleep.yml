@@ -1,0 +1,8 @@
+---
+- name: 執行到被取消為止
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: 等待
+      ansible.builtin.command: sleep 300
+      changed_when: false

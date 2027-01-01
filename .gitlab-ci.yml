@@ -127,12 +127,23 @@ runner-compat:
 
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
 # collection 以 alai 安裝，版本固定在 alai.lock；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
+# 最後啟動 worker，以 job.yml 執行 job（#66）：執行節點是以 awx-ee 執行的 service，不經 podman，所以不需要 privileged。
 collection-compat:
   stage: test
   tags:
     - docker
   services:
     - *postgres
+    # service 在取得原始碼之前就啟動，所以等 script 建立這個 job 的標記（專案目錄也掛載在 service 中）。
+    - name: quay.io/ansible/awx-ee:latest
+      alias: exec
+      command:
+        - sh
+        - -c
+        - >-
+          until [ -e "$CI_PROJECT_DIR/.exec-node/start-$CI_JOB_ID" ]; do sleep 1; done;
+          exec sh "$CI_PROJECT_DIR/test/compat/collections/execnode/start.sh" "$CI_PROJECT_DIR/.exec-node"
+          >"$CI_PROJECT_DIR/.exec-node/exec.log" 2>&1
   variables:
     POSTGRES_DB: playcue
     POSTGRES_USER: playcue
@@ -147,6 +158,7 @@ collection-compat:
     PLAYCUE_COMPAT_USERNAME: admin
     # 只在這個 job 的暫時環境中使用。
     PLAYCUE_COMPAT_PASSWORD: compat-admin-password
+    PLAYCUE_COMPAT_SCM_URL: http://exec:8000/cgi-bin/git/project.git
   cache:
     - key:
         files:
@@ -167,6 +179,8 @@ collection-compat:
       # 測試失敗時也保存；內容不足時 run.sh 會重新下載。
       when: always
   script:
+    # 執行節點以其他使用者執行，要能寫入這個目錄。
+    - mkdir -m 777 .exec-node && touch ".exec-node/start-$CI_JOB_ID"
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
     - python3 -m venv .venv
     - .venv/bin/pip install --quiet "ansible-core==${ANSIBLE_CORE_VERSION}" "requests==${REQUESTS_VERSION}" "alai-sh==${ALAI_VERSION}"
@@ -180,12 +194,22 @@ collection-compat:
     # 迴圈逾時也會成功結束，這裡再確認一次；啟動失敗時把 log 輸出到 job log。
     - curl -sf -o /dev/null "$PLAYCUE_COMPAT_URL/api/gateway/v1/" || { cat playcue.log; exit 1; }
     - test/compat/collections/run.sh
+    # platform 與 awx 在沒有 worker 時測試（job 停在 pending），之後才啟動 worker。
+    - for i in $(seq 60); do [ -e .exec-node/ready ] && break; sleep 1; done
+    - test -e .exec-node/ready
+    - export PLAYCUE_RECEPTOR_PEERS=exec:27199 PLAYCUE_EXECUTION_NODES=exec=1
+    - export PLAYCUE_RECEPTOR_CA_CERT_FILE=.exec-node/ca.crt PLAYCUE_RECEPTOR_SIGNING_KEY_FILE=.exec-node/work_private.pem
+    - export PLAYCUE_RECEPTOR_CERT_FILE=.exec-node/playcue.crt PLAYCUE_RECEPTOR_KEY_FILE=.exec-node/playcue.key
+    - ./bin/playcue serve --role worker --node-name playcue >playcue-worker.log 2>&1 &
+    - test/compat/collections/run.sh job
   after_script:
-    - if [ "$CI_JOB_STATUS" != success ]; then tail -n 50 playcue.log; fi
+    - if [ "$CI_JOB_STATUS" != success ]; then tail -n 50 playcue.log playcue-worker.log .exec-node/exec.log; fi
   artifacts:
     when: always
     paths:
       - playcue.log
+      - playcue-worker.log
+      - .exec-node/exec.log
     expire_in: 1 week
 
 build:
