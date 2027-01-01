@@ -177,7 +177,7 @@
             - name: 檢查 job
               vars:
                 detail: "{{ results.results[0].json }}"
-                hosts: "{{ results.results[1].json.results }}"
+                host_results: "{{ results.results[1].json.results }}"
                 events: "{{ results.results[2].json }}"
                 output: "{{ results.results[3].json.content }}"
               ansible.builtin.assert:
@@ -192,9 +192,9 @@
                   - detail.scm_revision == project_detail.json.scm_revision
                   - detail.artifacts.compat == 'done'
                   - detail.summary_fields.created_by.username == playcue_admin_username
-                  - hosts | map(attribute='host_name') | list == [p ~ '-h1', p ~ '-h2']
-                  - hosts | map(attribute='changed') | list == [1, 1]
-                  - hosts | rejectattr('failed') | length == 2
+                  - host_results | map(attribute='host_name') | list == [p ~ '-h1', p ~ '-h2']
+                  - host_results | map(attribute='changed') | list == [1, 1]
+                  - host_results | rejectattr('failed') | length == 2
                   # assert、debug、command 各兩台，set_stats 一台。
                   - events.count == 7
                   - output is search('hello from ' ~ p ~ '-h1')
