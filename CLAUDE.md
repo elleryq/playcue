@@ -74,7 +74,7 @@ CI（`.gitlab-ci.yml`）：`lint`、`sqlc`（`make sqlc-check`）、`test`、`ru
   - `user create`（`--superuser` 建立第一個管理員）和 `migrate` 一樣是一次性的指令，schema 不是最新時拒絕執行；密碼從 `PLAYCUE_USER_PASSWORD` 或 `_FILE` 讀取，沒有密碼時拒絕執行。
   - `--encryption-keys`（`PLAYCUE_ENCRYPTION_KEYS`）是加密機密欄位的金鑰（ADR 0043），`serve` 沒有金鑰或少了資料庫登記的金鑰時拒絕啟動。`secret reencrypt` 是更換金鑰的步驟，新增存放密文的資料表時要加入 `cmd/playcue/secret.go` 的 `reencrypt`。
   - `serve` 的 `api`、`all` 角色在 `--listen`（預設 `:8080`）提供 HTTP API；`worker` 不開 HTTP。`--node-name` 預設為 hostname。`worker`、`all` 角色登記自己並更新心跳（`internal/worker`），並參加負責者選舉；負責者執行 `runLeader`（處理失聯的 worker，分批刪除過期的 session、token、驗證失敗的計數，以及超過保留天數的稽核紀錄與工作，ADR 0042、0049）。同一時間只需要一個副本做的工作加在 `runLeader` 中（`worker.go`）。`--receptor-*` 與 `--execution-nodes` 有設定時，worker 加入 mesh、排程並執行工作（ADR 0047）；mesh 節點自行停止時行程以錯誤結束。`--max-git-operations`（預設 2）限制每個 worker 同時執行的 git 子行程，每個的記憶體上限是 1 GiB。值是路徑的環境變數以 `_FILE` 結尾，與上面的 `<ENV>_FILE` 無關。`--session-cookie-secure`（預設 true）決定 session cookie 是否帶 `Secure`。`ReadTimeout` 為 1 分鐘（ADR 0032）。
-- `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Node`／`X-API-Time` 標頭。
+- `internal/api/`：`NewHandler` 組裝 `http.ServeMux` 並加上 AWX 的 `X-API-Product-Name`（`Playcue`，不送版本，ADR 0054）、`X-API-Node`、`X-API-Time` 標頭。
   - 每個請求先經過驗證器鏈（`withAuth`，ADR 0024），結果以 `auth.NewContext` 放進 context，是否放行由 endpoint 決定。401 的 `WWW-Authenticate` 與說明依前綴而不同（`endpoint.WithChallenge`）：controller API 與 AWX 相同，gateway API 為 `Session`。
   - `/api/login/`、`/api/logout/`（也掛在 `/api/controller/`）是 session 的登入登出，不是 DRF 的 view，不經過 endpoint 的驗證檢查；登入與 POST 登出自行檢查 CSRF。
   - `gateway/`：gateway API（`/api/gateway/v1/`）的身分端點（ADR 0026）：根路徑（匿名）、`users/`、`organizations/`、`teams/`、`organizations/<id>/teams/`、`me/`、`session/`；`login/`、`logout/` 與 `/api/login/` 共用 `api` 套件的處理（gateway 的 GET `login/` 回 200 `{}`）。
