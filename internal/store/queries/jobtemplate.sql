@@ -1,14 +1,20 @@
 -- job template 與 job（internal/core/jobtemplate、ADR 0053）。列表查詢以 internal/query 組成，不在這裡。
 
 -- name: ListActiveCredentialJobs :many
--- 還沒結束、使用這個 credential 的 job；要先鎖住 credential。
-SELECT j.id FROM unified_jobs j JOIN job_credentials c ON c.job_id = j.id
-WHERE c.credential_id = @credential_id AND j.status IN ('new', 'pending', 'waiting', 'running') ORDER BY j.id;
+-- 還沒結束、使用這個 credential 的 job 與 ad hoc command；要先鎖住 credential。
+SELECT j.id, j.type FROM unified_jobs j
+WHERE j.status IN ('new', 'pending', 'waiting', 'running') AND (
+    j.id IN (SELECT c.job_id FROM job_credentials c WHERE c.credential_id = @credential_id::bigint)
+    OR j.id IN (SELECT a.id FROM ad_hoc_commands a WHERE a.credential_id = @credential_id::bigint))
+ORDER BY j.id;
 
 -- name: ListActiveInventoryJobs :many
--- 還沒結束、使用這個 inventory 的 job；要先鎖住 inventory。
-SELECT j.id FROM unified_jobs j JOIN jobs r ON r.id = j.id
-WHERE r.inventory_id = @inventory_id::bigint AND j.status IN ('new', 'pending', 'waiting', 'running') ORDER BY j.id;
+-- 還沒結束、使用這個 inventory 的 job 與 ad hoc command；要先鎖住 inventory。
+SELECT j.id, j.type FROM unified_jobs j
+WHERE j.status IN ('new', 'pending', 'waiting', 'running') AND (
+    j.id IN (SELECT r.id FROM jobs r WHERE r.inventory_id = @inventory_id::bigint)
+    OR j.id IN (SELECT a.id FROM ad_hoc_commands a WHERE a.inventory_id = @inventory_id::bigint))
+ORDER BY j.id;
 
 -- name: CreateJobTemplate :one
 INSERT INTO job_templates (name, description, organization_id, job_type, inventory_id, project_id, playbook, scm_branch,
@@ -58,12 +64,13 @@ SELECT * FROM job_templates WHERE organization_id = @organization_id ORDER BY id
 DELETE FROM job_templates WHERE id = @id;
 
 -- name: ListActiveTemplateJobs :many
-SELECT j.id FROM unified_jobs j JOIN jobs r ON r.id = j.id
+SELECT j.id, j.type FROM unified_jobs j JOIN jobs r ON r.id = j.id
 WHERE r.job_template_id = @job_template_id::bigint AND j.status IN ('new', 'pending', 'waiting', 'running') ORDER BY j.id;
 
 -- name: ListActiveOrganizationJobs :many
-SELECT id FROM unified_jobs
-WHERE organization_id = @organization_id::bigint AND type = 'job' AND status IN ('new', 'pending', 'waiting', 'running') ORDER BY id;
+-- 包含 ad hoc command：inventory 移到其他組織之後，它仍然屬於原本的組織。
+SELECT id, type FROM unified_jobs
+WHERE organization_id = @organization_id::bigint AND type IN ('job', 'ad_hoc_command') AND status IN ('new', 'pending', 'waiting', 'running') ORDER BY id;
 
 -- name: HoldProject :one
 -- 擋住 project 的修改與刪除；同步的結果仍然可以寫入。

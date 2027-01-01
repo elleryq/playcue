@@ -17,6 +17,7 @@ import (
 	"github.com/elleryq/playcue/internal/api/apitest"
 	"github.com/elleryq/playcue/internal/api/controller"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/adhoc"
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
 	"github.com/elleryq/playcue/internal/core/inventory"
@@ -39,10 +40,10 @@ func newOutputEnv(t *testing.T) *outputEnv {
 	s := &controller.Server{
 		DB: e.Pool, RBAC: e.RBAC, Users: e.IDs, Settings: e.Settings, Credentials: e.Credentials,
 		Projects: project.New(e.Pool), Environments: executionenv.New(e.Pool, e.Credentials, e.Settings), Logger: slog.New(slog.DiscardHandler),
-		JobTemplates: jobtemplate.New(e.Pool, nil, e.Settings), Inventories: inventory.New(e.Pool),
+		AdHocCommands: adhoc.New(e.Pool, nil, e.Settings),
+		JobTemplates:  jobtemplate.New(e.Pool, nil, e.Settings), Inventories: inventory.New(e.Pool),
 	}
 	s.Register(e.mux, "/api/v2/")
-	s.RegisterTestJobs(e.mux, "/api/v2/")
 	e.scan(&e.workerID, "INSERT INTO workers (name) VALUES ('w') RETURNING id")
 	var web int64
 	e.scan(&web, `WITH i AS (INSERT INTO inventories (name, organization_id) VALUES ('inv', $1) RETURNING id)
@@ -78,6 +79,13 @@ func (e *outputEnv) run(typ job.Type, inputs ...job.EventInput) job.Job {
 			if _, err = tx.Exec(ctx, `INSERT INTO jobs (id, job_type, playbook, scm_branch, forks, host_limit, verbosity, extra_vars, job_tags,
 				skip_tags, start_at_task, force_handlers, become_enabled, diff_mode, allow_simultaneous, timeout, credential_count)
 				VALUES ($1, 'run', 'site.yml', '', 0, '', 0, '', '', '', '', false, false, false, false, 0, 0)`, j.ID); err != nil {
+				return err
+			}
+		}
+		if typ == job.TypeAdHocCommand {
+			if _, err = tx.Exec(ctx, `INSERT INTO ad_hoc_commands (id, job_type, inventory_id, has_credential, host_limit, module_name, module_args,
+				forks, verbosity, extra_vars, become_enabled, diff_mode)
+				SELECT $1, 'run', min(id), false, '', 'ping', '', 0, 0, '', false, false FROM inventories`, j.ID); err != nil {
 				return err
 			}
 		}

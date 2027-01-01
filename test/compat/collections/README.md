@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `platform.yml` | `ansible.platform` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token` |
 | `awx.yml` | `awx.awx` | `organization`、`team`、`user`、`role_definition`、`role_user_assignment`、`role_team_assignment`、`token`、`credential`、`inventory`、`host`、`group`、`execution_environment`、`project`、`project_update` |
-| `job.yml` | `awx.awx` | 以上述模組建立需要的物件，再以 `job_launch`、`job_wait`、`job_cancel`、`job_list` 執行 job；需要執行節點 |
+| `job.yml` | `awx.awx` | 以上述模組建立需要的物件，再以 `job_launch`、`job_wait`、`job_cancel`、`job_list` 執行 job，以 `ad_hoc_command`、`ad_hoc_command_wait`、`ad_hoc_command_cancel` 執行 ad hoc command；需要執行節點 |
 
 每個 playbook 以 Basic 與 token 各執行一次。`platform.yml` 與 `awx.yml` 的每個模組確認：
 
@@ -56,7 +56,7 @@ test/compat/collections/run.sh platform   # 只跑 ansible.platform
 
 ## 執行 job（job.yml）
 
-`job.yml`（#66）確認 project 同步、job 成功、失敗與取消時模組回報的結果，以及 job 的輸出、事件與 host 結果。執行節點是 `execnode/start.sh`，在 `awx-ee` 容器中啟動：
+`job.yml`（#66）確認 project 同步、job 成功、失敗與取消時模組回報的結果，以及 job 的輸出、事件與 host 結果；ad hoc command（#63）也確認相同的項目，以及重新執行、不允許的 module，與不能以 `localhost` 在執行環境中執行。執行節點是 `execnode/start.sh`，在 `awx-ee` 容器中啟動：
 
 - receptor 直接執行 `ansible-runner worker`（`execnode/worker.py`），容器本身就是 execution environment，所以不需要 privileged。playcue 送出的參數不變，由 `worker.py` 去掉 podman 的部分。以 podman 執行的完整路徑以 `TestMesh` 與 `deploy/compose` 確認。
 - 同時以 HTTP 提供測試用的 project（`execnode/project`）。playcue 不連線到 loopback 的位址，所以網址使用容器的位址。

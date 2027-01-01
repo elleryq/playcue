@@ -31,6 +31,21 @@ func (c Credential) Prompts(t Type) (map[string]string, error) {
 	return out, nil
 }
 
+// PromptValues 從 passwords（Prompts 的名稱 → 值）取出 c 的欄位的值，給 Service.Resolve 使用。含有明文，不可記錄。
+func (c Credential) PromptValues(t Type, passwords map[string]string) (map[string]string, error) {
+	names, err := c.Prompts(t)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for name, field := range names {
+		if v, ok := passwords[name]; ok {
+			out[field] = v
+		}
+	}
+	return out, nil
+}
+
 func (Credential) vaultID(v map[string]any, t Type) string {
 	if t.NamespaceName() != NamespaceVault {
 		return ""

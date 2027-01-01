@@ -47,6 +47,7 @@ const playbook = `- hosts: all
 type env struct {
 	*testing.T
 	pool    *pgxpool.Pool
+	keys    *secret.Keyring
 	h       *Handler
 	snaps   snapshot.Store
 	org     int64
@@ -72,7 +73,7 @@ func newEnv(t *testing.T) *env {
 	cache, err := snapshot.NewCache(snaps, t.TempDir(), 0)
 	must(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
-	e := &env{T: t, pool: pool, snaps: snaps, h: &Handler{
+	e := &env{T: t, pool: pool, keys: keys, snaps: snaps, h: &Handler{
 		Jobs: jobtemplate.New(pool, keys, st), Projects: project.New(pool), Inventories: inventory.New(pool), Credentials: creds,
 		Environments: executionenv.New(pool, creds, st), Settings: st, Cache: cache,
 	}}
@@ -317,6 +318,35 @@ func TestFailures(t *testing.T) {
 	e.wantFailure(j, explainInventory)
 }
 
+// compat 以實際的 worker 執行 p，不使用容器。回傳狀態、輸出與事件的名稱。
+func (e *env) compat(argv []string, p *jobcontrol.Prepared, seen ...func(runner.Event)) (status, stdout string, events []string) {
+	e.Helper()
+	for name := range p.Job.Kwargs {
+		if strings.HasPrefix(name, "process_isolation") || strings.HasPrefix(name, "container_") {
+			delete(p.Job.Kwargs, name)
+		}
+	}
+	id, err := strconv.ParseInt(p.Job.Kwargs["ident"].(string), 10, 64)
+	must(e.T, err)
+	work, err := (&executortest.Local{Command: argv, Dir: e.TempDir()}).Submit(e.Context(), executor.NewID(id), p.Job)
+	must(e.T, err)
+	defer func() { _ = work.Release(context.WithoutCancel(e.Context())) }()
+	stream, err := work.Results(e.Context())
+	must(e.T, err)
+	defer func() { _ = stream.Close() }()
+	var out strings.Builder
+	res, err := runner.Process(stream, runner.Handler{Event: func(ev runner.Event) error {
+		out.WriteString(ev.Stdout)
+		events = append(events, ev.Event)
+		for _, f := range seen {
+			f(ev)
+		}
+		return nil
+	}})
+	must(e.T, err)
+	return res.Status.Status, out.String(), events
+}
+
 // 以實際的 ansible-runner worker 執行，指令由 PLAYCUE_TEST_RUNNER_WORKER 指定，未設定時略過。
 func TestCompatJob(t *testing.T) {
 	argv := strings.Fields(os.Getenv("PLAYCUE_TEST_RUNNER_WORKER"))
@@ -329,31 +359,15 @@ func TestCompatJob(t *testing.T) {
 		Options: jobtemplate.Options{ExtraVars: "greeting: 'hi {{ inventory_hostname }}'"}, Ask: jobtemplate.Ask{Variables: true},
 	}, jobtemplate.Prompts{ExtraVars: map[string]any{"prompted": "{{ greeting }}", "big": json.Number("1e5")}}, map[string]string{"vault_password.prod": "v4ult"}, vault)
 	p := e.prepare(j)
-	for name := range p.Job.Kwargs {
-		if strings.HasPrefix(name, "process_isolation") || strings.HasPrefix(name, "container_") {
-			delete(p.Job.Kwargs, name)
-		}
-	}
-	ex := &executortest.Local{Command: argv, Dir: t.TempDir()}
-	work, err := ex.Submit(t.Context(), executor.NewID(j.ID), p.Job)
-	must(t, err)
-	defer func() { _ = work.Release(context.WithoutCancel(t.Context())) }()
-	stream, err := work.Results(t.Context())
-	must(t, err)
-	defer func() { _ = stream.Close() }()
-	var out strings.Builder
 	stats := ""
-	res, err := runner.Process(stream, runner.Handler{Event: func(ev runner.Event) error {
-		out.WriteString(ev.Stdout)
+	status, out, _ := e.compat(argv, p, func(ev runner.Event) {
 		if ev.Event == "playbook_on_stats" {
 			stats = string(ev.Raw)
 		}
-		return nil
-	}})
-	must(t, err)
+	})
 	want := "<web|藍\U0001F600|hi web|{{ greeting }}|100000.0|" + strconv.FormatInt(j.ID, 10) + "|庫存>"
-	if res.Status.Status != "successful" || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "off") {
-		t.Errorf("status = %+v, want output %s:\n%s", res.Status.Status, want, out.String())
+	if status != "successful" || !strings.Contains(out, want) || strings.Contains(out, "off") {
+		t.Errorf("status = %s, want output %s:\n%s", status, want, out)
 	}
 	if !strings.Contains(stats, `"artifact_data"`) || !strings.Contains(stats, `"result"`) {
 		t.Errorf("stats = %s", stats)

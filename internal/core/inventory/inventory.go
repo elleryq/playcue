@@ -186,7 +186,7 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, i Inventory) error {
 		return err
 	}
 	if len(jobs) > 0 {
-		return core.JobsActive(audit.TypeJob, jobs)
+		return core.JobsActive(jobs)
 	}
 	n, err := q.CountInventoryContents(ctx, i.ID)
 	if err != nil {

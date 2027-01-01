@@ -14,6 +14,7 @@ import (
 
 	"github.com/elleryq/playcue/internal/api"
 	"github.com/elleryq/playcue/internal/auth"
+	"github.com/elleryq/playcue/internal/core/adhoc"
 	"github.com/elleryq/playcue/internal/core/credential"
 	"github.com/elleryq/playcue/internal/core/executionenv"
 	"github.com/elleryq/playcue/internal/core/identity"
@@ -120,21 +121,22 @@ func (c *ServeCmd) Run(g *Globals, logger *slog.Logger) (err error) {
 	}
 	creds := credential.New(pool, keys)
 	handler := api.NewHandler(api.Options{
-		Version:      resolveVersion(),
-		Node:         node,
-		Settings:     st,
-		Users:        identity.New(pool, password.Default(), logger),
-		RBAC:         rbac.New(pool, st),
-		Sessions:     sessions,
-		Tokens:       tokens,
-		Credentials:  creds,
-		Inventories:  inventory.New(pool),
-		Environments: executionenv.New(pool, creds, st),
-		Projects:     project.New(pool),
-		JobTemplates: jobtemplate.New(pool, keys, st),
-		Limiter:      limiter,
-		DB:           pool,
-		Logger:       logger,
+		Version:       resolveVersion(),
+		Node:          node,
+		Settings:      st,
+		Users:         identity.New(pool, password.Default(), logger),
+		RBAC:          rbac.New(pool, st),
+		Sessions:      sessions,
+		Tokens:        tokens,
+		Credentials:   creds,
+		Inventories:   inventory.New(pool),
+		Environments:  executionenv.New(pool, creds, st),
+		Projects:      project.New(pool),
+		JobTemplates:  jobtemplate.New(pool, keys, st),
+		AdHocCommands: adhoc.New(pool, keys, st),
+		Limiter:       limiter,
+		DB:            pool,
+		Logger:        logger,
 	})
 	return serveHTTP(ctx, ln, handler, logger)
 }

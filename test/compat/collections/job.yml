@@ -1,5 +1,5 @@
 ---
-# 以 awx.awx 建立所有需要的物件，啟動 job 並等待完成（#66）。需要已連上執行節點的 playcue worker（見 README）。
+# 以 awx.awx 建立所有需要的物件，啟動 job 與 ad hoc command 並等待完成（#63、#66）。需要已連上執行節點的 playcue worker（見 README）。
 #
 # 連線資訊與 -e auth=basic|token 同 awx.yml。project 的網址由 PLAYCUE_COMPAT_SCM_URL 提供，內容是 execnode/project。
 - name: awx.awx 執行 job 的相容測試
@@ -66,6 +66,13 @@
                 organization: "{{ p }}-org"
                 credential_type: Vault
                 inputs: {vault_password: compat-vault-password}
+            # 模組要求 ad hoc command 一定要有 credential。
+            - name: 建立 Machine 的 credential
+              awx.awx.credential:
+                name: "{{ p }}-machine"
+                organization: "{{ p }}-org"
+                credential_type: Machine
+                inputs: {username: compat, password: compat-ssh-password}
             # CI 的執行節點本身就是 execution environment，不會使用這個映像檔；以 podman 執行時才會。
             - name: 建立 execution environment
               awx.awx.execution_environment:
@@ -266,6 +273,127 @@
                   - canceled is changed
                   - canceled_wait.status == 'canceled'
 
+            - name: 執行 ad hoc command 並等待完成
+              awx.awx.ad_hoc_command: &adhoc
+                inventory: "{{ p }}-inv"
+                credential: "{{ p }}-machine"
+                execution_environment: "{{ p }}-ee"
+                module_name: command
+                module_args: echo "ad hoc" done
+                limit: web
+                extra_vars: {color: red}
+                verbosity: 1
+                forks: 2
+                wait: true
+                interval: 0.5
+                timeout: 120
+              register: command
+            - name: 沒有 module_args 的 module，不等待
+              awx.awx.ad_hoc_command:
+                inventory: "{{ p }}-inv"
+                credential: "{{ p }}-machine"
+                module_name: ping
+              register: ping
+            - name: 等待 ad hoc command
+              awx.awx.ad_hoc_command_wait:
+                command_id: "{{ ping.id }}"
+                interval: 0.5
+                timeout: 120
+              register: ping_wait
+            - name: 失敗的 ad hoc command，模組回報失敗
+              awx.awx.ad_hoc_command:
+                <<: *adhoc
+                module_args: "false"
+              register: command_failed
+              failed_when: command_failed is not failed
+            - name: 不在 inventory 中的 localhost 不會在執行環境中執行
+              awx.awx.ad_hoc_command:
+                <<: *adhoc
+                module_args: echo reached
+                limit: localhost
+              register: command_localhost
+              failed_when: false
+            - name: 不允許的 module
+              awx.awx.ad_hoc_command:
+                <<: *adhoc
+                module_name: raw
+              register: command_refused
+              failed_when: command_refused is not failed
+            - name: 讀取 ad hoc command 與它的結果
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/{{ item }}"
+              loop:
+                - "ad_hoc_commands/{{ command.id }}/"
+                - "ad_hoc_commands/{{ command.id }}/events/?event=runner_on_ok&order_by=host_name"
+                - "ad_hoc_commands/{{ command.id }}/stdout/?format=json"
+                - "ad_hoc_commands/?inventory__name={{ p }}-inv&limit=localhost"
+              register: command_results
+            - name: 讀取對 localhost 執行的輸出
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}{{ command_results.results[3].json.results[0].related.stdout }}?format=json"
+              register: localhost_output
+            - name: 重新執行 ad hoc command
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/ad_hoc_commands/{{ command.id }}/relaunch/"
+                method: POST
+                body: {}
+                body_format: json
+                status_code: 201
+              register: relaunched
+            - name: 等待重新執行的 ad hoc command
+              awx.awx.ad_hoc_command_wait:
+                command_id: "{{ relaunched.json.ad_hoc_command }}"
+                interval: 0.5
+                timeout: 120
+              register: relaunched_wait
+
+            - name: 執行要取消的 ad hoc command
+              awx.awx.ad_hoc_command:
+                <<: *adhoc
+                module_args: sleep 300
+                wait: false
+              register: sleeping_command
+            - name: 等到 ad hoc command 開始執行
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/ad_hoc_commands/{{ sleeping_command.id }}/"
+              register: started
+              until: started.json.status == 'running'
+              retries: 60
+              delay: 1
+            - name: 取消 ad hoc command
+              awx.awx.ad_hoc_command_cancel:
+                command_id: "{{ sleeping_command.id }}"
+                interval: 0.5
+                timeout: 60
+              register: command_canceled
+            - name: 讀取取消的 ad hoc command
+              ansible.builtin.uri:
+                url: "{{ playcue_url }}/api/v2/ad_hoc_commands/{{ sleeping_command.id }}/"
+              register: canceled_detail
+            - name: 檢查 ad hoc command
+              vars:
+                detail: "{{ command_results.results[0].json }}"
+                output: "{{ command_results.results[2].json.content }}"
+              ansible.builtin.assert:
+                that:
+                  - command is changed
+                  - command.status == 'successful'
+                  - detail.name == 'command'
+                  - detail.execution_node == 'exec'
+                  - detail.execution_environment == ee.id
+                  - detail.host_status_counts.ok | default(0) + detail.host_status_counts.changed | default(0) >= 2
+                  - command_results.results[1].json.results | map(attribute='host_name') | list == [p ~ '-h1', p ~ '-h2']
+                  - output is search('ad hoc done')
+                  - "'compat-ssh-password' not in output"
+                  - ping_wait.status == 'successful'
+                  - command_failed.status == 'failed'
+                  - command_refused.msg is search('Failed to launch command')
+                  - "'reached' not in localhost_output.json.content"
+                  - relaunched.json.ad_hoc_command != command.id
+                  - relaunched_wait.status == 'successful'
+                  - command_canceled is changed
+                  - canceled_detail.json.status == 'canceled'
+
       rescue:
         - name: 失敗的 task
           ansible.builtin.set_fact:
@@ -275,8 +403,9 @@
         # 有還沒結束的工作時不能刪除；已經結束的取消時回 405。
         - name: 查詢還沒結束的工作
           ansible.builtin.uri:
-            url: "{{ playcue_url }}/api/v2/{{ item }}/?status__in=new,pending,waiting,running&name__startswith={{ p }}"
-          loop: [jobs, project_updates]
+            url: "{{ playcue_url }}/api/v2/{{ item }}={{ p }}&status__in=new,pending,waiting,running"
+          # ad hoc command 的名稱是 module，以 inventory 找出這次建立的。
+          loop: ['jobs/?name__startswith', 'project_updates/?name__startswith', 'ad_hoc_commands/?inventory__name__startswith']
           register: active
         - name: 取消還沒結束的工作
           ansible.builtin.uri:

@@ -396,7 +396,7 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, c Credential) error {
 		return err
 	}
 	if len(jobs) > 0 {
-		return core.JobsActive(audit.TypeJob, jobs)
+		return core.JobsActive(jobs)
 	}
 	if _, err := q.DeleteCredential(ctx, c.ID); err != nil {
 		return err

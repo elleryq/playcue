@@ -50,6 +50,7 @@ const (
 	TypeProjectUpdate        = "project_update"
 	TypeJobTemplate          = "job_template"
 	TypeJob                  = "job"
+	TypeAdHocCommand         = "ad_hoc_command"
 )
 
 // Object 是紀錄中的物件與它當時的名稱。

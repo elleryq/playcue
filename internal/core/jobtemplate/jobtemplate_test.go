@@ -473,7 +473,7 @@ func TestCredentials(t *testing.T) {
 	e.must(err)
 	rotated := New(e.pool, keys, e.svc.settings)
 	_, err = secret.Rotate(t.Context(), e.pool, keys, func(ctx context.Context, tx pgx.Tx) error {
-		n, err := rotated.Reencrypt(ctx, tx)
+		n, err := job.ReencryptPasswords(ctx, tx, keys)
 		if n != 1 {
 			t.Errorf("re-encrypted %d", n)
 		}

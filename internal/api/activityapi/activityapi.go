@@ -41,6 +41,7 @@ var paths = map[string]string{
 	audit.TypeProjectUpdate:        "project_updates",
 	audit.TypeJobTemplate:          "job_templates",
 	audit.TypeJob:                  "jobs",
+	audit.TypeAdHocCommand:         "ad_hoc_commands",
 }
 
 // ref 是紀錄中的一個物件。

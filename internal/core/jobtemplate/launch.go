@@ -374,7 +374,7 @@ func (l *Launch) Run(ctx context.Context, actor *int64, passwords map[string]str
 			return Job{}, err
 		}
 	}
-	if err := l.s.savePasswords(ctx, l.tx, j.ID, used); err != nil {
+	if err := job.SavePasswords(ctx, l.tx, l.s.keys, j.ID, used); err != nil {
 		return Job{}, err
 	}
 	if waitFor != nil {

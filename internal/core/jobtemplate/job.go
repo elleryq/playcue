@@ -218,8 +218,8 @@ func (s *Service) SetRevision(ctx context.Context, id int64, revision string) er
 // Starter 是啟動 job 的使用者，給 playbook 使用。
 type Starter = db.GetJobStarterRow
 
-// Starter 回傳啟動 j 的使用者，沒有或已刪除時是 nil。
-func (s *Service) Starter(ctx context.Context, j Job) (*Starter, error) {
+// Starter 回傳啟動工作 j 的使用者，沒有或已刪除時是 nil。
+func (s *Service) Starter(ctx context.Context, j job.Job) (*Starter, error) {
 	if j.CreatedByID == nil {
 		return nil, nil //nolint:nilnil // 見上面的說明
 	}

@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -291,7 +290,7 @@ func remove(ctx context.Context, tx pgx.Tx, actor *int64, t Template) error {
 		return err
 	}
 	if len(active) > 0 {
-		return core.JobsActive(audit.TypeJob, active)
+		return core.JobsActive(active)
 	}
 	if _, err := q.DeleteJobTemplate(ctx, t.ID); err != nil {
 		return err
@@ -307,7 +306,7 @@ func deleteOfOrganization(ctx context.Context, tx pgx.Tx, actor *int64, orgID in
 		return err
 	}
 	if len(active) > 0 {
-		return core.JobsActive(audit.TypeJob, active)
+		return core.JobsActive(active)
 	}
 	rows, err := q.LockOrganizationJobTemplates(ctx, orgID)
 	if err != nil {
@@ -486,7 +485,7 @@ func checkOptions(ve *core.ValidationError, o Options, maxForks int64) {
 	checkText(ve, "playbook", o.Playbook, MaxPlaybook)
 	checkText(ve, "scm_branch", o.SCMBranch, MaxBranch)
 	checkText(ve, "limit", o.Limit, 0)
-	if readsFile(o.Limit) {
+	if inventory.PatternReadsFile(o.Limit) {
 		ve.AddField("limit", "Reading host patterns from a file (@) is not allowed.")
 	}
 	checkText(ve, "job_tags", o.JobTags, 0)
@@ -509,19 +508,6 @@ func checkOptions(ve *core.ValidationError, o Options, maxForks int64) {
 	} else if _, err := inventory.ParseVariables(o.ExtraVars); err != nil {
 		ve.AddField("extra_vars", err.Error())
 	}
-}
-
-// readsFile 回報 limit 中有沒有以 @ 開頭的 pattern。ansible 會讀取它指的檔案，並在找不到 host 時印出內容，只能啟動 job 的人
-// 可以藉此取得注入的 credential。ansible 切開 pattern 的規則不只一種，所以 @ 之前是任何可能的分隔字元時都拒絕。
-func readsFile(limit string) bool {
-	prev := ','
-	for _, r := range limit {
-		if r == '@' && (strings.ContainsRune(",:[]", prev) || unicode.IsSpace(prev) || unicode.IsControl(prev)) {
-			return true
-		}
-		prev = r
-	}
-	return false
 }
 
 func checkText(ve *core.ValidationError, field, value string, limit int) {

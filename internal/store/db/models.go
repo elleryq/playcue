@@ -34,6 +34,23 @@ type ActivityStream struct {
 	InventoryID     *int64
 }
 
+type AdHocCommand struct {
+	ID                     int64
+	JobType                string
+	InventoryID            *int64
+	CredentialID           *int64
+	HasCredential          bool
+	RequestedEnvironmentID *int64
+	HostLimit              string
+	ModuleName             string
+	ModuleArgs             string
+	Forks                  int32
+	Verbosity              int32
+	ExtraVars              string
+	BecomeEnabled          bool
+	DiffMode               bool
+}
+
 type AdHocCommandEvent struct {
 	ID         int64
 	JobID      int64

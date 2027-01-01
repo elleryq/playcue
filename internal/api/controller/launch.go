@@ -231,18 +231,11 @@ func (s *Server) launchInput(ctx context.Context, p *resource.Payload, t jobTemp
 // launchPasswords 取出啟動時輸入的密碼；沒有 credential_passwords 時，密碼也可以直接放在請求中，同 AWX。內容是明文，
 // 不可記錄。
 func launchPasswords(p *resource.Payload) (map[string]string, error) {
-	out := map[string]string{}
 	raw, ok := p.Raw("credential_passwords")
 	if !ok {
-		for _, name := range p.Names() {
-			if v, ok := rawValue(p, name); ok {
-				if s, ok := v.(string); ok {
-					out[name] = s
-				}
-			}
-		}
-		return out, nil
+		return topLevelStrings(p), nil
 	}
+	out := map[string]string{}
 	var values map[string]any
 	if json.Unmarshal(raw, &values) != nil { // 錯誤的內容可能含有密碼
 		return nil, resource.FieldError("credential_passwords", "Expected a dictionary of strings.")
@@ -253,6 +246,19 @@ func launchPasswords(p *resource.Payload) (map[string]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// topLevelStrings 回傳請求中值是字串的欄位，其中可能有密碼，不可記錄。
+func topLevelStrings(p *resource.Payload) map[string]string {
+	out := map[string]string{}
+	for _, name := range p.Names() {
+		if v, ok := rawValue(p, name); ok {
+			if s, ok := v.(string); ok {
+				out[name] = s
+			}
+		}
+	}
+	return out
 }
 
 // launched 是啟動與 relaunch 的回應：job 是新的 job 的 id，之後是它的內容。

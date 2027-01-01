@@ -209,7 +209,7 @@ func renderInventory(c *resource.Context, i inv) any {
 		orgName = []string{i.org.Name}
 	}
 	rel := related(c, "inventories", resource.NamedURL([]string{i.Name}, orgName), i.CreatedByID, i.ModifiedByID)
-	rel = append(rel, sub(c, "inventories", i.ID, "hosts", "variable_data", "script", "activity_stream", "job_templates", "groups", "root_groups")...)
+	rel = append(rel, sub(c, "inventories", i.ID, "hosts", "variable_data", "script", "activity_stream", "job_templates", "ad_hoc_commands", "groups", "root_groups")...)
 	rel = append(rel, link{"organization", c.URL("organizations", i.OrganizationID)})
 	return inventoryJSON{
 		ID: i.ID, Type: "inventory", URL: c.URL("inventories", i.ID), Related: rel,

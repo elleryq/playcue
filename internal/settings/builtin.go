@@ -215,6 +215,20 @@ func NewDefaultRegistry() *Registry {
 			Label:    "Extra Environment Variables",
 			Help:     "Additional environment variables set for playbook runs. The values are not encrypted; do not store secrets here.",
 		},
+		// 預設值同 AWX。不合格時不能改用預設值：管理者移除的 module 會變回允許。
+		Definition{
+			Key:      AdHocCommands,
+			Category: CategoryJobs,
+			Type:     StringList,
+			Default: []string{
+				"command", "shell", "yum", "apt", "apt_key", "apt_repository", "apt_rpm", "service", "group", "user", "mount", "ping", "selinux",
+				"setup", "win_ping", "win_service", "win_updates", "win_group", "win_user",
+			},
+			NoFallback: true,
+			Label:      "Ansible Modules Allowed for Ad Hoc Jobs",
+			Help: "List of modules allowed to be used by ad-hoc jobs. Modules that read files where ansible runs (for example copy, script or " +
+				"template) let the users who can run commands obtain the credential in use.",
+		},
 		// 驗證（ADR 0024）。名稱、範圍與說明沿用 AWX。
 		Definition{
 			Key:      "SESSION_COOKIE_AGE",
@@ -343,12 +357,13 @@ const (
 	ProjectSSHKnownHosts        = "PROJECT_SSH_KNOWN_HOSTS"
 )
 
-// 執行 job 的設定（ADR 0053）。
+// 執行 job 與 ad hoc command 的設定（ADR 0053、0055）。
 const (
 	AllowJinjaInExtraVars = "ALLOW_JINJA_IN_EXTRA_VARS"
 	MaxForks              = "MAX_FORKS"
 	DefaultJobTimeout     = "DEFAULT_JOB_TIMEOUT"
 	TaskEnv               = "AWX_TASK_ENV"
+	AdHocCommands         = "AD_HOC_COMMANDS"
 )
 
 // AllowJinjaInExtraVars 的值：都可以使用 Jinja2、都不可以、只有 job template 定義的可以。

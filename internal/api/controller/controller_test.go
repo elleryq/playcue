@@ -42,7 +42,7 @@ func TestRoot(t *testing.T) {
 		rec := e.Do(nil, http.MethodGet, prefix, nil)
 		m := want(t, rec, http.StatusOK)
 		if got := keys(t, rec.Body.Bytes()); !reflect.DeepEqual(got, []string{
-			"ping", "settings", "me", "organizations", "users", "execution_environments", "projects", "project_updates", "teams", "credentials", "credential_types", "tokens", "inventory", "groups", "hosts", "job_templates", "jobs", "activity_stream", "role_definitions", "role_user_assignments", "role_team_assignments",
+			"ping", "settings", "me", "organizations", "users", "execution_environments", "projects", "project_updates", "teams", "credentials", "credential_types", "tokens", "inventory", "groups", "hosts", "job_templates", "jobs", "ad_hoc_commands", "activity_stream", "role_definitions", "role_user_assignments", "role_team_assignments",
 		}) {
 			t.Errorf("%s keys = %v", prefix, got)
 		}

@@ -160,6 +160,12 @@ func (f *fixture) job() string {
 	return f.lastID("jobs")
 }
 
+// command 執行新的 ad hoc command 並回傳它的 id。
+func (f *fixture) command() string {
+	f.T.Helper()
+	return f.create("ad_hoc_commands", obj{"inventory": num(f.inventory()), "module_name": "ping"})
+}
+
 type hostKeys struct {
 	host      string
 	inventory int64
@@ -421,6 +427,19 @@ var writes = map[string]write{
 		f.finishJobs()
 		return j, nil
 	}, []string{"delete job"}},
+	"POST ad_hoc_commands/": {noKey(func(f *fixture) any {
+		return obj{"inventory": num(f.inventory()), "module_args": "uptime"}
+	}), []string{"create ad_hoc_command"}},
+	"POST inventories/{key}/ad_hoc_commands/": {func(f *fixture) (string, any) {
+		return f.inventory(), obj{"module_name": "ping"}
+	}, []string{"create ad_hoc_command"}},
+	"POST ad_hoc_commands/{key}/cancel/":   {func(f *fixture) (string, any) { return f.command(), nil }, []string{"update ad_hoc_command"}},
+	"POST ad_hoc_commands/{key}/relaunch/": {func(f *fixture) (string, any) { return f.command(), nil }, []string{"create ad_hoc_command"}},
+	"DELETE ad_hoc_commands/{key}/": {func(f *fixture) (string, any) {
+		c := f.command()
+		f.finishJobs()
+		return c, nil
+	}, []string{"delete ad_hoc_command"}},
 	"DELETE organizations/{key}/#job_templates": {func(f *fixture) (string, any) {
 		o := f.org()
 		f.template(o.ID)
@@ -737,7 +756,7 @@ func TestWriteFailsWithoutActivity(t *testing.T) {
 	tables := []string{
 		"users", "organizations", "execution_environments", "teams", "role_definitions", "role_definition_permissions", "role_user_assignments",
 		"role_team_assignments", "tokens", "sessions", "credentials", "settings", "projects", "project_updates", "unified_jobs",
-		"job_templates", "job_template_credentials", "jobs",
+		"job_templates", "job_template_credentials", "jobs", "ad_hoc_commands",
 	}
 	snapshot := func() string {
 		t.Helper()
