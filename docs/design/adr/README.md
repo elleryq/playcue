@@ -68,3 +68,4 @@
 | [0052](0052-projects-and-updates.md) | project update：worker 取得原始碼，EE 只安裝 requirements，與結果在同一個交易中更新 project | 已採用 |
 | [0053](0053-job-templates-and-jobs.md) | job template：啟動時固定執行的內容，另外記下使用者提供的值，會改變執行內容的修改需要 credential 的使用權限 | 已採用 |
 | [0054](0054-product-name-header.md) | `X-API-Product-Name` 為 `Playcue`，不送 `X-API-Product-Version` | 已採用 |
+| [0055](0055-ad-hoc-commands.md) | ad hoc command：沿用 job 的執行流程，只能在 inventory 的 host 上執行 | 已採用 |
