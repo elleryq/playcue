@@ -7,11 +7,13 @@
 #   PLAYCUE_COMPAT_URL       playcue 的位址，例如 http://127.0.0.1:8080
 #   PLAYCUE_COMPAT_USERNAME  superuser 的帳號
 #   PLAYCUE_COMPAT_PASSWORD  superuser 的密碼
+#   PLAYCUE_COMPAT_SCM_URL   只有 job 需要：測試用的 project（execnode/project）的網址
 #
 # collection 安裝到 PLAYCUE_COMPAT_COLLECTIONS（預設為 repo 的 .cache/collections），
 # 該目錄中不在 alai.lock 的 collection 會被移除。下載的內容 cache 在 PLAYCUE_COMPAT_ALAI_CACHE
 # （預設為 repo 的 .cache/alai）。
-# 參數是要執行的 playbook（platform、awx），預設全部；每個 playbook 以 Basic 與 token 各執行一次。
+# 參數是要執行的 playbook（platform、awx、job），預設為 platform 與 awx；job 另外需要 worker 與執行節點（見 README）。
+# 每個 playbook 以 Basic 與 token 各執行一次。
 set -eu
 
 : "${PLAYCUE_COMPAT_URL:?}" "${PLAYCUE_COMPAT_USERNAME:?}" "${PLAYCUE_COMPAT_PASSWORD:?}"
