@@ -69,3 +69,4 @@
 | [0053](0053-job-templates-and-jobs.md) | job template：啟動時固定執行的內容，另外記下使用者提供的值，會改變執行內容的修改需要 credential 的使用權限 | 已採用 |
 | [0054](0054-product-name-header.md) | `X-API-Product-Name` 為 `Playcue`，不送 `X-API-Product-Version` | 已採用 |
 | [0055](0055-ad-hoc-commands.md) | ad hoc command：沿用 job 的執行流程，只能在 inventory 的 host 上執行 | 已採用 |
+| [0056](0056-websocket.md) | websocket：`NOTIFY` 只送工作的變更，各 `api` 副本從資料庫讀取事件，只送給看得到工作的連線 | 已採用 |
