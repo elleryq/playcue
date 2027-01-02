@@ -14,7 +14,7 @@ Playcue 的最小部署（[ADR 0004](../../docs/design/adr/0004-control-plane-ru
 ```
 
 - `migrate`：一次性的 service，在 `serve` 之前執行 `playcue migrate`（[ADR 0020](../../docs/design/adr/0020-serve-does-not-migrate.md)）。
-- `playcue`：以 `deploy/container/Containerfile` 建置。它加入 receptor mesh（node ID `playcue`），把 job 送到執行節點 `exec`（[ADR 0047](../../docs/design/adr/0047-unified-jobs-and-scheduling.md)）。建立 job 的 API 還沒有提供（#61、#62、#63）。
+- `playcue`：以 `deploy/container/Containerfile` 建置。它加入 receptor mesh（node ID `playcue`），把 job 送到執行節點 `exec`（[ADR 0047](../../docs/design/adr/0047-unified-jobs-and-scheduling.md)）。
 - `exec`：社群映像檔 `quay.io/ansible/receptor:v1.6.11`（已有 ansible-runner）加上 podman，見 `Containerfile.exec`。
   - receptor 以 work-command 執行 `ansible-runner worker`。控制平面送出 `process_isolation` 參數後，ansible-runner 以 podman 在 EE 中執行 playbook。
   - 與 AWX 的執行節點相同，podman 以 rootless 方式由 receptor 使用者執行。
@@ -44,7 +44,39 @@ ping 以外的 API 都需要驗證，可以用 Basic（`curl -u admin ...`）。
 
 ## 執行 playbook
 
-還沒有 job API，以 `internal/executor/receptor` 的整合測試把 playbook 送到執行節點。測試以 node ID `playcue-test` 加入 mesh（可以用 `PLAYCUE_TEST_RECEPTOR_NODE_ID` 改為其他有憑證的 node ID），連到 `localhost:27199`，送到執行節點 `exec`：
+以下用 `curl` 與 `jq` 建立 project、inventory 與 job template，再執行 job。第一次執行時，執行節點要先下載 EE。
+
+```sh
+URL=http://127.0.0.1:8080/api/v2
+# 密碼放在只有自己能讀取的檔案，不出現在命令列。
+(umask 077; printf 'user = "admin:%s"\n' "$PLAYCUE_USER_PASSWORD" > ~/.playcue-curlrc)
+api() { curl -sS -K ~/.playcue-curlrc -H 'Content-Type: application/json' "$@"; }
+
+ORG=$(api $URL/organizations/ -d '{"name": "Demo"}' | jq .id)
+PROJECT=$(api $URL/projects/ -d '{"name": "samples", "organization": '$ORG', "scm_type": "git",
+  "scm_url": "https://github.com/ansible/ansible-tower-samples.git"}' | jq .id)
+api $URL/projects/$PROJECT/ | jq -r .status          # 等到 successful
+
+INVENTORY=$(api $URL/inventories/ -d '{"name": "local", "organization": '$ORG'}' | jq .id)
+# 這個 host 是 EE 容器本身；要連到其他主機時填主機名稱，並建立 Machine credential。
+api $URL/inventories/$INVENTORY/hosts/ -d '{"name": "localhost", "variables": "ansible_connection: local"}' | jq .id
+TEMPLATE=$(api $URL/job_templates/ -d '{"name": "hello", "project": '$PROJECT', "inventory": '$INVENTORY',
+  "playbook": "hello_world.yml"}' | jq .id)
+
+JOB=$(api $URL/job_templates/$TEMPLATE/launch/ -d '{}' | jq .id)
+api $URL/jobs/$JOB/ | jq -r .status                  # 等到 successful
+api "$URL/jobs/$JOB/stdout/?format=txt"
+
+# ad hoc command
+CMD=$(api $URL/ad_hoc_commands/ -d '{"inventory": '$INVENTORY', "module_name": "command", "module_args": "id"}' | jq .id)
+api "$URL/ad_hoc_commands/$CMD/stdout/?format=txt"   # 結束後才有完整的輸出
+```
+
+試用完刪除 `~/.playcue-curlrc`。
+
+## 執行節點的整合測試
+
+以 `internal/executor/receptor` 的整合測試把 playbook 送到執行節點。測試以 node ID `playcue-test` 加入 mesh（可以用 `PLAYCUE_TEST_RECEPTOR_NODE_ID` 改為其他有憑證的 node ID），連到 `localhost:27199`，送到執行節點 `exec`：
 
 ```sh
 # 在 repo 根目錄

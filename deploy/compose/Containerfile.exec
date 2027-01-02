@@ -4,10 +4,13 @@
 #
 # 與 AWX 的執行節點相同，podman 以 rootless 的方式由 receptor 使用者執行；
 # EE 中的 root（--user=root）對應到這個使用者，不是主機的 root。
+# 上游映像檔中的 newuidmap 與 newgidmap 沒有 file capabilities，rootless podman 需要它們，所以在這裡加上。
 FROM quay.io/ansible/receptor:v1.6.11
 USER root
 RUN dnf install -y --setopt=install_weak_deps=False podman shadow-utils \
  && dnf clean all \
+ && setcap cap_setuid+ep /usr/bin/newuidmap \
+ && setcap cap_setgid+ep /usr/bin/newgidmap \
  && echo receptor:100000:65536 > /etc/subuid \
  && echo receptor:100000:65536 > /etc/subgid \
  && mkdir -p /home/receptor/.local/share/containers \
