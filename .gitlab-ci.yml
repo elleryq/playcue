@@ -1,7 +1,20 @@
 # lint、test、build。工具與規則見 docs/design/adr/0019-lint-golangci-lint.md。
 # 有這個檔案後，GitLab 不會再套用 Auto DevOps。
 
+workflow:
+  # 分支有新的 commit 時取消舊的 pipeline。main 的每個 commit 都要完成，才會有各自的映像檔。
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      auto_cancel:
+        on_new_commit: none
+    - when: always
+
 default:
+  interruptible: true
   image: golang:1.26
   cache:
     key:
@@ -28,11 +41,56 @@ variables:
   variables:
     POSTGRES_INITDB_ARGS: --no-sync
 
+# 會影響程式、測試或映像檔的檔案，只修改其他檔案（文件、compose 範例）時不執行 .code 的 job。
+# 在最上層新增這類目錄或設定檔時要加進來，否則只改它們的 MR 不會測試。
+.code-paths: &code-paths
+  - cmd/**/*
+  - internal/**/*
+  - test/**/*
+  - deploy/container/**/*
+  - go.mod
+  - go.sum
+  - Makefile
+  - sqlc.yaml
+  - .golangci.yml
+  - .gitlab-ci.yml
+  - .dockerignore
+
+# 分支與 main 比較整個分支的修改，不是只看最後一次 push：程式的測試失敗後，再 push 文件時仍要執行。
+.branch-code: &branch-code
+  if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+  changes:
+    paths: *code-paths
+    compare_to: refs/heads/main
+
+.main-code: &main-code
+  if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  changes: *code-paths
+
+.code:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - *branch-code
+    - *main-code
+
 stages:
   - test
   - build
 
+# 一律執行：專案要求 pipeline 成功才能合併，只改文件時也要有 pipeline。
+docs:
+  stage: test
+  image: busybox:1.37
+  cache: []
+  script:
+    # 每份 ADR 都要列在索引中。
+    - |
+      cd docs/design/adr; missing=0
+      for f in [0-9]*.md; do grep -qF "]($f)" README.md || { echo "README.md does not list $f"; missing=1; }; done
+      exit $missing
+
 lint:
+  extends: .code
   stage: test
   image: golangci/golangci-lint:v2.15.0 # 與 Makefile 的 GOLANGCI_LINT_VERSION 一致
   variables:
@@ -54,6 +112,7 @@ lint:
 
 # 下載 sqlc 發行的執行檔：以 go run 建置需要 cgo 與 15 萬個檔案的 cache，還原與保存 cache 就要數分鐘。
 sqlc:
+  extends: .code
   stage: test
   variables:
     SQLC_VERSION: "1.31.1" # 與 Makefile 的 SQLC_VERSION 一致；升級時一起修改 SHA-256
@@ -66,6 +125,7 @@ sqlc:
     - make sqlc-check SQLC=sqlc
 
 test:
+  extends: .code
   stage: test
   services:
     - *postgres
@@ -96,6 +156,7 @@ test:
 # 與實際的 ansible-runner worker 做相容測試（見 ADR 0006）；jobcontrol 的測試另外需要資料庫。
 # 版本與社群 EE quay.io/ansible/awx-ee 相同；升級時兩個版本一起調整。
 runner-compat:
+  extends: .code
   stage: test
   services:
     - *postgres
@@ -128,10 +189,15 @@ runner-compat:
 # 以 ansible.platform 與 awx.awx collection 對實際的 playcue 做相容測試（test/compat/collections，#26）。
 # collection 以 alai 安裝，版本固定在 alai.lock；ansible-core 與 runner-compat 相同，requests 是 ansible.platform 的相依。
 # 最後啟動 worker，以 job.yml 執行 job（#66）：執行節點是以 awx-ee 執行的 service，不經 podman，所以不需要 privileged。
+# 占用主機的時間最長，合併之後不在 main 重跑，需要時從網頁手動執行 pipeline。
 collection-compat:
   stage: test
   tags:
     - docker
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - *branch-code
   services:
     - *postgres
     # service 在取得原始碼之前就啟動，所以等 script 建立這個 job 的標記（專案目錄也掛載在 service 中）。
@@ -213,6 +279,7 @@ collection-compat:
     expire_in: 1 week
 
 build:
+  extends: .code
   stage: build
   script:
     - make build
@@ -237,7 +304,7 @@ build-image:
   variables:
     IMAGE_TAG: $CI_COMMIT_SHORT_SHA
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - *main-code
     - if: $CI_COMMIT_TAG
       variables:
         IMAGE_TAG: $CI_COMMIT_TAG
